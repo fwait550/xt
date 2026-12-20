@@ -10,6 +10,7 @@ mod placement;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pangocairo::cairo::{Antialias, Context, ImageSurface};
@@ -28,6 +29,11 @@ const QUOTA: usize = 320 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const SURFACE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const SURFACE_CACHE_ENTRIES: usize = 16;
+static NEXT_GRAPHICS_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_GRAPHICS_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
@@ -173,6 +179,7 @@ pub struct Graphics {
     sequence: u64,
     next_id: u32,
     surface_cache: RefCell<SurfaceCache>,
+    revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,11 +365,42 @@ impl Graphics {
         self.placements.is_empty()
     }
 
+    /// Revision of this graphics state. Empty graphics start at zero; every
+    /// externally visible mutation (execute, scroll, recolor, clear_visible,
+    /// or a dirty tick) takes a fresh globally unique value.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Virtual placements, and relative children anchored to their placeholder
+    /// layout, cannot be reused for partial row repainting. A virtual placement
+    /// in the list covers all children attached to it.
+    pub fn has_placeholder_dependency(&self) -> bool {
+        self.placements.iter().any(|placement| placement.virtual_)
+    }
+
+    /// Whether any placement is scaled away from its source pixel size.
+    /// Scaled images are conservatively repainted with the full frame because
+    /// Cairo/Pixman resampling can differ under partial row clips.
+    pub fn has_scaled(&self, size: WindowSize) -> bool {
+        let cell = CellSize::from_window(size);
+        self.placements.iter().any(|placement| {
+            let geometry = placement.geometry(cell);
+            geometry.width != f64::from(placement.source.width)
+                || geometry.height != f64::from(placement.source.height)
+        })
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = next_revision();
+    }
+
     pub fn recolor(&mut self, colors: &Colors) {
         for image in self.images.values_mut() {
             image.animation.raster_mut().recolor(colors);
         }
         self.clear_surfaces();
+        self.bump_revision();
     }
 
     fn invalidate_surface(&mut self, key: u64) {
@@ -865,6 +903,7 @@ impl Graphics {
     pub fn clear_visible(&mut self, size: WindowSize) {
         let command = Command::default();
         self.delete(&command, (0, 0), size);
+        self.bump_revision();
     }
 
     /// Only fully enclosed graphics participate in a margin scroll. Clipping is
@@ -932,6 +971,7 @@ impl Graphics {
         if removed {
             self.sweep(false);
         }
+        self.bump_revision();
     }
 
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
@@ -954,6 +994,9 @@ impl Graphics {
                 dirty = true;
                 cache.remove(key);
             }
+        }
+        if dirty {
+            self.bump_revision();
         }
         (dirty, next)
     }
@@ -1112,6 +1155,7 @@ impl Graphics {
         colors: &Colors,
         replies: &mut Vec<u8>,
     ) -> Option<(usize, usize)> {
+        self.bump_revision();
         let result = self.execute_inner(apc, cursor, size, colors, replies);
         if self.pending.is_none() {
             self.cancel();
@@ -2086,5 +2130,30 @@ mod tests {
         run(&mut placements, b"a=p,i=1,q=1", (0, 0), size, &mut replies);
         assert!(text(&replies).contains("ENOSPC:"));
         assert_eq!(placements.placements.len(), MAX_PLACEMENTS);
+    }
+
+    #[test]
+    fn revision_changes_on_visible_mutations() {
+        let size = window(4, 2);
+        let mut graphics = Graphics::default();
+        assert_eq!(graphics.revision(), 0);
+        let mut replies = Vec::new();
+        run(&mut graphics, RED, (0, 0), size, &mut replies);
+        let executed = graphics.revision();
+        assert_ne!(executed, 0);
+        run(&mut graphics, b"a=p,i=42,q=1", (0, 0), size, &mut replies);
+        let placed = graphics.revision();
+        assert_ne!(placed, executed);
+        graphics.scroll(0, 2, 1, true, 0, size);
+        let scrolled = graphics.revision();
+        assert_ne!(scrolled, placed);
+        graphics.recolor(&COLORS);
+        let recolored = graphics.revision();
+        assert_ne!(recolored, scrolled);
+        graphics.clear_visible(size);
+        let cleared = graphics.revision();
+        assert_ne!(cleared, recolored);
+        assert!(graphics.is_empty());
+        assert_eq!(Graphics::default().revision(), 0);
     }
 }

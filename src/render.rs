@@ -192,7 +192,7 @@ pub struct Renderer {
     last_colors: Colors,
     last_reverse: bool,
     last_accent: u32,
-    had_graphics: bool,
+    last_graphics: Option<(u64, usize)>,
     had_trail: bool,
 }
 
@@ -293,7 +293,7 @@ impl Renderer {
             last_colors: [None; 259],
             last_reverse: false,
             last_accent: 0,
-            had_graphics: false,
+            last_graphics: None,
             had_trail: false,
         })
     }
@@ -370,8 +370,15 @@ impl Renderer {
         {
             full = true;
         }
-        let graphics_active = !term.graphics().is_empty();
-        if graphics_active || self.had_graphics {
+        let graphics = term.graphics();
+        let graphics_state = if graphics.is_empty() {
+            None
+        } else {
+            Some((graphics.revision(), term.view()))
+        };
+        if graphics_state != self.last_graphics
+            || (graphics_state.is_some() && graphics.has_placeholder_dependency())
+        {
             full = true;
         }
         let trail_active = frame.has_trail();
@@ -449,11 +456,18 @@ impl Renderer {
             self.dirty_rows.sort_unstable();
             self.dirty_rows.dedup();
         }
+        if !full
+            && graphics_state.is_some()
+            && !self.dirty_rows.is_empty()
+            && graphics.has_scaled(term.size)
+        {
+            full = true;
+        }
         self.has_blink = any_blink;
 
         self.last_cursor = new_cursor;
         self.last_blink_on = frame.blink_on;
-        self.had_graphics = graphics_active;
+        self.last_graphics = graphics_state;
         self.had_trail = trail_active;
         self.last_origin = Some(origin);
         self.last_term_size = Some(term.size);
@@ -576,20 +590,7 @@ impl Renderer {
                 this.cr.translate(origin_x, origin_y);
                 this.cr.rectangle(0.0, 0.0, grid_width, grid_height);
                 this.cr.clip();
-                if !graphics_empty {
-                    term.graphics()
-                        .paint(&this.cr, Layer::BelowBackground, term)?;
-                }
-                this.draw_backgrounds(term, view, 0..view.rows)?;
-                if !graphics_empty {
-                    term.graphics().paint(&this.cr, Layer::BelowText, term)?;
-                }
-                this.cr.set_antialias(Antialias::Default);
-                this.draw_text(term, view, 0..view.rows)?;
-                if !graphics_empty {
-                    term.graphics().paint(&this.cr, Layer::AboveText, term)?;
-                }
-                Ok(())
+                this.draw_grid_content(term, view, 0..view.rows, graphics_empty)
             })?;
 
             this.saved(|this| {
@@ -612,6 +613,7 @@ impl Renderer {
         preedit: &str,
     ) -> Result<(), Box<dyn Error>> {
         let screen_bg = resolve_default(Color::Background, &term.colors, term.reverse);
+        let graphics_empty = term.graphics().is_empty();
         let (cell_width, cell_height) = self.cell_px();
         let grid_width = f64::from(cell_width) * view.cols as f64;
         let grid_height = f64::from(cell_height) * view.rows as f64;
@@ -654,9 +656,7 @@ impl Renderer {
                         .rectangle(origin_x, origin_y, grid_width, grid_height);
                     this.cr.clip();
                     this.cr.translate(origin_x, origin_y);
-                    this.draw_backgrounds(term, view, start_row..end_row)?;
-                    this.cr.set_antialias(Antialias::Default);
-                    this.draw_text(term, view, start_row..end_row)
+                    this.draw_grid_content(term, view, start_row..end_row, graphics_empty)
                 })?;
             }
 
@@ -680,6 +680,29 @@ impl Renderer {
             }
             Ok(())
         })
+    }
+
+    fn draw_grid_content(
+        &mut self,
+        term: &Terminal,
+        view: Viewport,
+        rows: Range<usize>,
+        graphics_empty: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if !graphics_empty {
+            term.graphics()
+                .paint(&self.cr, Layer::BelowBackground, term)?;
+        }
+        self.draw_backgrounds(term, view, rows.clone())?;
+        if !graphics_empty {
+            term.graphics().paint(&self.cr, Layer::BelowText, term)?;
+        }
+        self.cr.set_antialias(Antialias::Default);
+        self.draw_text(term, view, rows)?;
+        if !graphics_empty {
+            term.graphics().paint(&self.cr, Layer::AboveText, term)?;
+        }
+        Ok(())
     }
 
     fn draw_backgrounds(
@@ -1202,6 +1225,9 @@ fn is_ascii_cell(cell: &Cell) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
     use super::*;
 
     #[test]
@@ -1238,6 +1264,66 @@ mod tests {
         let mut bytes = Vec::new();
         image.with_data(|data| bytes = data.to_vec()).unwrap();
         bytes
+    }
+
+    fn fresh_surface_bytes(
+        scale: f64,
+        term: &Terminal,
+        width: u32,
+        height: u32,
+        origin: (u32, u32),
+        focused: bool,
+        preedit: &str,
+    ) -> Vec<u8> {
+        let mut fresh = Renderer::new("Monospace 12", scale).unwrap();
+        let image = fresh
+            .draw(term, width, height, origin, focused, preedit)
+            .unwrap()
+            .clone();
+        surface_bytes(&image)
+    }
+
+    fn draw_checked(
+        renderer: &mut Renderer,
+        term: &Terminal,
+        width: u32,
+        height: u32,
+        damage: Option<Range<u32>>,
+    ) -> ImageSurface {
+        let expected = damage.as_slice();
+        let (actual, image) = draw_frame(renderer, term, width, height, (0, 0), false, "");
+        assert_eq!(actual, expected);
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(1.0, term, width, height, (0, 0), false, "")
+        );
+        image
+    }
+
+    fn solid_rgb(width: u16, height: u16, rgb: [u8; 3]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+        for _ in 0..usize::from(width) * usize::from(height) {
+            pixels.extend_from_slice(&rgb);
+        }
+        pixels
+    }
+
+    fn place_image(
+        term: &mut Terminal,
+        position: (u16, u16),
+        id: u32,
+        size: (u16, u16),
+        rgb: [u8; 3],
+        options: &str,
+    ) {
+        let (row, col) = position;
+        term.feed(format!("\x1b[{row};{col}H").as_bytes());
+        let encoded = STANDARD.encode(solid_rgb(size.0, size.1, rgb));
+        let command = format!(
+            "\x1b_Ga=T,i={id},s={},v={},f=24,{options};{encoded}\x1b\\",
+            size.0, size.1
+        );
+        term.feed(command.as_bytes());
     }
 
     fn pixel_at(image: &ImageSurface, x: usize, y: usize) -> u32 {
@@ -1763,8 +1849,12 @@ mod tests {
         assert_eq!(damage, vec![0..height]);
         assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
 
-        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
-        assert_eq!(damage, vec![0..height]);
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(
+            damage.is_empty(),
+            "static image should not damage the frame: {damage:?}"
+        );
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
 
         term.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
         let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
@@ -1897,5 +1987,240 @@ mod tests {
         let (_, fresh_image) =
             draw_frame(&mut fresh, &fresh_term, width, height, (0, 0), false, "");
         assert_eq!(surface_bytes(&image), surface_bytes(&fresh_image));
+    }
+
+    #[test]
+    fn graphics_edits_inside_and_outside_image_match_fresh_renderer() {
+        let (mut renderer, mut term, cell) = setup(
+            4,
+            3,
+            1.0,
+            b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\r\nCCCC\x1b[1;1H",
+        );
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 3;
+        let row = u32::from(cell.1);
+        place_image(
+            &mut term,
+            (1, 1),
+            42,
+            (cell.0 * 2, cell.1 * 2),
+            [255, 0, 0],
+            "z=0,C=1",
+        );
+        place_image(&mut term, (1, 4), 43, cell, [0, 255, 0], "z=-1,C=1");
+        place_image(
+            &mut term,
+            (2, 4),
+            44,
+            cell,
+            [0, 0, 255],
+            "z=-1073741825,C=1",
+        );
+        assert!(!term.graphics().has_scaled(term.size));
+
+        let image = draw_checked(&mut renderer, &term, width, height, Some(0..height));
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        let image = draw_checked(&mut renderer, &term, width, height, None);
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+
+        term.feed(b"\x1b[3;3HZ");
+        draw_checked(&mut renderer, &term, width, height, Some(2 * row..height));
+        term.feed(b"\x1b[1;4HY");
+        draw_checked(&mut renderer, &term, width, height, Some(0..row));
+        term.feed(b"\x1b[1;1HX");
+        let image = draw_checked(&mut renderer, &term, width, height, Some(0..row));
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        term.feed(b"\x1b[2;4HW");
+        draw_checked(&mut renderer, &term, width, height, Some(row..2 * row));
+
+        term.reverse = true;
+        draw_checked(&mut renderer, &term, width, height, Some(0..height));
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn graphics_replace_delete_and_alternate_match_fresh_renderer() {
+        let (mut renderer, mut term, cell) =
+            setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\x1b[1;1H");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let full = || Some(0..height);
+        place_image(&mut term, (1, 1), 42, cell, [255, 0, 0], "C=1");
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        place_image(&mut term, (1, 1), 42, cell, [0, 255, 0], "C=1");
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0x0000_ff00);
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        place_image(&mut term, (1, 1), 42, cell, [255, 0, 0], "C=1");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b[?1049h");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        place_image(&mut term, (1, 1), 7, cell, [0, 255, 0], "C=1");
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0x0000_ff00);
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b[?1049l");
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn graphics_history_view_changes_force_full_redraw() {
+        let (mut renderer, mut term, cell) = setup(
+            4,
+            3,
+            1.0,
+            b"\x1b[?12l\x1b[?25l0\r\n1\r\n2\r\n3\r\n4\x1b[1;1H",
+        );
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 3;
+        let full = || Some(0..height);
+        place_image(&mut term, (1, 1), 42, cell, [255, 0, 0], "C=1");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        let view = term.view();
+        term.scroll(1);
+        assert_ne!(term.view(), view);
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.scroll(-1);
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn virtual_graphics_always_full_redraw_matches_fresh_renderer() {
+        let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25l");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let full = || Some(0..height);
+        term.feed(b"\x1b_Ga=T,i=42,p=6,U=1,c=2,r=1,s=1,v=1,f=24,C=1;/wAA\x1b\\");
+        term.feed("\x1b[38;5;42;58;5;6m\u{10eeee}\u{305}\u{10eeee}".as_bytes());
+        term.feed(b"\x1b_Ga=T,i=7,p=1,P=42,Q=6,H=1,z=1,s=1,v=1,f=24,c=1,r=1,C=1;AP8A\x1b\\");
+        assert!(term.graphics().has_placeholder_dependency());
+
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, full());
+        term.feed(b"\x1b[2;1HZ");
+        draw_checked(&mut renderer, &term, width, height, full());
+    }
+
+    #[test]
+    fn graphics_scroll_and_clear_force_full_redraw() {
+        let (mut renderer, mut term, cell) =
+            setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\x1b[2;1H");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let full = || Some(0..height);
+        place_image(&mut term, (2, 1), 42, cell, [255, 0, 0], "C=1");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\r\n");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b[2J");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn graphics_animation_tick_forces_full_redraw() {
+        let (mut renderer, mut term, cell) =
+            setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\x1b[1;1H");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let full = || Some(0..height);
+        place_image(&mut term, (1, 1), 42, cell, [255, 0, 0], "C=1");
+        let green = STANDARD.encode(solid_rgb(cell.0, cell.1, [0, 255, 0]));
+        let frame = format!(
+            "\x1b_Ga=f,i=42,s={},v={},f=24;{green}\x1b\\",
+            cell.0, cell.1
+        );
+        term.feed(frame.as_bytes());
+        term.feed(b"\x1b_Ga=a,i=42,r=2,z=5,c=1,s=3\x1b\\");
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        let now = std::time::Instant::now() + Duration::from_millis(10);
+        let (dirty, _) = term.graphics_mut().tick(now);
+        assert!(dirty);
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0x0000_ff00);
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn scaled_graphics_edit_uses_full_redraw_and_matches_fresh_renderer() {
+        let (mut renderer, mut term, cell) =
+            setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\x1b[1;1H");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let full = || Some(0..height);
+        term.feed(b"\x1b[1;1H\x1b_Ga=T,i=42,s=1,v=1,f=24,c=2,r=2,C=1;/wAA\x1b\\");
+        assert!(term.graphics().has_scaled(term.size));
+        let image = draw_checked(&mut renderer, &term, width, height, full());
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b[2;4HZ");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn translucent_scaled_graphics_edit_matches_fresh_renderer() {
+        let (mut renderer, mut term, cell) = setup(
+            5,
+            3,
+            1.0,
+            b"\x1b[?12l\x1b[?25lAAAAA\r\nBBBBB\r\nCCCCC\x1b[1;1H",
+        );
+        let width = u32::from(cell.0) * 5;
+        let height = u32::from(cell.1) * 3;
+        let full = || Some(0..height);
+        let (sw, sh) = (5u16, 7u16);
+        let mut rgba = Vec::with_capacity(usize::from(sw) * usize::from(sh) * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                let alpha = if (x + y) % 2 == 0 { 0x80 } else { 0xc0 };
+                rgba.extend_from_slice(&[
+                    (u32::from(x) * 41 + u32::from(y) * 17) as u8,
+                    (u32::from(x) * 23 + u32::from(y) * 37) as u8,
+                    (u32::from(x) * 13 + u32::from(y) * 29) as u8,
+                    alpha,
+                ]);
+            }
+        }
+        let encoded = STANDARD.encode(rgba);
+        let command =
+            format!("\x1b[1;1H\x1b_Ga=T,i=77,s={sw},v={sh},f=32,c=3,r=2,C=1;{encoded}\x1b\\");
+        term.feed(command.as_bytes());
+        assert!(term.graphics().has_scaled(term.size));
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        term.feed(b"\x1b[1;2HX");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
     }
 }
