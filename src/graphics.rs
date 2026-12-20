@@ -5,8 +5,10 @@ pub mod animation;
 pub mod command;
 pub mod pixels;
 pub mod placeholder;
+pub mod placement;
 
 use command::Command;
+pub use placement::Layer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
