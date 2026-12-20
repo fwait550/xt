@@ -12,6 +12,8 @@ pangocairo = "0.22.9"
 png = "0.18.1"
 portable-pty = "0.9.0"
 rustix = { version = "1.1.6", features = ["fs", "shm", "process", "event"] }
+smithay-clipboard = "0.7.3"
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland"] }
 unicode-width = "0.2.3"
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 wl-clipboard-rs = "0.9.5"

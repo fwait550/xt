@@ -13,6 +13,7 @@ pub mod paste;
 pub mod render;
 pub mod session;
 pub mod terminal;
+pub mod window;
 
 fn main() {
     println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
