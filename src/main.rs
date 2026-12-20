@@ -1,5 +1,7 @@
 mod app;
 mod attributes;
+#[cfg(test)]
+mod bench;
 mod cli;
 mod config;
 mod cursor;

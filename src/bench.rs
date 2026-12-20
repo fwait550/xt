@@ -1,0 +1,277 @@
+//! Lightweight headless performance benchmark for manual release runs.
+use crate::config::Config;
+use crate::model::{Color, Row, WindowSize};
+use crate::render::Renderer;
+use crate::terminal::Terminal;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use std::hint::black_box;
+use std::time::Instant;
+const COLS: u16 = 120;
+const ROWS: u16 = 36;
+const CELL: (u16, u16) = (8, 16);
+const BOTTOM: usize = ROWS as usize - 1;
+const BOTTOM_CURSOR: Option<(usize, usize)> = Some((0, BOTTOM));
+const DEBUG: bool = cfg!(debug_assertions);
+const WARMUP: usize = 2;
+const ROUNDS: usize = 7;
+const ASCII_LINE: &[u8] =
+    b"2026-01-01T01:23:45Z INFO worker completed request /index.html in 14ms\r\n";
+const ASCII_TEXT: &str = "2026-01-01T01:23:45Z INFO worker completed request /index.html in 14ms";
+const ANSI_LINE: &[u8] = b"\x1b[32mINFO\x1b[0m GET \x1b[1;34m/api/test\x1b[0m 200 128 bytes\r\n";
+const ANSI_TEXT: &str = "INFO GET /api/test 200 128 bytes";
+const UNICODE_LINE: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。\r\n";
+const UNICODE_TEXT: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。";
+const CJK_LINE: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。e\u{301}。";
+const FIXED_LINE: &str = "xt bench row 00 0123456789 abcdefghijklmnopqrstuvwxyz";
+
+fn window(cols: u16, rows: u16, cell: (u16, u16)) -> WindowSize {
+    WindowSize {
+        num_cols: cols,
+        num_lines: rows,
+        cell_width: cell.0,
+        cell_height: cell.1,
+    }
+}
+
+fn measure(ops: usize, mut op: impl FnMut()) -> u128 {
+    for _ in 0..WARMUP {
+        for _ in 0..ops {
+            op();
+        }
+    }
+    let mut samples = [0u128; ROUNDS];
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..ops {
+            op();
+        }
+        *sample = start.elapsed().as_nanos() / ops as u128;
+    }
+    samples.sort_unstable();
+    samples[ROUNDS / 2]
+}
+
+fn report(scene: &str, ns: u128, checksum: u64) {
+    println!("{scene:<24} {ns:>12} ns/op  checksum={checksum:016x}");
+}
+
+fn mix(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn row_text(row: &Row) -> String {
+    let mut text = String::new();
+    for cell in &row.cells {
+        if cell.width == 0 {
+            continue;
+        }
+        text.push(cell.ch);
+        let extra: &str = &cell.extra;
+        text.push_str(extra);
+    }
+    text.trim_end_matches(' ').to_owned()
+}
+
+fn terminal_checksum(term: &Terminal) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for y in 0..usize::from(term.size.num_lines) {
+        mix(&mut hash, row_text(term.row(y)).as_bytes());
+    }
+    let (x, y) = term.cursor().unwrap_or((usize::MAX, usize::MAX));
+    mix(&mut hash, &(x as u64).to_le_bytes());
+    mix(&mut hash, &(y as u64).to_le_bytes());
+    hash
+}
+
+fn check_history(term: &mut Terminal, expected: &str) {
+    term.scroll(5000);
+    assert_eq!(term.view(), 5000);
+    assert_eq!(row_text(term.row(0)), expected);
+    term.scroll(-5000);
+    assert_eq!(term.view(), 0);
+}
+
+fn run_log(name: &str, line: &[u8], expected: &str) {
+    // Each op feeds 256 steady-state log lines after history is full.
+    let mut term = Terminal::new(window(COLS, ROWS, CELL));
+    term.feed(&line.repeat(5000 + usize::from(ROWS) + 64));
+    let payload = line.repeat(256);
+    let ns = measure(1, || term.feed(black_box(payload.as_slice())));
+    assert!(term.take_replies().is_empty());
+    assert_eq!(term.cursor(), BOTTOM_CURSOR);
+    assert_eq!(row_text(term.row(BOTTOM - 1)), expected);
+    if name == "log_ansi_256" {
+        assert_eq!(term.row(BOTTOM - 1).cells[0].style.fg, Color::Indexed(2));
+    }
+    check_history(&mut term, expected);
+    report(name, ns, terminal_checksum(&term));
+}
+
+fn run_resize() {
+    // Each op switches width once across 5000 short lines in history.
+    let mut term = Terminal::new(window(COLS, ROWS, CELL));
+    let input: String = (0..5000 + usize::from(ROWS) - 1)
+        .map(|i| format!("{i:05}\r\n"))
+        .collect();
+    term.feed(input.as_bytes());
+    const WIDTHS: [u16; 6] = [40, 80, 200, 30, 80, 120];
+    let mut index = 0usize;
+    let ns = measure(WIDTHS.len() * if DEBUG { 1 } else { 4 }, || {
+        let cols = WIDTHS[index % WIDTHS.len()];
+        index += 1;
+        term.resize(black_box(window(cols, ROWS, CELL)));
+    });
+    assert_eq!(term.size.num_cols, COLS);
+    assert_eq!(term.cursor(), BOTTOM_CURSOR);
+    assert_eq!(row_text(term.row(BOTTOM - 1)), "05034");
+    check_history(&mut term, "00000");
+    report("resize_5000_short", ns, terminal_checksum(&term));
+}
+
+fn render_setup() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
+    let mut config = Config::default();
+    config.cursor.blink = false;
+    config.cursor.unfocused_blink = false;
+    config.cursor.trail_duration = 0;
+    let mut renderer = Renderer::new(&config.font, 1.0).unwrap();
+    let cell = renderer.cell_size();
+    let mut term = Terminal::new(window(COLS, ROWS, cell));
+    term.configure(&config);
+    renderer.configure(config.cursor);
+    let width = u32::from(cell.0) * u32::from(COLS);
+    let height = u32::from(cell.1) * u32::from(ROWS);
+    (renderer, term, width, height, cell)
+}
+
+fn fixed_frame() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
+    let (renderer, mut term, width, height, cell) = render_setup();
+    let mut input: String = (0..usize::from(ROWS))
+        .map(|y| format!("\x1b[{};1H{FIXED_LINE}", y + 1))
+        .collect();
+    input.push_str("\x1b[36;1H");
+    term.feed(input.as_bytes());
+    assert_eq!(row_text(term.row(0)), FIXED_LINE);
+    assert_eq!(term.cursor(), BOTTOM_CURSOR);
+    (renderer, term, width, height, cell)
+}
+
+fn draw(renderer: &mut Renderer, term: &Terminal, width: u32, height: u32) {
+    let result = renderer.draw(black_box(term), width, height, (0, 0), true, "");
+    black_box(result.unwrap());
+}
+
+fn draw_frame(renderer: &mut Renderer, term: &Terminal, width: u32, height: u32) -> (u64, u32) {
+    let surface = renderer
+        .draw(term, width, height, (0, 0), true, "")
+        .unwrap();
+    let stride = surface.stride() as usize;
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut pixel = 0u32;
+    surface
+        .with_data(|data| {
+            mix(&mut hash, data);
+            let offset = 10 * stride + 10 * 4;
+            let bytes: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
+            pixel = u32::from_ne_bytes(bytes) & 0x00ff_ffff;
+        })
+        .unwrap();
+    (hash, pixel)
+}
+
+fn run_render_static() {
+    // Each op draws the same 120x36 frame.
+    let (mut renderer, term, width, height, _) = fixed_frame();
+    let ns = measure(if DEBUG { 1 } else { 16 }, || {
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(renderer.damage().is_empty());
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    report("render_static_120x36", ns, checksum);
+}
+
+fn run_render_edit() {
+    // Each op changes one cell on row 0 and redraws that row.
+    const A: &[u8] = b"\x1b7\x1b[1;1HA\x1b8";
+    const B: &[u8] = b"\x1b7\x1b[1;1HB\x1b8";
+    let (mut renderer, mut term, width, height, cell) = fixed_frame();
+    let mut last = b'x';
+    let ns = measure(if DEBUG { 1 } else { 4 }, || {
+        let (next, change) = if last == b'A' { (b'B', B) } else { (b'A', A) };
+        last = next;
+        term.feed(black_box(change));
+        draw(&mut renderer, &term, width, height);
+    });
+    assert_eq!(
+        renderer.damage(),
+        std::slice::from_ref(&(0..u32::from(cell.1)))
+    );
+    assert_eq!(term.row(0).cells[0].ch, char::from(last));
+    assert_eq!(&row_text(term.row(0))[1..], &FIXED_LINE[1..]);
+    assert_eq!(term.cursor(), BOTTOM_CURSOR);
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    report("render_edit_single_cell", ns, checksum);
+}
+
+fn run_render_unicode() {
+    // Each op toggles reverse to force a full redraw of the same CJK frame.
+    let (mut renderer, mut term, width, height, _) = render_setup();
+    let line = CJK_LINE.repeat(2);
+    let mut input: String = (0..usize::from(ROWS))
+        .map(|y| format!("\x1b[{};1H{}", y + 1, line))
+        .collect();
+    input.push_str("\x1b[1;120H");
+    term.feed(input.as_bytes());
+    assert_eq!(row_text(term.row(0)), line);
+    assert_eq!(term.cursor(), Some((119, 0)));
+    let row = term.row(0);
+    assert!(row.cells.iter().any(|cell| cell.width == 2));
+    let ns = measure(if DEBUG { 2 } else { 4 }, || {
+        term.reverse = !term.reverse;
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(!term.reverse);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    report("render_unicode_repeat", ns, checksum);
+}
+
+fn run_render_image() {
+    // Each op redraws the same 256x256 raw RGB image.
+    let (mut renderer, mut term, width, height, _) = render_setup();
+    let rgb: Vec<u8> = (0..256u32)
+        .flat_map(|y| (0..256u32).flat_map(move |x| [x as u8, y as u8, (x ^ y) as u8]))
+        .collect();
+    let encoded = STANDARD.encode(&rgb);
+    let mut apc = b"\x1b_Ga=T,f=24,s=256,v=256,i=1,C=1;".to_vec();
+    apc.extend_from_slice(encoded.as_bytes());
+    apc.extend_from_slice(b"\x1b\\");
+    term.feed(&apc);
+    let replies = term.take_replies();
+    assert!(replies.windows(2).any(|window| window == b"OK"));
+    assert!(!term.graphics().is_empty());
+    assert_eq!(term.cursor(), Some((0, 0)));
+    let ns = measure(if DEBUG { 1 } else { 4 }, || {
+        draw(&mut renderer, &term, width, height);
+    });
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, pixel) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(pixel, 0x000a_0a00);
+    report("render_image_256x256", ns, checksum);
+}
+
+#[test]
+#[ignore = "manual performance benchmark"]
+fn benchmark() {
+    run_log("log_ascii_256", ASCII_LINE, ASCII_TEXT);
+    run_log("log_ansi_256", ANSI_LINE, ANSI_TEXT);
+    run_log("log_unicode_256", UNICODE_LINE.as_bytes(), UNICODE_TEXT);
+    run_resize();
+    run_render_static();
+    run_render_edit();
+    run_render_unicode();
+    run_render_image();
+}
