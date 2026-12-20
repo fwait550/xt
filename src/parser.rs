@@ -222,6 +222,26 @@ impl Parser {
             }
 
             if b == ESC {
+                // Complete CSI with no embedded controls borrows the input directly;
+                // all other cases fall back to the original state machine.
+                if self.state == State::Ground && bytes.get(i + 1) == Some(&b'[') {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && end - start < CSI_LIMIT
+                        && (0x20..=0x3f).contains(&bytes[end])
+                    {
+                        end += 1;
+                    }
+                    if end < bytes.len() && (0x40..=0x7e).contains(&bytes[end]) {
+                        emit(Event::Csi {
+                            params: &bytes[start..end],
+                            final_byte: bytes[end],
+                        });
+                        i = end + 1;
+                        continue;
+                    }
+                }
                 self.enter(State::Escape);
                 i += 1;
                 continue;
@@ -674,6 +694,65 @@ mod tests {
                 final_byte: b'n',
             }]
         );
+    }
+
+    fn assert_chunked_consistent(stream: &[u8]) {
+        let whole = feed(&mut Parser::default(), stream);
+        let mut bytewise = Vec::new();
+        let mut parser = Parser::default();
+        for byte in stream {
+            bytewise.extend(feed(&mut parser, std::slice::from_ref(byte)));
+        }
+        assert_eq!(whole, bytewise, "bytewise mismatch");
+        for split in 0..=stream.len() {
+            let mut parser = Parser::default();
+            let events = feed_all(&mut parser, &[&stream[..split], &stream[split..]]);
+            assert_eq!(whole, events, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn complete_csi_fast_path_matches_chunks_and_boundaries() {
+        let mut stream = Vec::new();
+        for byte in 0x20..=0x3f {
+            stream.extend_from_slice(&[ESC, b'[', byte, b'm']);
+        }
+        for final_byte in 0x40..=0x7e {
+            stream.extend_from_slice(&[ESC, b'[', b'1', final_byte]);
+        }
+        assert_chunked_consistent(&stream);
+
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"\x1b[m".to_vec(),
+            b"\x1b[6n".to_vec(),
+            b"\x1b[6nok".to_vec(),
+            b"\x1b[38:2::10:20:30m".to_vec(),
+            b"\x1b[?1049h\x1b[?25l\x1b[6n".to_vec(),
+            b"\x1b[1\x00\r\x7f;2m".to_vec(),
+            b"\x1b[1;2\x18A".to_vec(),
+            b"\x1b[1;2\x1aA".to_vec(),
+            b"\x1b[1;2\x1b[6n".to_vec(),
+            b"\x1b[12\x80m\x1b[6n".to_vec(),
+            b"\x1b[12\xffmok".to_vec(),
+            b"\x1b[".to_vec(),
+            b"\x1b[6".to_vec(),
+            b"\xe4\xb8\x1b[6n".to_vec(),
+        ];
+        let mut max = b"\x1b[".to_vec();
+        max.resize(2 + CSI_LIMIT, b'1');
+        max.push(b'm');
+        cases.push(max);
+        let mut over = b"\x1b[".to_vec();
+        over.resize(2 + CSI_LIMIT + 1, b'1');
+        over.extend_from_slice(b"mok");
+        cases.push(over);
+        let mut max_control = b"\x1b[".to_vec();
+        max_control.resize(2 + CSI_LIMIT, b'1');
+        max_control.extend_from_slice(b"\rm");
+        cases.push(max_control);
+        for case in cases {
+            assert_chunked_consistent(&case);
+        }
     }
 
     #[test]
