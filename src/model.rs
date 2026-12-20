@@ -103,6 +103,7 @@ const EXTRA_SCALARS: u8 = 3;
 const EXTRA_BYTES: usize = 12;
 const EXTRA_LEN_MASK: u8 = 0x0f;
 const EXTRA_COUNT_SHIFT: u8 = 4;
+const ZWJ_BYTES: &[u8] = "\u{200d}".as_bytes();
 
 /// Inline storage for up to three combining scalars attached to a cell.
 ///
@@ -130,6 +131,14 @@ impl Extra {
             return "";
         }
         std::str::from_utf8(&self.bytes[..len]).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+
+    pub fn ends_with_zwj(&self) -> bool {
+        self.bytes[..self.byte_len()].ends_with(ZWJ_BYTES)
     }
 
     pub fn is_full(&self) -> bool {
@@ -355,5 +364,30 @@ mod tests {
         assert!(cell.extra.is_empty());
         assert_eq!(cell.extra, "");
         assert_eq!(cell.extra.chars().count(), 0);
+    }
+
+    #[test]
+    fn extra_zwj_and_empty_checks_use_visible_bytes() {
+        let mut extra = Extra::default();
+        assert!(extra.is_empty());
+        assert!(!extra.ends_with_zwj());
+
+        extra.push('\u{301}');
+        assert!(!extra.is_empty());
+        assert!(!extra.ends_with_zwj());
+        extra.push('\u{200d}');
+        assert!(extra.ends_with_zwj());
+        extra.push('\u{1f4bb}');
+        assert!(!extra.ends_with_zwj());
+
+        extra.clear();
+        assert!(extra.is_empty());
+        assert!(!extra.ends_with_zwj());
+
+        extra.push('\u{200d}');
+        assert!(extra.ends_with_zwj());
+        extra.clear();
+        assert!(extra.is_empty());
+        assert!(!extra.ends_with_zwj());
     }
 }

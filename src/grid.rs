@@ -855,6 +855,7 @@ impl Grid {
     }
 
     /// Mutable row relative to the live screen, ignoring scrollback.
+    #[cfg(test)]
     pub fn live_mut(&mut self, y: usize) -> &mut Row {
         assert!(y < self.rows, "row index out of bounds");
         let cols = self.cols;
@@ -1174,6 +1175,20 @@ impl Grid {
                 ..Cell::default()
             };
         }
+    }
+
+    /// Append a combining scalar to the cell at `(x, y)`.
+    ///
+    /// Only the cell column extends the dirty bound, so existing later content
+    /// and wide glyphs stay intact and the row stamp is invalidated.
+    pub fn append_extra(&mut self, y: usize, x: usize, ch: char) {
+        assert!(y < self.rows, "row index out of bounds");
+        if x >= self.cols {
+            return;
+        }
+        let cols = self.cols;
+        let row = self.visible[y].row_mut_to(cols, x + 1);
+        row.cells[x].extra.push(ch);
     }
 
     /// Write a run of ASCII bytes on live row `y` starting at column `x`.
@@ -3398,6 +3413,75 @@ mod tests {
             LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 12),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn append_extra_keeps_row_bounds_content_and_stamps() {
+        let colored = colored();
+        let mut g = Grid::new(12, 2, 4);
+        g.put(0, 5, '界', 2, colored);
+        let before = g.row_stamp(0).unwrap();
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 7),
+            _ => panic!("styled wide put should be rich"),
+        }
+
+        g.append_extra(0, 2, '\u{301}');
+        match &g.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 7);
+                assert_eq!(row.cells[2].extra, "\u{301}");
+                assert_eq!(row.cells[5].ch, '界');
+                assert_eq!(row.cells[5].width, 2);
+                assert_eq!(row.cells[6].width, 0);
+            }
+            _ => unreachable!(),
+        }
+        assert_ne!(g.row_stamp(0).unwrap(), before);
+
+        g.append_extra(0, 9, '\u{302}');
+        match &g.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 10);
+                assert_eq!(row.cells[9].extra, "\u{302}");
+                assert_eq!(row.cells[5].ch, '界');
+            }
+            _ => unreachable!(),
+        }
+
+        let mut ascii = Grid::new(8, 1, 0);
+        ascii.write_ascii(0, 0, b"hello", Style::default());
+        let before = ascii.row_stamp(0).unwrap();
+        ascii.append_extra(0, 1, '\u{301}');
+        match &ascii.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 5);
+                assert_eq!(row.cells[1].ch, 'e');
+                assert_eq!(row.cells[1].extra, "\u{301}");
+                assert_eq!(row.cells[4].ch, 'o');
+            }
+            _ => unreachable!(),
+        }
+        assert_ne!(ascii.row_stamp(0).unwrap(), before);
+
+        let mut wide = Grid::new(16, 1, 0);
+        wide.write_wide(0, 0, &['界'; 8], Style::default());
+        let before = wide.row_stamp(0).unwrap();
+        wide.append_extra(0, 2, '\u{301}');
+        match &wide.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 16);
+                assert_eq!(row.cells[0].ch, '界');
+                assert_eq!(row.cells[1].width, 0);
+                assert_eq!(row.cells[2].ch, '界');
+                assert_eq!(row.cells[2].extra, "\u{301}");
+                assert_eq!(row.cells[3].width, 0);
+                assert_eq!(row.cells[14].ch, '界');
+                assert_eq!(row.cells[15].width, 0);
+            }
+            _ => unreachable!(),
+        }
+        assert_ne!(wide.row_stamp(0).unwrap(), before);
     }
 
     #[test]

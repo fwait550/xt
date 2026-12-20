@@ -818,20 +818,16 @@ impl Terminal {
                         x = x.saturating_sub(1);
                     }
                     if let Some(prev) = row.cells.get(x) {
-                        let joined = prev.extra.ends_with('\u{200d}');
                         let cp = ch as u32;
-                        let skin_tone = (0x1f3fb..=0x1f3ff).contains(&cp);
-                        let prev_cp = prev.ch as u32;
-                        let flag = (0x1f1e6..=0x1f1ff).contains(&cp)
-                            && (0x1f1e6..=0x1f1ff).contains(&prev_cp)
-                            && prev.extra.is_empty();
-                        if width == 0 || joined || skin_tone || flag {
+                        let append = width == 0
+                            || prev.extra.ends_with_zwj()
+                            || (0x1f3fb..=0x1f3ff).contains(&cp)
+                            || ((0x1f1e6..=0x1f1ff).contains(&cp)
+                                && (0x1f1e6..=0x1f1ff).contains(&(prev.ch as u32))
+                                && prev.extra.is_empty());
+                        if append {
                             if !prev.extra.is_full() {
-                                if let Some(cell) =
-                                    self.screen_mut().grid.live_mut(cur_y).cells.get_mut(x)
-                                {
-                                    cell.extra.push(ch);
-                                }
+                                self.screen_mut().grid.append_extra(cur_y, x, ch);
                                 self.clear_selection();
                             }
                             return;
@@ -2443,6 +2439,28 @@ mod tests {
         assert_eq!(cell.width, 1);
         assert_eq!(cell.extra, "\u{305}");
         assert_eq!(placeholder.cursor(), Some((1, 0)));
+    }
+
+    #[test]
+    fn combining_append_keeps_row_content_and_selection_rules() {
+        let mut term = terminal(12, 2);
+        term.feed(b"ab\x1b[1;6HX\x1b[1;3H");
+        let before = term.row_stamp(0).unwrap();
+        term.start_selection(0, 0);
+        term.feed("\u{301}".as_bytes());
+        assert_eq!(term.row(0).cells[1].ch, 'b');
+        assert_eq!(term.row(0).cells[1].extra, "\u{301}");
+        assert_eq!(term.row(0).cells[5].ch, 'X');
+        assert_eq!(term.selection_text(), None);
+        assert_ne!(term.row_stamp(0).unwrap(), before);
+
+        let mut full = terminal(8, 2);
+        full.feed("e\u{301}\u{302}\u{303}".as_bytes());
+        full.start_selection(0, 0);
+        full.feed("\u{304}".as_bytes());
+        assert_eq!(full.row(0).cells[0].extra, "\u{301}\u{302}\u{303}");
+        assert!(full.selection_text().is_some());
+        assert_eq!(line(&full, 0), "e\u{301}\u{302}\u{303}");
     }
 
     #[test]
