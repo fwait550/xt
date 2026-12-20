@@ -1,6 +1,7 @@
 pub mod attributes;
 pub mod cli;
 pub mod config;
+pub mod graphics;
 pub mod grid;
 pub mod input;
 pub mod model;
