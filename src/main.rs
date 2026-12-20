@@ -1,3 +1,4 @@
+pub mod attributes;
 pub mod config;
 pub mod grid;
 pub mod model;
