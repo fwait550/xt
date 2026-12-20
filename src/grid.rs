@@ -1,7 +1,7 @@
 //! Scrollback-aware terminal grid.
 //!
 //! Live rows keep default blanks, plain default-style ASCII as compact
-//! deferred bytes, and default-style double-width glyphs as deferred chars,
+//! deferred bytes, and default-style compact mixed ASCII/double-width chars,
 //! expanding to a `Row` only on demand. Full-screen upward scrolls move rows
 //! through a bounded compact history ring; viewport-relative reads (`row`)
 //! decode only the visible history window into a small cache, while editing
@@ -18,9 +18,14 @@ use crate::model::{Cell, Row, Style};
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 const HOLE: u8 = 0x80;
-/// Minimum consecutive default-style wide glyphs before a blank row switches
-/// to deferred wide storage; shorter runs stay on the rich path.
+/// Minimum consecutive default-style wide glyphs before a cleared,
+/// previously non-empty Rich row switches to deferred wide storage; shorter
+/// runs stay on the rich path.
 const WIDE_DEFER_MIN: usize = 8;
+/// Minimum consecutive wide glyphs to switch a fresh, empty Ascii row to
+/// compact wide/mixed storage; two-glyph Chinese runs commonly mix with
+/// following ASCII text.
+const WIDE_DEFER_MIN_ASCII: usize = 2;
 
 pub struct Grid {
     pub cols: usize,
@@ -105,36 +110,80 @@ fn expand_ascii(bytes: &[u8], wrapped: bool, cols: usize) -> Row {
     Row { cells, wrapped }
 }
 
-fn push_wide_cells(cells: &mut Vec<Cell>, chars: &[char]) {
+fn push_compact_cells(cells: &mut Vec<Cell>, chars: &[char], cols: usize) {
     for &ch in chars {
-        cells.push(Cell {
-            ch,
-            extra: Default::default(),
-            width: 2,
-            style: Style::default(),
-            explicit_space: ch == ' ',
-        });
-        cells.push(Cell {
-            ch: ' ',
-            extra: Default::default(),
-            width: 0,
-            style: Style::default(),
-            explicit_space: false,
-        });
+        if ch.is_ascii() {
+            if cells.len() >= cols {
+                break;
+            }
+            cells.push(Cell {
+                ch,
+                extra: Default::default(),
+                width: 1,
+                style: Style::default(),
+                explicit_space: ch == ' ',
+            });
+        } else {
+            if cells.len() + 2 > cols {
+                break;
+            }
+            cells.push(Cell {
+                ch,
+                extra: Default::default(),
+                width: 2,
+                style: Style::default(),
+                explicit_space: ch == ' ',
+            });
+            cells.push(Cell {
+                ch: ' ',
+                extra: Default::default(),
+                width: 0,
+                style: Style::default(),
+                explicit_space: false,
+            });
+        }
     }
 }
 
-fn expand_wide(chars: &[char], wrapped: bool, cols: usize) -> Row {
+fn expand_compact(chars: &[char], wrapped: bool, cols: usize) -> Row {
     let mut cells = Vec::with_capacity(cols);
-    let count = chars.len().min(cols / 2);
-    push_wide_cells(&mut cells, &chars[..count]);
+    push_compact_cells(&mut cells, chars, cols);
     cells.resize_with(cols, Cell::default);
     Row { cells, wrapped }
 }
 
+fn clip_compact(chars: &mut Vec<char>, used: &mut usize, cols: usize) {
+    if *used <= cols {
+        return;
+    }
+    let len = chars.len();
+    if *used == len * 2 {
+        chars.truncate(cols / 2);
+        *used = chars.len() * 2;
+        return;
+    }
+    if *used == len {
+        chars.truncate(cols);
+        *used = chars.len();
+        return;
+    }
+    let mut width = 0;
+    let mut keep = 0;
+    for &ch in chars.iter() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if width + w > cols {
+            break;
+        }
+        width += w;
+        keep += 1;
+    }
+    chars.truncate(keep);
+    *used = width;
+}
+
 /// Deferred live row: compact ASCII bytes (`HOLE` marks unprinted blanks,
 /// ordinary spaces are explicit printed spaces), deferred default-style
-/// double-width chars (each occupies two columns), or an authoritative rich row.
+/// compact chars (ASCII is one column, non-ASCII two), or an authoritative rich row.
 enum LiveRow {
     Ascii {
         bytes: Vec<u8>,
@@ -144,6 +193,7 @@ enum LiveRow {
     },
     Wide {
         chars: Vec<char>,
+        used: usize,
         wrapped: bool,
         expanded: OnceCell<Row>,
         stamp: StampCell<Option<u64>>,
@@ -194,7 +244,7 @@ impl LiveRow {
     fn used(&self) -> usize {
         match self {
             LiveRow::Ascii { bytes, .. } => ascii_used(bytes),
-            LiveRow::Wide { chars, .. } => chars.len() * 2,
+            LiveRow::Wide { used, .. } => *used,
             LiveRow::Rich { row, dirty_end, .. } => used_to(row, *dirty_end),
         }
     }
@@ -202,13 +252,10 @@ impl LiveRow {
     fn first_width(&self) -> u8 {
         match self {
             LiveRow::Ascii { .. } => 1,
-            LiveRow::Wide { chars, .. } => {
-                if chars.is_empty() {
-                    1
-                } else {
-                    2
-                }
-            }
+            LiveRow::Wide { chars, .. } => match chars.first() {
+                Some(ch) if !ch.is_ascii() => 2,
+                _ => 1,
+            },
             LiveRow::Rich { row, .. } => row.cells.first().map_or(1, |cell| cell.width),
         }
     }
@@ -227,7 +274,7 @@ impl LiveRow {
                 wrapped,
                 expanded,
                 ..
-            } => expanded.get_or_init(|| expand_wide(chars, *wrapped, cols)),
+            } => expanded.get_or_init(|| expand_compact(chars, *wrapped, cols)),
         }
     }
 
@@ -254,14 +301,15 @@ impl LiveRow {
                 }
                 LiveRow::Wide {
                     chars,
+                    used,
                     wrapped,
                     expanded,
                     ..
                 } => {
-                    let dirty_end = (chars.len() * 2).min(cols).max(end);
+                    let dirty_end = used.min(cols).max(end);
                     let row = expanded
                         .into_inner()
-                        .unwrap_or_else(|| expand_wide(&chars, wrapped, cols));
+                        .unwrap_or_else(|| expand_compact(&chars, wrapped, cols));
                     (row, dirty_end)
                 }
                 LiveRow::Rich { .. } => unreachable!(),
@@ -305,14 +353,12 @@ impl LiveRow {
             }
             LiveRow::Wide {
                 chars,
+                used,
                 expanded,
                 stamp,
                 ..
             } => {
-                let count = cols / 2;
-                if chars.len() > count {
-                    chars.truncate(count);
-                }
+                clip_compact(chars, used, cols);
                 if let Some(row) = expanded.get_mut() {
                     fit_row(row, cols);
                 }
@@ -359,6 +405,13 @@ impl LiveRow {
 
     fn reset_blank(&mut self, cols: usize, style: Style) {
         if style == Style::default() {
+            if matches!(
+                self,
+                LiveRow::Wide { chars, used, .. } if !chars.is_empty() && *used == chars.len()
+            ) {
+                *self = LiveRow::blank();
+                return;
+            }
             match self {
                 LiveRow::Ascii {
                     bytes,
@@ -373,11 +426,13 @@ impl LiveRow {
                 }
                 LiveRow::Wide {
                     chars,
+                    used,
                     wrapped,
                     expanded,
                     stamp,
                 } => {
                     chars.clear();
+                    *used = 0;
                     *wrapped = false;
                     expanded.take();
                     stamp.set(None);
@@ -435,38 +490,45 @@ impl LiveRow {
         };
     }
 
-    /// Defer default-style double-width glyphs when appending to an existing
-    /// deferred wide row or starting one with a long enough batch.
+    /// Defer default-style compact ASCII/wide glyphs by appending to an
+    /// existing compact row or converting an Ascii tail / long blank wide batch.
     fn try_write_wide_default(&mut self, cols: usize, x: usize, chars: &[char]) -> bool {
         debug_assert!(!chars.is_empty());
         debug_assert!(x + chars.len() * 2 <= cols);
         if let LiveRow::Wide {
             chars: dst,
+            used,
             expanded,
             stamp,
             ..
         } = self
         {
-            if x != dst.len() * 2 {
+            if x != *used {
                 return false;
             }
             dst.extend_from_slice(chars);
+            *used += chars.len() * 2;
             expanded.take();
             stamp.set(None);
             return true;
         }
-        // Short runs are common in mixed output; keep them on the rich path
-        // instead of switching representation twice around neighboring text.
-        if chars.len() < WIDE_DEFER_MIN {
-            return false;
-        }
         if let LiveRow::Ascii { bytes, wrapped, .. } = self {
-            if x != 0 || !bytes.is_empty() {
+            if x != bytes.len() || bytes.contains(&HOLE) {
+                return false;
+            }
+            // A fresh ASCII row may start compact with two wide glyphs so a
+            // following mixed ASCII tail stays deferred; Rich keeps its threshold.
+            if bytes.is_empty() && chars.len() < WIDE_DEFER_MIN_ASCII {
                 return false;
             }
             let wrapped = *wrapped;
+            let used = bytes.len() + chars.len() * 2;
+            let mut compact = Vec::with_capacity(bytes.len() + chars.len());
+            compact.extend(bytes.iter().map(|&byte| byte as char));
+            compact.extend_from_slice(chars);
             *self = LiveRow::Wide {
-                chars: chars.to_vec(),
+                chars: compact,
+                used,
                 wrapped,
                 expanded: OnceCell::new(),
                 stamp: StampCell::new(None),
@@ -474,7 +536,7 @@ impl LiveRow {
             return true;
         }
         if let LiveRow::Rich { row, dirty_end, .. } = self {
-            if x != 0 {
+            if chars.len() < WIDE_DEFER_MIN || x != 0 {
                 return false;
             }
             let blank = *dirty_end == 0
@@ -487,6 +549,7 @@ impl LiveRow {
             let wrapped = row.wrapped;
             *self = LiveRow::Wide {
                 chars: chars.to_vec(),
+                used: chars.len() * 2,
                 wrapped,
                 expanded: OnceCell::new(),
                 stamp: StampCell::new(None),
@@ -507,13 +570,23 @@ fn content_rows(visible: &VecDeque<LiveRow>, minimum: usize) -> usize {
     end
 }
 
-/// Compact scrollback entry: plain ASCII rows store bytes only, wide rows
-/// store default-style wide chars only, and rich rows store only the used
+/// Compact scrollback entry: plain ASCII rows store bytes only, compact rows
+/// store default-style ASCII/wide chars, and rich rows store only the used
 /// prefix of cells.
 enum Saved {
-    Ascii { bytes: Vec<u8>, wrapped: bool },
-    Wide { chars: Vec<char>, wrapped: bool },
-    Rich { cells: Vec<Cell>, wrapped: bool },
+    Ascii {
+        bytes: Vec<u8>,
+        wrapped: bool,
+    },
+    Wide {
+        chars: Vec<char>,
+        used: usize,
+        wrapped: bool,
+    },
+    Rich {
+        cells: Vec<Cell>,
+        wrapped: bool,
+    },
 }
 
 fn clip_rich_cells(cells: &mut Vec<Cell>, cols: usize) {
@@ -562,23 +635,48 @@ impl Saved {
                     };
                 }
             }
-            LiveRow::Wide { chars, wrapped, .. } => {
-                let count = cols / 2;
-                if chars.len() > count {
-                    chars.truncate(count);
+            LiveRow::Wide {
+                chars,
+                used,
+                wrapped,
+                ..
+            } => {
+                clip_compact(chars, used, cols);
+                if !chars.is_empty() && *used == chars.len() {
+                    if let Saved::Ascii {
+                        bytes: dst,
+                        wrapped: dst_wrapped,
+                    } = self
+                    {
+                        dst.clear();
+                        dst.extend(chars.iter().map(|&ch| ch as u8));
+                        *dst_wrapped = *wrapped;
+                    } else {
+                        *self = Saved::Ascii {
+                            bytes: chars.iter().map(|&ch| ch as u8).collect(),
+                            wrapped: *wrapped,
+                        };
+                    }
+                    return;
                 }
                 if let Saved::Wide {
                     chars: dst,
+                    used: dst_used,
                     wrapped: dst_wrapped,
                 } = self
                 {
                     std::mem::swap(dst, chars);
+                    *dst_used = *used;
+                    *used = 0;
                     *dst_wrapped = *wrapped;
+                    chars.clear();
                 } else {
                     *self = Saved::Wide {
                         chars: std::mem::take(chars),
+                        used: *used,
                         wrapped: *wrapped,
                     };
+                    *used = 0;
                 }
             }
             LiveRow::Rich { row, dirty_end, .. } => {
@@ -617,13 +715,15 @@ impl Saved {
                     stamp: StampCell::new(None),
                 }
             }
-            Saved::Wide { mut chars, wrapped } => {
-                let count = cols / 2;
-                if chars.len() > count {
-                    chars.truncate(count);
-                }
+            Saved::Wide {
+                mut chars,
+                mut used,
+                wrapped,
+            } => {
+                clip_compact(&mut chars, &mut used, cols);
                 LiveRow::Wide {
                     chars,
+                    used,
                     wrapped,
                     expanded: OnceCell::new(),
                     stamp: StampCell::new(None),
@@ -656,7 +756,7 @@ impl Saved {
     fn width(&self) -> usize {
         match self {
             Saved::Ascii { bytes, .. } => bytes.len(),
-            Saved::Wide { chars, .. } => chars.len() * 2,
+            Saved::Wide { used, .. } => *used,
             Saved::Rich { cells, .. } => cells.len(),
         }
     }
@@ -664,13 +764,10 @@ impl Saved {
     fn first_width(&self) -> u8 {
         match self {
             Saved::Ascii { .. } => 1,
-            Saved::Wide { chars, .. } => {
-                if chars.is_empty() {
-                    1
-                } else {
-                    2
-                }
-            }
+            Saved::Wide { chars, .. } => match chars.first() {
+                Some(ch) if !ch.is_ascii() => 2,
+                _ => 1,
+            },
             Saved::Rich { cells, .. } => cells.first().map_or(1, |cell| cell.width),
         }
     }
@@ -692,8 +789,8 @@ impl Saved {
                 bytes.truncate(cols);
                 trim_ascii_holes(bytes);
             }
-            Saved::Wide { chars, .. } => {
-                chars.truncate(cols / 2);
+            Saved::Wide { chars, used, .. } => {
+                clip_compact(chars, used, cols);
             }
             Saved::Rich { cells, .. } => {
                 cells.truncate(cols);
@@ -719,9 +816,8 @@ impl Saved {
                 push_ascii_cells(&mut dest.cells, &bytes[..count]);
                 dest.wrapped = *wrapped;
             }
-            Saved::Wide { chars, wrapped } => {
-                let count = chars.len().min(cols / 2);
-                push_wide_cells(&mut dest.cells, &chars[..count]);
+            Saved::Wide { chars, wrapped, .. } => {
+                push_compact_cells(&mut dest.cells, chars, cols);
                 dest.wrapped = *wrapped;
             }
             Saved::Rich { cells, wrapped } => {
@@ -1109,8 +1205,28 @@ impl Grid {
         let width = if width == 2 && x + 2 > cols { 1 } else { width };
         if width == 2
             && style == Style::default()
+            && !ch.is_ascii()
             && self.visible[y].try_write_wide_default(cols, x, &[ch])
         {
+            return;
+        }
+        if width == 1
+            && style == Style::default()
+            && ch.is_ascii()
+            && let LiveRow::Wide {
+                chars,
+                used,
+                expanded,
+                stamp,
+                ..
+            } = &mut self.visible[y]
+            && x == *used
+            && (!chars.is_empty() || chars.capacity() > 0)
+        {
+            chars.push(ch);
+            *used += 1;
+            expanded.take();
+            stamp.set(None);
             return;
         }
         if width == 1
@@ -1240,6 +1356,22 @@ impl Grid {
                 stamp.set(None);
                 return;
             }
+            if let LiveRow::Wide {
+                chars,
+                used,
+                expanded,
+                stamp,
+                ..
+            } = &mut self.visible[y]
+                && x == *used
+                && (!chars.is_empty() || (chars.capacity() > 0 && x + count < cols))
+            {
+                chars.extend(input.iter().map(|&byte| byte as char));
+                *used += count;
+                expanded.take();
+                stamp.set(None);
+                return;
+            }
             let convert = match &self.visible[y] {
                 LiveRow::Rich { row, dirty_end, .. } => {
                     x == 0
@@ -1302,6 +1434,10 @@ impl Grid {
         let cols = self.cols;
         let count = chars.len().min((cols - x) / 2);
         debug_assert_eq!(count, chars.len(), "write_wide must fit within one row");
+        debug_assert!(
+            chars.iter().all(|ch| !ch.is_ascii()),
+            "write_wide expects non-ASCII glyphs"
+        );
         if count == 0 {
             return;
         }
@@ -3630,6 +3766,7 @@ mod tests {
             Saved::Wide {
                 chars: stored,
                 wrapped,
+                ..
             } => {
                 assert_eq!(stored, &chars);
                 assert!(wrapped);
@@ -3669,6 +3806,7 @@ mod tests {
             Saved::Wide {
                 chars,
                 wrapped: false,
+                ..
             } => assert_eq!(chars, &first),
             _ => panic!("wide history expected"),
         }
@@ -3689,6 +3827,7 @@ mod tests {
             Saved::Wide {
                 chars,
                 wrapped: false,
+                ..
             } => assert_eq!(chars, &second),
             _ => panic!("wide history expected"),
         }
@@ -3757,7 +3896,8 @@ mod tests {
         assert_ne!(g.row_stamp(0).unwrap(), s1);
         let s2 = g.row_stamp(0).unwrap();
         g.write_ascii(0, 20, b"ab", Style::default());
-        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(matches!(g.visible[0], LiveRow::Wide { .. }));
+        assert_eq!(g.visible[0].used(), 22);
         assert_ne!(g.row_stamp(0).unwrap(), s2);
         let row = g.live(0);
         assert_eq!(row.cells[0].ch, '一');
@@ -3767,11 +3907,16 @@ mod tests {
         assert_eq!(row.cells[20].ch, 'a');
         assert_eq!(row.cells[21].ch, 'b');
 
-        // Short batches stay on the rich path; long ones may defer.
+        // Blank ASCII rows defer from two wide glyphs; one stays rich.
         let mut g = Grid::new(20, 1, 4);
-        let seven = ['中'; 7];
-        g.write_wide(0, 0, &seven, Style::default());
+        g.write_wide(0, 0, &['中'], Style::default());
         assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        let mut g = Grid::new(20, 1, 4);
+        let two = ['中', '文'];
+        g.write_wide(0, 0, &two, Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 4, .. }));
+        g.write_ascii(0, 4, b"ab", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 6, .. }));
         let mut g = Grid::new(20, 1, 4);
         g.write_wide(0, 0, &chars, Style::default());
         assert!(matches!(
@@ -3779,8 +3924,9 @@ mod tests {
             LiveRow::Wide { chars: stored, .. } if stored == &chars
         ));
 
-        // Blank rich rows need the same long-batch threshold to switch to wide.
+        // Blank rich rows keep the larger threshold to switch to wide.
         let colored = colored();
+        let seven = ['中'; 7];
         let mut g = Grid::new(20, 1, 4);
         g.put(0, 0, 'X', 1, colored);
         g.scroll(0, 1, 1, Style::default());
@@ -3826,7 +3972,8 @@ mod tests {
         let mut g = Grid::new(8, 1, 4);
         g.write_ascii(0, 0, b"A ", Style::default());
         g.put(0, 2, '中', 2, Style::default());
-        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(matches!(g.visible[0], LiveRow::Wide { .. }));
+        assert_eq!(g.visible[0].used(), 4);
         assert_eq!(g.live(0).cells[0].ch, 'A');
         assert_eq!(g.live(0).cells[1].ch, ' ');
         assert!(g.live(0).cells[1].explicit_space);
@@ -3902,5 +4049,180 @@ mod tests {
         assert_eq!(row.cells[1].width, 0);
         assert_eq!(row.cells[2].ch, '二');
         assert_eq!(row.cells[3].width, 0);
+    }
+
+    #[test]
+    fn compact_mixed_appends_ascii_wide_and_clips_without_splitting() {
+        let mut g = Grid::new(12, 1, 4);
+        g.write_ascii(0, 0, b"AB ", Style::default());
+        g.write_wide(0, 3, &['中', '文'], Style::default());
+        match &g.visible[0] {
+            LiveRow::Wide {
+                chars,
+                used,
+                expanded,
+                ..
+            } => {
+                assert_eq!(chars, &['A', 'B', ' ', '中', '文']);
+                assert_eq!(*used, 7);
+                assert!(expanded.get().is_none());
+            }
+            _ => panic!("mixed row should be compact"),
+        }
+        assert_eq!(g.visible[0].used(), 7);
+        let row = g.live(0);
+        assert_eq!(row.cells[0].ch, 'A');
+        assert_eq!(row.cells[1].ch, 'B');
+        assert_eq!(row.cells[2].ch, ' ');
+        assert!(row.cells[2].explicit_space);
+        assert_eq!(row.cells[3].ch, '中');
+        assert_eq!(row.cells[3].width, 2);
+        assert_eq!(row.cells[4].width, 0);
+        assert_eq!(row.cells[5].ch, '文');
+        assert_eq!(row.cells[5].width, 2);
+        assert_eq!(row.cells[6].width, 0);
+
+        let before = g.row_stamp(0).unwrap();
+        g.write_ascii(0, 7, b"C D", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 10, .. }));
+        assert_ne!(g.row_stamp(0).unwrap(), before);
+        let row = g.live(0);
+        assert_eq!(row.cells[7].ch, 'C');
+        assert_eq!(row.cells[8].ch, ' ');
+        assert!(row.cells[8].explicit_space);
+        assert_eq!(row.cells[9].ch, 'D');
+
+        let before = g.row_stamp(0).unwrap();
+        g.put(0, 10, ' ', 1, Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 11, .. }));
+        assert_ne!(g.row_stamp(0).unwrap(), before);
+        let before = g.row_stamp(0).unwrap();
+        g.put(0, 11, 'Z', 1, Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 12, .. }));
+        assert_ne!(g.row_stamp(0).unwrap(), before);
+        let row = g.live(0);
+        assert_eq!(row.cells[10].ch, ' ');
+        assert!(row.cells[10].explicit_space);
+        assert_eq!(row.cells[11].ch, 'Z');
+
+        g.scroll(0, 1, 1, Style::default());
+        match &g.history[0] {
+            Saved::Wide { chars, used, .. } => {
+                assert_eq!(chars, &['A', 'B', ' ', '中', '文', 'C', ' ', 'D', ' ', 'Z']);
+                assert_eq!(*used, 12);
+            }
+            _ => panic!("mixed history should stay compact"),
+        }
+        g.scroll_view(1);
+        let row = g.row(0);
+        assert_eq!(row.cells[2].ch, ' ');
+        assert!(row.cells[2].explicit_space);
+        assert_eq!(row.cells[8].ch, ' ');
+        assert!(row.cells[8].explicit_space);
+        assert_eq!(row.cells[10].ch, ' ');
+        assert!(row.cells[10].explicit_space);
+        g.scroll_view(-1);
+
+        let mut g = Grid::new(10, 1, 4);
+        g.write_ascii(0, 0, b"AB ", Style::default());
+        g.write_wide(0, 3, &['中', '文', '字'], Style::default());
+        assert_eq!(g.visible[0].used(), 9);
+        let _ = g.resize_fixed(6, 1, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Wide { chars, used, .. } => {
+                assert_eq!(chars, &['A', 'B', ' ', '中']);
+                assert_eq!(*used, 5);
+            }
+            _ => unreachable!(),
+        }
+        let row = g.live(0);
+        assert_eq!(row.cells[3].ch, '中');
+        assert_eq!(row.cells[3].width, 2);
+        assert!(is_blank(&row.cells[5]));
+        let _ = g.resize_fixed(4, 1, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Wide { chars, used, .. } => {
+                assert_eq!(chars, &['A', 'B', ' ']);
+                assert_eq!(*used, 3);
+            }
+            _ => unreachable!(),
+        }
+        assert!(is_blank(&g.live(0).cells[3]));
+
+        let mut g = Grid::new(8, 1, 0);
+        g.write_ascii(0, 2, b"A", Style::default());
+        g.write_wide(0, 3, &['中'], Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        let row = g.live(0);
+        assert!(is_blank(&row.cells[0]));
+        assert!(is_blank(&row.cells[1]));
+        assert_eq!(row.cells[2].ch, 'A');
+        assert_eq!(row.cells[3].ch, '中');
+        assert_eq!(row.cells[3].width, 2);
+        let mut g = Grid::new(4, 1, 0);
+        g.put(0, 0, 'A', 2, Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert_eq!(g.live(0).cells[0].width, 2);
+        assert_eq!(g.live(0).cells[1].width, 0);
+        let mut g = Grid::new(4, 1, 0);
+        g.put(0, 0, '中', 1, Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert_eq!(g.live(0).cells[0].ch, '中');
+        assert_eq!(g.live(0).cells[0].width, 1);
+    }
+
+    #[test]
+    fn compact_mixed_reuses_vec_and_restores_ascii_compression() {
+        let mut g = Grid::new(8, 1, 1);
+        g.write_ascii(0, 0, b"ab", Style::default());
+        g.write_wide(0, 2, &['中'], Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 4, .. }));
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Wide { used: 4, .. }));
+
+        g.write_ascii(0, 0, b"cd", Style::default());
+        g.write_wide(0, 2, &['文'], Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        match &g.history[0] {
+            Saved::Wide { chars, used, .. } => {
+                assert_eq!(chars, &['c', 'd', '文']);
+                assert_eq!(*used, 4);
+            }
+            _ => panic!("mixed history expected"),
+        }
+        let ptr = match &g.visible[0] {
+            LiveRow::Wide { chars, used, .. } => {
+                assert!(chars.is_empty());
+                assert_eq!(*used, 0);
+                assert!(chars.capacity() >= 3);
+                chars.as_ptr()
+            }
+            _ => panic!("mixed row should stay compact blank"),
+        };
+
+        g.write_ascii(0, 0, b"ef", Style::default());
+        g.write_wide(0, 2, &['日'], Style::default());
+        match &g.visible[0] {
+            LiveRow::Wide { chars, used, .. } => {
+                assert_eq!(chars, &['e', 'f', '日']);
+                assert_eq!(*used, 4);
+                assert_eq!(chars.as_ptr(), ptr);
+            }
+            _ => panic!("mixed row should stay compact"),
+        }
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Wide { used: 4, .. }));
+
+        assert!(matches!(&g.visible[0], LiveRow::Wide { chars, .. } if chars.is_empty()));
+        g.write_ascii(0, 0, b"plain", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Wide { used: 5, .. }));
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Ascii { bytes, .. } if bytes == b"plain"));
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes.is_empty()));
+        g.write_ascii(0, 0, b"next", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"next"));
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Ascii { bytes, .. } if bytes == b"next"));
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes.is_empty()));
     }
 }
