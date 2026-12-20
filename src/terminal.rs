@@ -328,8 +328,8 @@ impl Terminal {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
             Event::AsciiLine(bytes) => self.print_ascii_line(bytes),
-            Event::Text(text) => self.print_text(text),
             Event::Wide(chars) => self.print_wide(chars),
+            Event::Unicode(chars) => self.print_unicode(chars),
             Event::Print(ch) => self.print_char(ch),
             Event::Control(byte) => self.control(byte),
             Event::Escape {
@@ -741,25 +741,15 @@ impl Terminal {
         (screen.grid.cols.saturating_sub(screen.cursor.x) / 2).min(WIDE_BATCH)
     }
 
-    fn print_text(&mut self, text: &str) {
-        let mut chars = text.chars().peekable();
-        let mut batch = ['\0'; WIDE_BATCH];
-        while let Some(&ch) = chars.peek() {
-            if wide_two(ch as u32) {
-                let mut len = 0;
-                while len < WIDE_BATCH {
-                    let Some(next) = chars.next_if(|&ch| wide_two(ch as u32)) else {
-                        break;
-                    };
-                    batch[len] = next;
-                    len += 1;
-                }
-                self.print_wide(&batch[..len]);
+    fn print_unicode(&mut self, mut chars: &[char]) {
+        while !chars.is_empty() {
+            if wide_two(chars[0] as u32) {
+                let count = chars.iter().take_while(|&&ch| wide_two(ch as u32)).count();
+                self.print_wide(&chars[..count]);
+                chars = &chars[count..];
             } else {
-                let Some(ch) = chars.next() else {
-                    break;
-                };
-                self.print_char(ch);
+                self.print_char(chars[0]);
+                chars = &chars[1..];
             }
         }
     }
