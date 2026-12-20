@@ -327,6 +327,7 @@ impl Terminal {
     fn handle_event(&mut self, event: Event<'_>, handler: &mut PasteHandler<'_>) {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
+            Event::AsciiLine(bytes) => self.print_ascii_line(bytes),
             Event::Text(text) => self.print_text(text),
             Event::Wide(chars) => self.print_wide(chars),
             Event::Print(ch) => self.print_char(ch),
@@ -638,19 +639,22 @@ impl Terminal {
         self.write_scalar(ch, width);
     }
 
-    fn print_ascii(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let single_shift = self.single_shift;
-        let cursor = &self.screen().cursor;
-        let special = self.insert
-            || single_shift.is_some()
+    fn ascii_special(&self, cursor: &Cursor) -> bool {
+        self.insert
+            || self.single_shift.is_some()
             || cursor
                 .line_drawing
                 .get(cursor.charset)
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(false)
+    }
+
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let cursor = &self.screen().cursor;
+        let special = self.ascii_special(cursor);
         if special {
             for &byte in bytes {
                 self.print_char(byte as char);
@@ -699,6 +703,31 @@ impl Terminal {
             }
         }
         self.clear_selection();
+    }
+
+    fn print_ascii_line(&mut self, bytes: &[u8]) {
+        let fast = {
+            let screen = self.screen();
+            let cursor = &screen.cursor;
+            !bytes.is_empty()
+                && !cursor.wrap
+                && cursor.charset == 0
+                && !self.ascii_special(cursor)
+                && bytes.len() <= screen.grid.cols.saturating_sub(cursor.x)
+        };
+        if fast {
+            {
+                let screen = self.screen_mut();
+                let (y, x, style) = (screen.cursor.y, screen.cursor.x, screen.cursor.style);
+                screen.grid.write_ascii(y, x, bytes, style);
+            }
+            self.last_printed = bytes.last().map(|&byte| byte as char);
+            self.clear_selection();
+        } else {
+            self.print_ascii(bytes);
+        }
+        self.screen_mut().cursor.x = 0;
+        self.advance(1);
     }
 
     fn wide_batch_capacity(&self) -> usize {
@@ -2916,5 +2945,61 @@ mod tests {
                 assert_same_terminal(&mut whole, &mut split, 4);
             }
         }
+    }
+
+    #[test]
+    fn ascii_line_fast_path_matches_split_and_fallback() {
+        let cases: [(&[u8], u16, u16); 10] = [
+            (b"one\r\ntwo\r\nthree\r\n", 5, 3),
+            (b"\x1b[31mred\r\n\x1b[0m\x1b[1;34mblue\r\n\x1b[0m", 8, 3),
+            (b"abcdef\r\nxy\r\n", 4, 3),
+            (b"abcd\r\n", 4, 2),
+            (b"a\r\nb\r\n", 1, 3),
+            (b"\x1b[?7labcdef\r\nxy\r\n", 4, 3),
+            (b"\x1b[20hone\r\ntwo\r\n\x1b[20l", 5, 2),
+            (b"\x1b[2;3r\x1b[?6h1\r\n2\r\n3\r\n4\r\n\x1b[r5\r\n", 4, 4),
+            (b"main\r\n\x1b[?1049h1\r\n2\r\n3\r\n\x1b[?1049lc\r\n", 4, 3),
+            (
+                b"\x1b[4hab\r\ncd\x1b[4l\x1b(0q\r\n\x1b(B\x1b)0\x1bNab\r\n",
+                4,
+                3,
+            ),
+        ];
+        for (stream, cols, rows) in cases {
+            let (mut whole, mut split) = (terminal(cols, rows), terminal(cols, rows));
+            whole.feed(stream);
+            for byte in stream {
+                split.feed(std::slice::from_ref(byte));
+            }
+            assert_same_terminal(&mut whole, &mut split, usize::from(rows));
+        }
+        let mut rep = terminal(5, 3);
+        rep.feed(b"ab\r\n\x1b[2bX\r\n");
+        assert_eq!(line(&rep, 1), "bbX");
+        let mut sel = terminal(4, 2);
+        sel.feed(b"a\r\nb\r\n");
+        sel.start_selection(0, 0);
+        sel.update_selection(0, 0);
+        sel.feed(b"c\r\n");
+        assert_eq!(sel.selection_bounds(), None);
+        assert_eq!(line(&sel, 0), "c");
+        let red = b"\x1b_Ga=T,f=24,i=42,s=1,v=1,C=1;/wAA\x1b\\";
+        let mut graphics = terminal(5, 2);
+        graphics.feed(red);
+        graphics.feed(b"ab\r\ncd\r\n");
+        let mut graphics_split = terminal(5, 2);
+        graphics_split.feed(red);
+        for byte in b"ab\r\ncd\r\n" {
+            graphics_split.feed(std::slice::from_ref(byte));
+        }
+        assert_same_terminal(&mut graphics, &mut graphics_split, 2);
+        assert_eq!(
+            graphics.graphics().has_absolute(),
+            graphics_split.graphics().has_absolute()
+        );
+        assert_eq!(
+            graphics.graphics().is_empty(),
+            graphics_split.graphics().is_empty()
+        );
     }
 }

@@ -21,6 +21,7 @@ pub(crate) const WIDE_BATCH: usize = 64;
 pub enum Event<'a> {
     Print(char),
     Ascii(&'a [u8]),
+    AsciiLine(&'a [u8]),
     Text(&'a str),
     Wide(&'a [char]),
     Control(u8),
@@ -269,8 +270,13 @@ impl Parser {
                     if b < 0x80 {
                         let rest = &bytes[i..];
                         let len = ascii_run(rest);
-                        emit(Event::Ascii(&rest[..len]));
-                        i += len;
+                        if rest[len..].starts_with(b"\r\n") {
+                            emit(Event::AsciiLine(&rest[..len]));
+                            i += len + 2;
+                        } else {
+                            emit(Event::Ascii(&rest[..len]));
+                            i += len;
+                        }
                     } else if self.have == 0 {
                         let count = decode_wide(&bytes[i..], &mut wide);
                         if count > 0 {
@@ -548,6 +554,11 @@ mod tests {
             Event::Print(c) => events.push(OwnedEvent::Print(c)),
             Event::Ascii(bytes) => {
                 events.extend(bytes.iter().map(|&byte| OwnedEvent::Print(byte as char)));
+            }
+            Event::AsciiLine(bytes) => {
+                events.extend(bytes.iter().map(|&byte| OwnedEvent::Print(byte as char)));
+                events.push(OwnedEvent::Control(b'\r'));
+                events.push(OwnedEvent::Control(b'\n'));
             }
             Event::Text(text) => {
                 events.extend(text.chars().map(OwnedEvent::Print));
@@ -1476,5 +1487,38 @@ mod tests {
             seen += 1;
         });
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn ascii_line_merges_complete_printable_runs_only() {
+        let mut parser = Parser::default();
+        let mut line = None;
+        let mut rest = 0;
+        parser.advance(b"ab\r\ncd", |event| match event {
+            Event::AsciiLine(bytes) => line = Some(bytes.to_vec()),
+            Event::Ascii(bytes) => rest += bytes.len(),
+            other => panic!("unexpected event {other:?}"),
+        });
+        assert_eq!(line.as_deref(), Some(b"ab".as_slice()));
+        assert_eq!(rest, 2);
+
+        let mut parser = Parser::default();
+        let mut lines = 0;
+        let mut controls = Vec::new();
+        let chunks: [&[u8]; 3] = [b"ab\r", b"\n", b"\r\n"];
+        for chunk in chunks {
+            parser.advance(chunk, |event| match event {
+                Event::AsciiLine(_) => lines += 1,
+                Event::Ascii(_) => {}
+                Event::Control(byte) => controls.push(byte),
+                other => panic!("unexpected event {other:?}"),
+            });
+        }
+        assert_eq!(lines, 0);
+        assert_eq!(controls, [b'\r', b'\n', b'\r', b'\n']);
+
+        assert_chunked_consistent(
+            b"ab\r\ncd\r\n\x07x\r\n\x1b[31my\r\n\xe4\xb8\xad\r\n\x1b[1\r\n;2m",
+        );
     }
 }
