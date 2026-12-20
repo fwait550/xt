@@ -37,6 +37,10 @@ const WRAP_TEXT: &str = concat!(
 );
 const CJK_LINE: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。e\u{301}。";
 const FIXED_LINE: &str = "xt bench row 00 0123456789 abcdefghijklmnopqrstuvwxyz";
+const IMAGE_PIXEL: u32 = 0x000a_0a00;
+const IMAGE_EDIT_A: &[u8] = b"\x1b7\x1b[36;120HA\x1b8";
+const IMAGE_EDIT_B: &[u8] = b"\x1b7\x1b[36;120HB\x1b8";
+const IMAGE_EDIT_RESTORE: &[u8] = b"\x1b7\x1b[36;120H\x1b[K\x1b8";
 
 fn window(cols: u16, rows: u16, cell: (u16, u16)) -> WindowSize {
     WindowSize {
@@ -297,28 +301,69 @@ fn run_render_unicode() {
     report("render_unicode_repeat", ns, checksum);
 }
 
-fn run_render_image() {
-    // Each op redraws the same 256x256 raw RGB image.
-    let (mut renderer, mut term, width, height, _) = render_setup();
+fn image_setup() -> (Renderer, Terminal, u32, u32) {
+    let (renderer, mut term, width, height, _) = render_setup();
     let rgb: Vec<u8> = (0..256u32)
         .flat_map(|y| (0..256u32).flat_map(move |x| [x as u8, y as u8, (x ^ y) as u8]))
         .collect();
     let encoded = STANDARD.encode(&rgb);
-    let mut apc = b"\x1b_Ga=T,f=24,s=256,v=256,i=1,C=1;".to_vec();
-    apc.extend_from_slice(encoded.as_bytes());
-    apc.extend_from_slice(b"\x1b\\");
-    term.feed(&apc);
-    let replies = term.take_replies();
-    assert!(replies.windows(2).any(|window| window == b"OK"));
-    assert!(!term.graphics().is_empty());
-    assert_eq!(term.cursor(), Some((0, 0)));
-    let ns = measure(if DEBUG { 1 } else { 4 }, || {
+    let apc = format!("\x1b_Ga=T,f=24,s=256,v=256,i=1,C=1;{encoded}\x1b\\");
+    term.feed(apc.as_bytes());
+    assert!(term.take_replies().windows(2).any(|window| window == b"OK"));
+    assert!(!term.graphics().is_empty() && term.cursor() == Some((0, 0)));
+    (renderer, term, width, height)
+}
+
+fn run_render_image() {
+    // Each op toggles reverse to force a full redraw of the same 256x256 image.
+    let (mut renderer, mut term, width, height) = image_setup();
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    let ns = measure(if DEBUG { 2 } else { 4 }, || {
+        term.reverse = !term.reverse;
         draw(&mut renderer, &term, width, height);
     });
+    assert!(!term.reverse);
     assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    assert!(!term.graphics().is_empty());
     let (checksum, pixel) = draw_frame(&mut renderer, &term, width, height);
-    assert_eq!(pixel, 0x000a_0a00);
+    assert_eq!((pixel, checksum), (IMAGE_PIXEL, baseline));
     report("render_image_256x256", ns, checksum);
+}
+
+fn run_render_image_static() {
+    // Each op requests a frame without changing the image or text.
+    let (mut renderer, term, width, height) = image_setup();
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    let ns = measure(if DEBUG { 1 } else { 16 }, || {
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(!term.graphics().is_empty());
+    let (checksum, pixel) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!((pixel, checksum), (IMAGE_PIXEL, baseline));
+    report("render_image_static", ns, checksum);
+}
+
+fn run_render_image_edit() {
+    // Each op alternates the last cell. Restore the blank cell after timing.
+    let (mut renderer, mut term, width, height) = image_setup();
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    let seqs = [IMAGE_EDIT_A, IMAGE_EDIT_B];
+    let mut last = 1usize;
+    let ns = measure(if DEBUG { 1 } else { 4 }, || {
+        last ^= 1;
+        term.feed(black_box(seqs[last]));
+        draw(&mut renderer, &term, width, height);
+    });
+    let cell = &term.row(BOTTOM).cells[COLS as usize - 1];
+    assert!(cell.ch != ' ' && cell.ch == char::from(b"AB"[last]));
+    assert!(!term.graphics().is_empty());
+    let (edited, pixel) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(pixel, IMAGE_PIXEL);
+    assert_ne!(edited, baseline);
+    term.feed(IMAGE_EDIT_RESTORE);
+    let (checksum, pixel) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!((pixel, checksum), (IMAGE_PIXEL, baseline));
+    report("render_image_edit", ns, checksum);
 }
 
 fn run_copy_case(name: &str, width: u32, height: u32, rows: Option<&[Range<u32>]>, ops: usize) {
@@ -414,4 +459,6 @@ fn benchmark() {
     run_render_edit();
     run_render_unicode();
     run_render_image();
+    run_render_image_static();
+    run_render_image_edit();
 }
