@@ -7,6 +7,7 @@ mod pixels;
 mod placeholder;
 mod placement;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::time::Instant;
@@ -25,6 +26,8 @@ const MAX_IMAGES: usize = 4096;
 const MAX_PLACEMENTS: usize = 8192;
 const QUOTA: usize = 320 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+const SURFACE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const SURFACE_CACHE_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
@@ -63,6 +66,103 @@ struct Image {
     transient: bool,
 }
 
+struct CachedSurface {
+    surface: ImageSurface,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct SurfaceCache {
+    entries: HashMap<u64, CachedSurface>,
+    bytes: usize,
+    clock: u64,
+    budget: usize,
+    max_entries: usize,
+}
+
+impl Default for SurfaceCache {
+    fn default() -> Self {
+        Self::new(SURFACE_CACHE_BYTES, SURFACE_CACHE_ENTRIES)
+    }
+}
+
+fn surface_bytes(surface: &ImageSurface) -> usize {
+    let stride = usize::try_from(surface.stride()).unwrap_or(0);
+    let height = usize::try_from(surface.height()).unwrap_or(0);
+    stride.saturating_mul(height)
+}
+
+impl SurfaceCache {
+    fn new(budget: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            budget,
+            max_entries,
+        }
+    }
+
+    fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.budget && self.max_entries != 0
+    }
+
+    fn get(&mut self, key: u64) -> Option<&ImageSurface> {
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = self.clock;
+        Some(&entry.surface)
+    }
+
+    fn insert(&mut self, key: u64, surface: ImageSurface) -> Option<&ImageSurface> {
+        self.remove(key);
+        let bytes = surface_bytes(&surface);
+        if !self.fits(bytes) {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.bytes.saturating_add(bytes) > self.budget)
+        {
+            self.evict_one();
+        }
+        self.entries.insert(
+            key,
+            CachedSurface {
+                surface,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.get(&key).map(|entry| &entry.surface)
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn evict_one(&mut self) {
+        let Some(key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(&key, _)| key)
+        else {
+            return;
+        };
+        self.remove(key);
+    }
+}
+
 #[derive(Default)]
 pub struct Graphics {
     images: HashMap<u64, Image>,
@@ -72,6 +172,7 @@ pub struct Graphics {
     used: usize,
     sequence: u64,
     next_id: u32,
+    surface_cache: RefCell<SurfaceCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +184,7 @@ struct Span {
     count: usize,
 }
 
+#[derive(Default)]
 struct VirtualLayout {
     spans: HashMap<usize, Vec<Span>>,
     anchors: HashMap<u64, Point>,
@@ -260,6 +362,15 @@ impl Graphics {
         for image in self.images.values_mut() {
             image.animation.raster_mut().recolor(colors);
         }
+        self.clear_surfaces();
+    }
+
+    fn invalidate_surface(&mut self, key: u64) {
+        self.surface_cache.get_mut().remove(key);
+    }
+
+    fn clear_surfaces(&mut self) {
+        self.surface_cache.get_mut().clear();
     }
 
     fn sequence_id(&mut self) -> u64 {
@@ -289,6 +400,7 @@ impl Graphics {
     }
 
     fn remove_data(&mut self, key: u64) {
+        self.invalidate_surface(key);
         if let Some(image) = self.images.remove(&key) {
             self.used = self.used.saturating_sub(image.animation.bytes());
         }
@@ -347,6 +459,7 @@ impl Graphics {
     }
 
     fn remove_image(&mut self, key: u64) {
+        self.invalidate_surface(key);
         let Some(image) = self.images.get(&key) else {
             return;
         };
@@ -554,6 +667,7 @@ impl Graphics {
                 }
                 extra
             };
+            self.invalidate_surface(key);
             self.used = self.used.saturating_add(extra);
             return Ok(None);
         }
@@ -627,12 +741,14 @@ impl Graphics {
                     return Err(Error::NoImage);
                 };
                 image.animation.control(command)?;
+                self.invalidate_surface(key);
             }
             b'c' => {
                 let Some(image) = self.images.get_mut(&key) else {
                     return Err(Error::NoImage);
                 };
                 image.animation.compose(command)?;
+                self.invalidate_surface(key);
             }
             b'd' => {
                 let length = {
@@ -657,6 +773,7 @@ impl Graphics {
                         image.animation.remove(number)?;
                         image.animation.raster().bytes()
                     };
+                    self.invalidate_surface(key);
                     self.used = self.used.saturating_sub(bytes);
                 }
             }
@@ -820,7 +937,9 @@ impl Graphics {
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let mut dirty = false;
         let mut next = None;
-        for image in self.images.values_mut() {
+        let images = &mut self.images;
+        let cache = self.surface_cache.get_mut();
+        for (&key, image) in images.iter_mut() {
             if image.refs == 0 {
                 continue;
             }
@@ -833,26 +952,35 @@ impl Graphics {
             }
             if previous != image.animation.current_frame() {
                 dirty = true;
+                cache.remove(key);
             }
         }
         (dirty, next)
     }
 
-    fn cached_surface<'a>(
+    fn cached_surface(
         &self,
-        surfaces: &'a mut HashMap<u64, ImageSurface>,
+        cache: &mut SurfaceCache,
+        transient: &mut HashMap<u64, ImageSurface>,
         key: u64,
-    ) -> Result<Option<&'a ImageSurface>, Box<dyn StdError>> {
-        match surfaces.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(Some(entry.into_mut())),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let Some(image) = self.images.get(&key) else {
-                    return Ok(None);
-                };
-                let surface = placement::image_surface(image.animation.raster())?;
-                Ok(Some(entry.insert(surface)))
-            }
+    ) -> Result<Option<ImageSurface>, Box<dyn StdError>> {
+        let Some(image) = self.images.get(&key) else {
+            cache.remove(key);
+            transient.remove(&key);
+            return Ok(None);
+        };
+        if let Some(surface) = cache.get(key) {
+            return Ok(Some(surface.clone()));
         }
+        if let Some(surface) = transient.get(&key) {
+            return Ok(Some(surface.clone()));
+        }
+        let surface = placement::image_surface(image.animation.raster())?;
+        if cache.fits(surface_bytes(&surface)) {
+            return Ok(cache.insert(key, surface).cloned());
+        }
+        transient.insert(key, surface);
+        Ok(transient.get(&key).cloned())
     }
 
     pub fn paint(
@@ -872,17 +1000,19 @@ impl Graphics {
         let rows = usize::from(term.size.num_lines);
         let view = term.view();
         let cell = CellSize::from_window(term.size);
-        let layout =
-            if self.placements.iter().any(|placement| placement.virtual_) && cols > 0 && rows > 0 {
-                build_spans(&self.placements, view, cols, rows, |y| {
-                    if y < rows { Some(term.row(y)) } else { None }
-                })
-            } else {
-                VirtualLayout {
-                    spans: HashMap::new(),
-                    anchors: HashMap::new(),
-                }
-            };
+        let needs_layout = cols > 0
+            && rows > 0
+            && self.placements.iter().any(|placement| placement.virtual_)
+            && self.placements.iter().any(|placement| {
+                placement.layer() == layer && (placement.virtual_ || placement.parent.is_some())
+            });
+        let layout = if needs_layout {
+            build_spans(&self.placements, view, cols, rows, |y| {
+                if y < rows { Some(term.row(y)) } else { None }
+            })
+        } else {
+            VirtualLayout::default()
+        };
         cr.save()?;
         let result = (|| -> Result<(), Box<dyn StdError>> {
             cr.rectangle(
@@ -892,7 +1022,8 @@ impl Graphics {
                 rows as f64 * f64::from(cell.height),
             );
             cr.clip();
-            let mut surfaces: HashMap<u64, ImageSurface> = HashMap::new();
+            let mut cache = self.surface_cache.borrow_mut();
+            let mut transient = HashMap::new();
             for (index, item) in self.placements.iter().enumerate() {
                 if item.layer() != layer {
                     continue;
@@ -908,7 +1039,9 @@ impl Graphics {
                     {
                         continue;
                     }
-                    let Some(surface) = self.cached_surface(&mut surfaces, item.image)? else {
+                    let Some(surface) =
+                        self.cached_surface(&mut cache, &mut transient, item.image)?
+                    else {
                         continue;
                     };
                     for span in spans {
@@ -933,7 +1066,7 @@ impl Graphics {
                                     .unwrap_or(i64::MAX)
                                     .saturating_sub(i64::from(span.row)),
                             };
-                            item.draw(cr, surface, point, cell, &geometry)?;
+                            item.draw(cr, &surface, point, cell, &geometry)?;
                             Ok(())
                         })();
                         let restore = cr.restore();
@@ -955,10 +1088,12 @@ impl Graphics {
                     if position.x >= cols_i || position.y >= rows_i || end_x <= 0 || end_y <= 0 {
                         continue;
                     }
-                    let Some(surface) = self.cached_surface(&mut surfaces, item.image)? else {
+                    let Some(surface) =
+                        self.cached_surface(&mut cache, &mut transient, item.image)?
+                    else {
                         continue;
                     };
-                    item.draw(cr, surface, position, cell, &geometry)?;
+                    item.draw(cr, &surface, position, cell, &geometry)?;
                 }
             }
             Ok(())
@@ -1071,6 +1206,20 @@ mod tests {
 
     fn text(replies: &[u8]) -> String {
         String::from_utf8_lossy(replies).into_owned()
+    }
+
+    fn pixel_at(surface: &mut ImageSurface, x: usize, y: usize) -> u32 {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let offset = y * stride + x * 4;
+        u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn paint_layer(term: &Terminal, surface: &mut ImageSurface, layer: Layer) {
+        surface.data().unwrap().fill(0);
+        let cr = Context::new(&*surface).unwrap();
+        term.graphics().paint(&cr, layer, term).unwrap();
     }
 
     #[test]
@@ -1610,6 +1759,296 @@ mod tests {
         assert_eq!(pixel(&mut virtual_surface, 4, 8), 0xffff_0000);
         assert_eq!(pixel(&mut virtual_surface, 12, 8), 0xff00_ff00);
         assert_eq!(pixel(&mut virtual_surface, 16, 0), 0);
+    }
+
+    #[test]
+    fn paint_cache_reuses_surfaces_and_invalidates_images() {
+        use pangocairo::cairo::Format;
+
+        let size = window(4, 2);
+        let width = i32::from(size.num_cols) * i32::from(size.cell_width);
+        let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+        let mut term = Terminal::new(size);
+        term.feed(b"\x1b_Ga=T,i=42,s=1,v=1,f=24,c=1,r=1,C=1;/wAA\x1b\\");
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 7, 15), 0xffff_0000);
+        let (first_bytes, first_clock) = {
+            let cache = term.graphics().surface_cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.entries.contains_key(&42));
+            assert!(cache.bytes > 0);
+            assert!(cache.bytes <= SURFACE_CACHE_BYTES);
+            (cache.bytes, cache.clock)
+        };
+
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.bytes, first_bytes);
+            assert_eq!(cache.clock, first_clock + 1);
+        }
+
+        paint_layer(&term, &mut surface, Layer::BelowText);
+        assert_eq!(
+            term.graphics().surface_cache.borrow().clock,
+            first_clock + 1
+        );
+
+        let colors: Colors = [None; 259];
+        let mut replies = Vec::new();
+        term.graphics_mut().execute(
+            b"a=T,i=9,s=1,v=1,f=24,C=1,c=1,r=1;AP8A",
+            (10, 10),
+            size,
+            &colors,
+            &mut replies,
+        );
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert!(!cache.entries.contains_key(&9));
+            assert!(cache.entries.contains_key(&42));
+        }
+
+        term.feed(b"\x1b_Ga=T,i=42,s=1,v=1,f=24,c=1,r=1,C=1;AP8A\x1b\\");
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 7, 15), 0xff00_ff00);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&42)
+        );
+
+        term.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert!(!cache.entries.contains_key(&42));
+            assert_eq!(cache.bytes, 0);
+        }
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn paint_cache_invalidates_recolor_and_frame_changes() {
+        use pangocairo::cairo::Format;
+
+        let size = window(2, 1);
+        let width = i32::from(size.num_cols) * i32::from(size.cell_width);
+        let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+        let mut term = Terminal::new(size);
+        let mut colors: Colors = [None; 259];
+        colors[1] = Some(0xff0000);
+        let mut replies = Vec::new();
+        term.graphics_mut().execute(
+            b"a=T,i=7,s=1,v=1,f=8,C=1,c=1,r=1;AQ==",
+            (0, 0),
+            size,
+            &colors,
+            &mut replies,
+        );
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&7)
+        );
+
+        colors[1] = Some(0x00ff00);
+        term.graphics_mut().recolor(&colors);
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xff00_ff00);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&7)
+        );
+
+        let size = window(4, 2);
+        let width = i32::from(size.num_cols) * i32::from(size.cell_width);
+        let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+        let mut term = Terminal::new(size);
+        term.feed(b"\x1b_Ga=T,i=42,s=1,v=1,f=24,c=1,r=1,C=1;/wAA\x1b\\");
+        term.feed(b"\x1b_Ga=f,i=42,s=1,v=1,f=24;AP8A\x1b\\");
+        term.feed(b"\x1b_Ga=a,i=42,r=2,z=5,c=1,s=3\x1b\\");
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&42)
+        );
+
+        let start = Instant::now();
+        let (dirty, next) = term.graphics_mut().tick(start);
+        assert!(dirty);
+        assert_eq!(next, Some(start + Duration::from_millis(5)));
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xff00_ff00);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&42)
+        );
+
+        term.feed(b"\x1b_Ga=f,i=42,r=2,s=1,v=1,f=24;AAD/\x1b\\");
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xff00_00ff);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&42)
+        );
+
+        term.feed(b"\x1b_Ga=f,i=42,s=1,v=1,f=24;/wAA\x1b\\");
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xff00_00ff);
+
+        term.feed(b"\x1b_Ga=c,i=42,r=3,c=2,x=0,y=0,w=1,h=1,C=1\x1b\\");
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+
+        term.feed(b"\x1b_Ga=d,d=F,i=42,r=3\x1b\\");
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+
+        term.feed(b"\x1b_Ga=a,i=42,c=1\x1b\\");
+        assert!(term.graphics().surface_cache.borrow().entries.is_empty());
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+        assert!(
+            term.graphics()
+                .surface_cache
+                .borrow()
+                .entries
+                .contains_key(&42)
+        );
+    }
+
+    #[test]
+    fn surface_cache_respects_small_limits_and_oversized_entries() {
+        use pangocairo::cairo::Format;
+
+        fn surface(width: i32, height: i32) -> ImageSurface {
+            ImageSurface::create(Format::ARgb32, width, height).unwrap()
+        }
+
+        let mut cache = SurfaceCache::new(64, 2);
+        assert!(cache.insert(1, surface(2, 2)).is_some());
+        assert!(cache.insert(2, surface(2, 2)).is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 32);
+
+        let clock = cache.clock;
+        assert!(cache.get(1).is_some());
+        assert_eq!(cache.clock, clock + 1);
+        assert_eq!(cache.entries.get(&1).unwrap().last_used, cache.clock);
+        assert!(cache.insert(3, surface(2, 2)).is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&1));
+        assert!(!cache.entries.contains_key(&2));
+        assert!(cache.entries.contains_key(&3));
+        assert_eq!(cache.bytes, 32);
+
+        assert!(cache.insert(4, surface(8, 8)).is_none());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 32);
+        assert!(cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
+        assert!(cache.get(4).is_none());
+
+        let mut bytes_cache = SurfaceCache::new(64, 8);
+        assert!(bytes_cache.insert(1, surface(4, 2)).is_some());
+        assert!(bytes_cache.insert(2, surface(4, 2)).is_some());
+        assert_eq!(bytes_cache.bytes, 64);
+        assert!(bytes_cache.insert(3, surface(2, 2)).is_some());
+        assert!(!bytes_cache.entries.contains_key(&1));
+        assert!(bytes_cache.entries.contains_key(&2));
+        assert!(bytes_cache.entries.contains_key(&3));
+        assert!(bytes_cache.bytes <= bytes_cache.budget);
+        assert!(cache.fits(64));
+        assert!(!cache.fits(65));
+    }
+
+    #[test]
+    fn paint_oversized_image_uses_transient_cache_and_preserves_normal_cache() {
+        use base64::Engine as _;
+        use pangocairo::cairo::Format;
+
+        let size = window(3, 1);
+        let width = i32::from(size.num_cols) * i32::from(size.cell_width);
+        let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+        let mut term = Terminal::new(size);
+        term.feed(b"\x1b_Ga=T,i=1,s=1,v=1,f=24,c=1,r=1,C=1;/wAA\x1b\\");
+        term.graphics_mut().surface_cache.get_mut().budget = 32;
+        let colors: Colors = [None; 259];
+        let mut replies = Vec::new();
+        let payload = base64::engine::general_purpose::STANDARD.encode([0u8; 4 * 4 * 3]);
+        let command = format!("a=T,i=2,s=4,v=4,f=24,c=1,r=1,C=1;{payload}");
+        term.graphics_mut()
+            .execute(command.as_bytes(), (1, 0), size, &colors, &mut replies);
+        term.graphics_mut().execute(
+            b"a=p,i=2,q=1,C=1,c=1,r=1",
+            (2, 0),
+            size,
+            &colors,
+            &mut replies,
+        );
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+        assert_eq!(pixel_at(&mut surface, 8, 0), 0xff00_0000);
+        assert_eq!(pixel_at(&mut surface, 16, 0), 0xff00_0000);
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.entries.contains_key(&1));
+            assert!(!cache.entries.contains_key(&2));
+            assert!(cache.bytes <= cache.budget);
+        }
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        {
+            let cache = term.graphics().surface_cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.entries.contains_key(&1));
+        }
     }
 
     #[test]
