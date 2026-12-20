@@ -1,0 +1,2023 @@
+//! Scrollback-aware terminal grid.
+//!
+//! The visible area holds live rows that terminal output edits. Full-screen
+//! upward scrolls push compact rows into a bounded history; viewport-relative
+//! reads (`row`) decode only the visible history window into a small cache,
+//! while editing methods always target the live screen. Scrolling reuses row
+//! buffers instead of copying cells.
+
+use std::collections::VecDeque;
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::model::{Cell, Row, Style};
+
+pub struct Grid {
+    pub cols: usize,
+    pub rows: usize,
+    /// Lines scrolled up into history; zero shows the live screen.
+    view: usize,
+    visible: Vec<Row>,
+    history: VecDeque<Saved>,
+    history_limit: usize,
+    /// Decoded history rows for the current viewport window (at most `rows`).
+    cache: Vec<Row>,
+}
+
+fn blank_cell(style: Style) -> Cell {
+    Cell {
+        style,
+        ..Cell::default()
+    }
+}
+
+fn reset_blank(row: &mut Row, cols: usize, style: Style) {
+    row.cells.clear();
+    row.cells.resize_with(cols, || blank_cell(style));
+    row.wrapped = false;
+}
+
+fn is_blank(cell: &Cell) -> bool {
+    cell.ch == ' '
+        && cell.extra.is_empty()
+        && cell.width == 1
+        && cell.style == Style::default()
+        && !cell.explicit_space
+}
+
+/// Number of columns up to the last non-blank cell.
+fn used(row: &Row) -> usize {
+    let mut end = row.cells.len();
+    while end > 0 && is_blank(&row.cells[end - 1]) {
+        end -= 1;
+    }
+    end
+}
+
+/// Number of visible rows from the top through the last non-empty row,
+/// never fewer than `minimum` (clamped to the visible height).
+fn content_rows(visible: &[Row], minimum: usize) -> usize {
+    let mut end = visible.len();
+    while end > minimum && !visible[end - 1].wrapped && used(&visible[end - 1]) == 0 {
+        end -= 1;
+    }
+    end
+}
+
+/// Compact scrollback entry: plain ASCII rows store bytes only, rich rows
+/// store only the used prefix of cells.
+enum Saved {
+    Ascii { bytes: Vec<u8>, wrapped: bool },
+    Rich { cells: Vec<Cell>, wrapped: bool },
+}
+
+impl Saved {
+    fn from_row(row: &Row) -> Self {
+        let mut saved = Saved::Ascii {
+            bytes: Vec::new(),
+            wrapped: false,
+        };
+        saved.store(row);
+        saved
+    }
+
+    fn store(&mut self, row: &Row) {
+        let width = used(row);
+        let cells = &row.cells[..width];
+        let plain_ascii = cells.iter().all(|cell| {
+            cell.width == 1
+                && cell.ch.is_ascii()
+                && cell.extra.is_empty()
+                && cell.style == Style::default()
+                && cell.explicit_space == (cell.ch == ' ')
+        });
+        if plain_ascii {
+            if let Saved::Ascii { bytes, wrapped } = self {
+                bytes.clear();
+                bytes.extend(cells.iter().map(|cell| cell.ch as u8));
+                *wrapped = row.wrapped;
+            } else {
+                *self = Saved::Ascii {
+                    bytes: cells.iter().map(|cell| cell.ch as u8).collect(),
+                    wrapped: row.wrapped,
+                };
+            }
+        } else if let Saved::Rich {
+            cells: dst,
+            wrapped,
+        } = self
+        {
+            dst.clear();
+            dst.extend_from_slice(cells);
+            *wrapped = row.wrapped;
+        } else {
+            *self = Saved::Rich {
+                cells: cells.to_vec(),
+                wrapped: row.wrapped,
+            };
+        }
+    }
+
+    fn wrapped(&self) -> bool {
+        match self {
+            Saved::Ascii { wrapped, .. } | Saved::Rich { wrapped, .. } => *wrapped,
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Saved::Ascii { bytes, .. } => bytes.len(),
+            Saved::Rich { cells, .. } => cells.len(),
+        }
+    }
+
+    fn first_width(&self) -> u8 {
+        match self {
+            Saved::Ascii { .. } => 1,
+            Saved::Rich { cells, .. } => cells.first().map_or(1, |cell| cell.width),
+        }
+    }
+
+    fn fits(&self, cols: usize) -> bool {
+        !self.wrapped()
+            && self.width() <= cols
+            && match self {
+                Saved::Ascii { .. } => true,
+                Saved::Rich { cells, .. } => !cells.last().is_some_and(|cell| cell.width == 2),
+            }
+    }
+
+    fn clip(&mut self, cols: usize) {
+        match self {
+            Saved::Ascii { bytes, .. } => bytes.truncate(cols),
+            Saved::Rich { cells, .. } => {
+                cells.truncate(cols);
+                if cells.last().is_some_and(|cell| cell.width == 2) {
+                    cells.pop();
+                }
+            }
+        }
+    }
+
+    fn decode(&self, cols: usize) -> Row {
+        let mut row = Row::default();
+        self.decode_into(&mut row, cols);
+        row
+    }
+
+    fn decode_into(&self, dest: &mut Row, cols: usize) {
+        dest.cells.clear();
+        match self {
+            Saved::Ascii { bytes, wrapped } => {
+                let count = bytes.len().min(cols);
+                dest.cells.extend(bytes[..count].iter().map(|&byte| {
+                    let ch = byte as char;
+                    Cell {
+                        ch,
+                        extra: Default::default(),
+                        width: 1,
+                        style: Style::default(),
+                        explicit_space: ch == ' ',
+                    }
+                }));
+                dest.wrapped = *wrapped;
+            }
+            Saved::Rich { cells, wrapped } => {
+                let mut count = cells.len().min(cols);
+                if count > 0 && cells[count - 1].width == 2 {
+                    count -= 1;
+                }
+                dest.cells.extend_from_slice(&cells[..count]);
+                dest.wrapped = *wrapped;
+            }
+        }
+        dest.cells.resize_with(cols, Cell::default);
+    }
+}
+
+fn fit_row(row: &mut Row, cols: usize) {
+    let len = row.cells.len();
+    if cols < len {
+        let mut count = cols;
+        if count > 0 && row.cells[count - 1].width == 2 {
+            count -= 1;
+        }
+        row.cells.truncate(count);
+        row.cells.resize_with(cols, Cell::default);
+    } else if cols > len {
+        row.cells.resize_with(cols, Cell::default);
+    }
+}
+
+/// Blank the other half of a wide glyph split at `x`.
+fn split_at(row: &mut Row, x: usize, style: Style) {
+    if x < row.cells.len() && row.cells[x].width == 0 {
+        if x > 0 {
+            row.cells[x - 1] = blank_cell(style);
+        }
+        row.cells[x] = blank_cell(style);
+    }
+}
+
+impl Grid {
+    pub fn new(cols: usize, rows: usize, history_limit: usize) -> Self {
+        assert!(cols > 0 && rows > 0, "grid dimensions must be nonzero");
+        Self {
+            cols,
+            rows,
+            view: 0,
+            visible: (0..rows).map(|_| Row::new(cols)).collect(),
+            history: VecDeque::new(),
+            history_limit,
+            cache: Vec::new(),
+        }
+    }
+
+    /// Row relative to the viewport, including scrollback when scrolled up.
+    pub fn row(&self, y: usize) -> &Row {
+        assert!(y < self.rows, "row index out of bounds");
+        if y < self.view {
+            &self.cache[y]
+        } else {
+            &self.visible[y - self.view]
+        }
+    }
+
+    /// Lines scrolled up into history; zero shows the live screen.
+    pub fn view(&self) -> usize {
+        self.view
+    }
+
+    /// Number of retained scrollback lines.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Row relative to the live screen, ignoring scrollback.
+    pub fn live(&self, y: usize) -> &Row {
+        assert!(y < self.rows, "row index out of bounds");
+        &self.visible[y]
+    }
+
+    /// Mutable row relative to the live screen, ignoring scrollback.
+    pub fn live_mut(&mut self, y: usize) -> &mut Row {
+        assert!(y < self.rows, "row index out of bounds");
+        &mut self.visible[y]
+    }
+
+    /// Scroll the viewport; positive values scroll up into history.
+    pub fn scroll_view(&mut self, delta: i32) {
+        let target = self.view as i64 + delta as i64;
+        let view = target.clamp(0, self.history.len() as i64) as usize;
+        if view != self.view {
+            self.view = view;
+            self.refresh_cache();
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.cache.clear();
+        self.view = 0;
+    }
+
+    /// Scroll `[top, bottom)` up for positive `delta`, down for negative.
+    ///
+    /// A full-screen upward scroll pushes the top rows into history, bounded
+    /// by the history limit; rows scrolled out in any other case are discarded.
+    /// Vacated rows are blanked with `style`.
+    pub fn scroll(&mut self, top: usize, bottom: usize, delta: i32, style: Style) {
+        assert!(
+            top <= bottom && bottom <= self.rows,
+            "scroll bounds out of range"
+        );
+        let count = (delta.unsigned_abs() as usize).min(bottom - top);
+        if count == 0 {
+            return;
+        }
+        if delta > 0 {
+            if top == 0 && bottom == self.rows {
+                self.scroll_full_up(count, style);
+                return;
+            }
+            self.visible[top..bottom].rotate_left(count);
+            for row in &mut self.visible[bottom - count..bottom] {
+                reset_blank(row, self.cols, style);
+            }
+        } else {
+            self.visible[top..bottom].rotate_right(count);
+            for row in &mut self.visible[top..top + count] {
+                reset_blank(row, self.cols, style);
+            }
+        }
+    }
+
+    fn scroll_full_up(&mut self, count: usize, style: Style) {
+        let cols = self.cols;
+        let old_view = self.view;
+        let tail = self.rows - count;
+        self.visible.rotate_left(count);
+        for i in tail..self.rows {
+            if self.history_limit > 0 {
+                if self.history.len() == self.history_limit {
+                    let mut slot = self.history.pop_front().expect("history limit is nonzero");
+                    slot.store(&self.visible[i]);
+                    self.history.push_back(slot);
+                } else {
+                    self.history.push_back(Saved::from_row(&self.visible[i]));
+                }
+            }
+            reset_blank(&mut self.visible[i], cols, style);
+        }
+        if old_view == 0 {
+            return;
+        }
+        let new_len = self.history.len();
+        let new_view = (old_view + count).min(new_len);
+        self.view = new_view;
+        if old_view + count <= new_len {
+            // The anchored window keeps the same lines even when the oldest
+            // history entry was evicted; only decode newly exposed rows.
+            let new_count = new_view.min(self.rows);
+            if new_count > self.cache.len() {
+                let start = new_len - new_view;
+                let have = self.cache.len();
+                for i in have..new_count {
+                    let saved = &self.history[start + i];
+                    let mut row = Row::default();
+                    saved.decode_into(&mut row, cols);
+                    self.cache.push(row);
+                }
+            }
+        } else {
+            self.refresh_cache();
+        }
+    }
+
+    fn refresh_cache(&mut self) {
+        if self.view == 0 || self.history.is_empty() {
+            self.cache.clear();
+            return;
+        }
+        let cols = self.cols;
+        let start = self.history.len() - self.view;
+        let count = self.view.min(self.rows);
+        self.cache.truncate(count);
+        for i in 0..count {
+            let saved = &self.history[start + i];
+            if i < self.cache.len() {
+                saved.decode_into(&mut self.cache[i], cols);
+            } else {
+                let mut row = Row::default();
+                saved.decode_into(&mut row, cols);
+                self.cache.push(row);
+            }
+        }
+    }
+
+    /// Erase `[from, to)` on live row `y`, blanking cells with `style`.
+    ///
+    /// Halves of wide glyphs cut by the range are blanked too so no detached
+    /// spacer or lead survives.
+    pub fn erase(&mut self, y: usize, from: usize, to: usize, style: Style) {
+        assert!(y < self.rows, "row index out of bounds");
+        let start = from.min(self.cols);
+        let end = to.min(self.cols);
+        if start >= end {
+            return;
+        }
+        let row = &mut self.visible[y];
+        let mut left = start;
+        if start > 0 && row.cells[start].width == 0 {
+            left = start - 1;
+            row.cells[left] = blank_cell(style);
+        }
+        let mut right = end;
+        if end < self.cols && row.cells[end].width == 0 {
+            row.cells[end] = blank_cell(style);
+            right += 1;
+        }
+        for cell in &mut row.cells[start..end] {
+            *cell = blank_cell(style);
+        }
+        if left == 0 && right == self.cols {
+            row.wrapped = false;
+        }
+    }
+
+    /// Insert `count` blank cells at `x` on live row `y`, shifting right and
+    /// dropping overflow past the right edge.
+    pub fn insert(&mut self, y: usize, x: usize, count: usize, style: Style) {
+        self.shift(y, x, count, style, true);
+    }
+
+    /// Delete `count` cells at `x` on live row `y`, shifting left and blanking
+    /// the vacated cells at the right edge with `style`.
+    pub fn delete(&mut self, y: usize, x: usize, count: usize, style: Style) {
+        self.shift(y, x, count, style, false);
+    }
+
+    fn shift(&mut self, y: usize, x: usize, count: usize, style: Style, right: bool) {
+        assert!(y < self.rows, "row index out of bounds");
+        if x >= self.cols || count == 0 {
+            return;
+        }
+        let cols = self.cols;
+        let count = count.min(cols - x);
+        let row = &mut self.visible[y];
+        if right {
+            let stop = cols - count;
+            split_at(row, x, style);
+            split_at(row, stop, style);
+            row.cells[x..cols].rotate_right(count);
+            for cell in &mut row.cells[x..x + count] {
+                *cell = blank_cell(style);
+            }
+        } else {
+            let src = x + count;
+            split_at(row, x, style);
+            split_at(row, src, style);
+            row.cells[x..cols].rotate_left(count);
+            let stop = cols - count;
+            for cell in &mut row.cells[stop..cols] {
+                *cell = blank_cell(style);
+            }
+        }
+        if count == cols {
+            row.wrapped = false;
+        }
+    }
+
+    /// Write a glyph of `width` (1 or 2) at live row `y`, column `x`.
+    ///
+    /// Out-of-bounds writes are ignored and a wide glyph that does not fit in
+    /// the last column is narrowed to width 1. Overwriting either half of an
+    /// existing wide glyph blanks the other half with `style`.
+    pub fn put(&mut self, y: usize, x: usize, ch: char, width: u8, style: Style) {
+        assert!(y < self.rows, "row index out of bounds");
+        if x >= self.cols {
+            return;
+        }
+        assert!(width == 1 || width == 2, "glyph width must be 1 or 2");
+        let cols = self.cols;
+        let width = if width == 2 && x + 2 > cols { 1 } else { width };
+        let row = &mut self.visible[y];
+        if row.cells[x].width == 0 && x > 0 {
+            row.cells[x - 1] = blank_cell(style);
+        }
+        if width == 1 {
+            if row.cells[x].width == 2 && x + 1 < cols {
+                row.cells[x + 1] = blank_cell(style);
+            }
+            row.cells[x] = Cell {
+                ch,
+                extra: Default::default(),
+                width: 1,
+                style,
+                explicit_space: ch == ' ',
+            };
+        } else {
+            if row.cells[x + 1].width == 2 && x + 2 < cols {
+                row.cells[x + 2] = blank_cell(style);
+            }
+            row.cells[x] = Cell {
+                ch,
+                extra: Default::default(),
+                width: 2,
+                style,
+                explicit_space: ch == ' ',
+            };
+            row.cells[x + 1] = Cell {
+                width: 0,
+                style,
+                ..Cell::default()
+            };
+        }
+    }
+
+    /// Write a run of ASCII bytes on live row `y` starting at column `x`.
+    ///
+    /// The caller guarantees the run stays within one row; bytes past the
+    /// right edge are ignored. Spaces are marked explicit, and wide glyph
+    /// halves cut at either edge are blanked with `style`.
+    pub fn write_ascii(&mut self, y: usize, x: usize, bytes: &[u8], style: Style) {
+        assert!(y < self.rows, "row index out of bounds");
+        if x >= self.cols || bytes.is_empty() {
+            return;
+        }
+        let cols = self.cols;
+        let count = bytes.len().min(cols - x);
+        debug_assert!(bytes[..count].is_ascii(), "write_ascii expects ASCII");
+        let end = x + count;
+        let row = &mut self.visible[y];
+        if x > 0 && row.cells[x].width == 0 {
+            row.cells[x - 1] = blank_cell(style);
+        }
+        if end < cols && row.cells[end].width == 0 {
+            row.cells[end] = blank_cell(style);
+        }
+        for (cell, &byte) in row.cells[x..end].iter_mut().zip(&bytes[..count]) {
+            let ch = byte as char;
+            cell.ch = ch;
+            cell.extra.clear();
+            cell.width = 1;
+            cell.style = style;
+            cell.explicit_space = ch == ' ';
+        }
+    }
+
+    /// Resize the grid, returning the clamped cursor position `(x, y)`.
+    ///
+    /// On the main screen a width change reflows logical lines according to
+    /// their `wrapped` flags, preserving history, cursor position and wide
+    /// glyphs. Lines that all fit without wrapping take a fast path that keeps
+    /// history compressed. Height changes move rows between history and
+    /// viewport. An alternate screen (`history_limit == 0`) only clips or pads.
+    pub fn resize(&mut self, cols: usize, rows: usize, cursor: (usize, usize)) -> (usize, usize) {
+        assert!(cols > 0 && rows > 0, "grid dimensions must be nonzero");
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let cx = cursor.0.min(old_cols - 1);
+        let cy = cursor.1.min(old_rows - 1);
+        if cols == old_cols && rows == old_rows {
+            return (cx, cy);
+        }
+        if self.history_limit == 0 {
+            if rows == old_rows {
+                self.fit_visible(cols);
+                return (cx.min(cols - 1), cy);
+            }
+            return self.resize_rows(cols, rows, cx, cy).0;
+        }
+        if cols != old_cols {
+            if cx < cols && self.fits(cols) {
+                if rows == old_rows {
+                    self.fit_visible(cols);
+                    return (cx, cy);
+                }
+                return self.resize_rows(cols, rows, cx, cy).0;
+            }
+            return self.resize_reflow(cols, rows, cx, cy);
+        }
+        self.resize_rows(cols, rows, cx, cy).0
+    }
+
+    /// Resize without reflowing logical lines, for absolute image placements.
+    ///
+    /// History lines are retained and clipped to the new width; height changes
+    /// still move rows between history and viewport. Returns the clamped cursor
+    /// and a vertical shift: positive means content scrolled up (rows pushed
+    /// into history), negative means history rows were pulled into the
+    /// viewport, and an alternate screen (`history_limit == 0`) reports zero.
+    pub fn resize_fixed(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cursor: (usize, usize),
+    ) -> ((usize, usize), i32) {
+        assert!(cols > 0 && rows > 0, "grid dimensions must be nonzero");
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let cx = cursor.0.min(old_cols - 1);
+        let cy = cursor.1.min(old_rows - 1);
+        if cols == old_cols && rows == old_rows {
+            return ((cx, cy), 0);
+        }
+        if cols != old_cols && rows == old_rows && self.fits(cols) {
+            self.fit_visible(cols);
+            return ((cx.min(cols - 1), cy), 0);
+        }
+        self.resize_rows(cols, rows, cx, cy)
+    }
+
+    /// Whether every row fits `cols` without wrapping, so width changes need
+    /// no reflow. One-column grids always reflow to restore narrowed glyphs.
+    fn fits(&self, cols: usize) -> bool {
+        if self.cols == 1 {
+            return false;
+        }
+        if !self.history.iter().all(|saved| saved.fits(cols)) {
+            return false;
+        }
+        self.visible
+            .iter()
+            .all(|row| !row.wrapped && used(row) <= cols)
+    }
+
+    /// Fast width-only resize when every row already fits: resize visible
+    /// rows in place and rebuild only the viewport cache.
+    fn fit_visible(&mut self, cols: usize) {
+        for row in &mut self.visible {
+            fit_row(row, cols);
+        }
+        self.cols = cols;
+        self.refresh_cache();
+    }
+
+    /// Line-level resize: clip or pad rows to `cols`, move rows between history
+    /// and viewport for the new height, and rebuild the viewport cache. Returns
+    /// the clamped cursor and the real vertical shift of the screen origin.
+    fn resize_rows(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cx: usize,
+        cy: usize,
+    ) -> ((usize, usize), i32) {
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let history_len = self.history.len();
+        let keep = if self.history_limit == 0 {
+            old_rows.min(rows)
+        } else {
+            content_rows(&self.visible, rows.max(cy + 1))
+        };
+        let total = history_len + keep;
+        let screen = total.saturating_sub(rows);
+        let shift = screen as i64 - history_len as i64;
+        let shift = if shift >= 0 {
+            i32::try_from(shift).unwrap_or(i32::MAX)
+        } else {
+            i32::try_from(shift).unwrap_or(i32::MIN)
+        };
+        let drop = screen.saturating_sub(self.history_limit);
+        let hist_start = drop.min(history_len);
+        let hist_end = screen.min(history_len);
+        for _ in 0..hist_start {
+            self.history.pop_front();
+        }
+        let kept = hist_end - hist_start;
+        let moved_history: Vec<Saved> = if hist_end < history_len {
+            self.history.drain(kept..).collect()
+        } else {
+            Vec::new()
+        };
+        if cols != old_cols {
+            for saved in &mut self.history {
+                saved.clip(cols);
+            }
+        }
+        let vis_hist_start = drop.saturating_sub(history_len);
+        let vis_hist_end = screen.saturating_sub(history_len);
+        let old_visible = std::mem::take(&mut self.visible);
+        let mut visible_iter = old_visible.into_iter().skip(vis_hist_start);
+        for _ in vis_hist_start..vis_hist_end {
+            let mut row = visible_iter.next().expect("visible row in range");
+            fit_row(&mut row, cols);
+            self.history.push_back(Saved::from_row(&row));
+        }
+        let mut visible = Vec::with_capacity(rows);
+        for saved in moved_history {
+            visible.push(saved.decode(cols));
+        }
+        for mut row in visible_iter.take(keep.saturating_sub(vis_hist_end)) {
+            fit_row(&mut row, cols);
+            visible.push(row);
+        }
+        while visible.len() < rows {
+            visible.push(Row::new(cols));
+        }
+        let cy_abs = history_len + cy;
+        let new_cy = cy_abs.saturating_sub(screen).min(rows - 1);
+        self.visible = visible;
+        self.cols = cols;
+        self.rows = rows;
+        self.view = self.view.min(self.history.len());
+        self.refresh_cache();
+        ((cx.min(cols - 1), new_cy), shift)
+    }
+
+    fn resize_reflow(&mut self, cols: usize, rows: usize, cx: usize, cy: usize) -> (usize, usize) {
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let history_len = self.history.len();
+        let live_rows = content_rows(&self.visible, cy + 1);
+        let end = history_len + live_rows;
+        let cursor_abs = history_len + cy;
+        let mut next = Grid::new(cols, rows, self.history_limit);
+        let mut mapped_x = cx.min(cols - 1);
+        let mut mapped_y = cy.min(rows - 1);
+        let mut live_start = 0;
+        let mut scratch = Row::default();
+
+        let mut out = Reflow {
+            grid: &mut next,
+            line: 0,
+            col: 0,
+        };
+        for i in 0..end {
+            let src = if i < history_len {
+                self.history[i].decode_into(&mut scratch, old_cols);
+                &scratch
+            } else {
+                &self.visible[i - history_len]
+            };
+            let mut width = used(src);
+            if src.wrapped && i + 1 < end {
+                let next_first = if i + 1 < history_len {
+                    self.history[i + 1].first_width()
+                } else {
+                    self.visible[i + 1 - history_len]
+                        .cells
+                        .first()
+                        .map_or(1, |cell| cell.width)
+                };
+                let pad = width < old_cols && next_first == 2;
+                width = old_cols - usize::from(pad);
+            }
+            if i == cursor_abs {
+                width = width.max(cx + 1);
+            }
+            if i == history_len {
+                live_start = out.line;
+            }
+            let mut x = 0;
+            while x < width {
+                let chunk = out.copy(src, x, width);
+                if i == history_len && x == 0 {
+                    live_start = out.line;
+                }
+                if i == cursor_abs && (x..x + chunk.read).contains(&cx) {
+                    mapped_y = out.line;
+                    mapped_x = out.col - chunk.written + (cx - x).min(chunk.written - 1);
+                }
+                x += chunk.read;
+            }
+            if i + 1 == end {
+                out.finish_line();
+            } else if !src.wrapped {
+                out.newline(false);
+            }
+        }
+        let total = out.line + 1;
+
+        let padding = (old_rows - live_rows).min(rows.saturating_sub(total - live_start));
+        let screen = (total + padding).saturating_sub(rows);
+        let base_screen = total.saturating_sub(rows);
+        if screen > base_screen {
+            let shift = i32::try_from(screen - base_screen).unwrap_or(i32::MAX);
+            next.scroll(0, rows, shift, Style::default());
+        }
+        let new_cx = mapped_x.min(cols - 1);
+        let new_cy = mapped_y.saturating_sub(screen).min(rows - 1);
+        let view = self.view.min(next.history.len());
+        *self = next;
+        self.view = view;
+        self.refresh_cache();
+        (new_cx, new_cy)
+    }
+}
+
+struct Chunk {
+    read: usize,
+    written: usize,
+}
+
+/// Streams logical lines into a fresh grid during width reflow.
+struct Reflow<'a> {
+    grid: &'a mut Grid,
+    line: usize,
+    col: usize,
+}
+
+impl Reflow<'_> {
+    fn current(&mut self) -> &mut Row {
+        let idx = self.line.min(self.grid.rows - 1);
+        &mut self.grid.visible[idx]
+    }
+
+    fn newline(&mut self, wrapped: bool) {
+        self.current().wrapped = wrapped;
+        self.col = 0;
+        self.line += 1;
+        if self.line >= self.grid.rows {
+            self.grid.scroll(0, self.grid.rows, 1, Style::default());
+        }
+    }
+
+    fn finish_line(&mut self) {
+        self.current().wrapped = false;
+    }
+
+    fn copy(&mut self, row: &Row, x: usize, end: usize) -> Chunk {
+        let cols = self.grid.cols;
+        if self.col == cols {
+            self.newline(true);
+        }
+        let src = &row.cells[x..end];
+        let first = &src[0];
+        // A wide glyph narrowed by a one-column reflow keeps its character but
+        // loses its width; restore it when the grid widens again.
+        let restore_wide =
+            cols > 1 && row.cells.len() == 1 && first.width == 1 && first.ch.width() == Some(2);
+        let wide = first.width == 2 || restore_wide;
+        if wide && cols > 1 && self.col + 1 == cols {
+            self.newline(true);
+        }
+        let col = self.col;
+        let idx = self.line.min(self.grid.rows - 1);
+        let chunk = {
+            let dest = &mut self.grid.visible[idx];
+            if first.width == 0 {
+                // Orphan spacer: render a styled blank instead of a detached half.
+                dest.cells[col] = blank_cell(first.style);
+                Chunk {
+                    read: 1,
+                    written: 1,
+                }
+            } else if cols == 1 && wide {
+                let mut cell = first.clone();
+                cell.width = 1;
+                dest.cells[0] = cell;
+                Chunk {
+                    read: src.len().min(2),
+                    written: 1,
+                }
+            } else if restore_wide {
+                dest.cells[col] = first.clone();
+                dest.cells[col].width = 2;
+                dest.cells[col + 1] = Cell {
+                    width: 0,
+                    style: first.style,
+                    ..Cell::default()
+                };
+                Chunk {
+                    read: 1,
+                    written: 2,
+                }
+            } else {
+                let avail = cols - col;
+                let mut count = src.len().min(avail);
+                if count > 0 && src[count - 1].width == 2 {
+                    count -= 1;
+                }
+                if count == 0 {
+                    if wide && avail >= 2 {
+                        dest.cells[col] = first.clone();
+                        dest.cells[col + 1] = Cell {
+                            width: 0,
+                            style: first.style,
+                            ..Cell::default()
+                        };
+                        Chunk {
+                            read: 1,
+                            written: 2,
+                        }
+                    } else {
+                        let mut cell = first.clone();
+                        cell.width = 1;
+                        dest.cells[col] = cell;
+                        Chunk {
+                            read: 1,
+                            written: 1,
+                        }
+                    }
+                } else {
+                    dest.cells[col..col + count].clone_from_slice(&src[..count]);
+                    Chunk {
+                        read: count,
+                        written: count,
+                    }
+                }
+            }
+        };
+        self.col += chunk.written;
+        chunk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Color;
+
+    fn colored() -> Style {
+        Style {
+            bg: Color::Rgb(0x34, 0x78, 0x10),
+            underline: true,
+            ..Style::default()
+        }
+    }
+
+    fn put_text(g: &mut Grid, y: usize, text: &str) {
+        for (x, ch) in text.chars().enumerate() {
+            g.put(y, x, ch, 1, Style::default());
+        }
+    }
+
+    fn expect_text(row: &Row, text: &str) {
+        assert_eq!(row.cells.len(), text.chars().count());
+        for (cell, ch) in row.cells.iter().zip(text.chars()) {
+            assert_eq!(cell.ch, ch);
+            assert_eq!(cell.width, 1);
+            assert!(cell.extra.is_empty());
+        }
+    }
+
+    fn expect_prefix(row: &Row, text: &str) {
+        assert!(row.cells.len() >= text.chars().count());
+        for (cell, ch) in row.cells.iter().zip(text.chars()) {
+            assert_eq!(cell.ch, ch);
+            assert_eq!(cell.width, 1);
+        }
+    }
+
+    fn history_row(g: &Grid, index: usize) -> Row {
+        g.history[index].decode(g.cols)
+    }
+
+    #[test]
+    fn history_is_bounded_and_view_navigates_it() {
+        let mut g = Grid::new(3, 2, 2);
+        put_text(&mut g, 0, "A0 ");
+        g.live_mut(0).wrapped = true;
+        g.scroll(0, 2, 1, Style::default());
+        put_text(&mut g, 0, "A1 ");
+        g.live_mut(0).wrapped = true;
+        g.scroll(0, 2, 1, Style::default());
+        put_text(&mut g, 0, "A2 ");
+        g.scroll(0, 2, 1, Style::default());
+
+        assert_eq!(g.history.len(), 2);
+        g.scroll_view(1);
+        assert_eq!(g.view(), 1);
+        expect_text(g.row(0), "A2 ");
+        expect_text(g.row(1), "   ");
+        g.scroll_view(1);
+        assert_eq!(g.view(), 2);
+        expect_text(g.row(0), "A1 ");
+        assert!(g.row(0).wrapped);
+        expect_text(g.row(1), "A2 ");
+        g.scroll_view(50);
+        assert_eq!(g.view(), 2);
+        g.scroll_view(-50);
+        assert_eq!(g.view(), 0);
+
+        // Live rows stay addressable while the viewport is scrolled.
+        expect_text(g.live(0), "   ");
+        g.live_mut(0).cells[0].ch = 'X';
+        expect_text(g.live(0), "X  ");
+        g.scroll_view(2);
+        expect_text(g.row(1), "A2 ");
+        g.scroll_view(-1);
+        expect_text(g.row(1), "X  ");
+
+        g.clear_history();
+        assert_eq!(g.view(), 0);
+        assert_eq!(g.history.len(), 0);
+        g.scroll_view(1);
+        assert_eq!(g.view(), 0);
+    }
+
+    #[test]
+    fn large_scroll_respects_history_limit() {
+        let mut g = Grid::new(2, 3, 1);
+        put_text(&mut g, 0, "A ");
+        put_text(&mut g, 1, "B ");
+        put_text(&mut g, 2, "C ");
+        g.scroll(0, 3, 2, Style::default());
+        assert_eq!(g.history.len(), 1);
+        g.scroll_view(1);
+        expect_text(g.row(0), "B ");
+        expect_text(g.row(1), "C ");
+        expect_text(g.row(2), "  ");
+    }
+
+    #[test]
+    fn full_scroll_while_viewing_keeps_content_anchored() {
+        let mut g = Grid::new(4, 2, 5);
+        put_text(&mut g, 0, "AB  ");
+        put_text(&mut g, 1, "CD  ");
+        g.scroll(0, 2, 1, Style::default());
+        g.scroll_view(1);
+        assert_eq!(g.view(), 1);
+        expect_text(g.row(0), "AB  ");
+        expect_text(g.row(1), "CD  ");
+        expect_text(g.live(0), "CD  ");
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.view(), 2);
+        expect_text(g.row(0), "AB  ");
+        expect_text(g.row(1), "CD  ");
+    }
+
+    #[test]
+    fn scroll_blanks_with_style_and_keeps_margins() {
+        let colored = colored();
+        let mut g = Grid::new(4, 4, 2);
+        put_text(&mut g, 0, "AAAA");
+        put_text(&mut g, 1, "BBBB");
+        put_text(&mut g, 2, "CCCC");
+        put_text(&mut g, 3, "DDDD");
+        g.live_mut(1).wrapped = true;
+        g.live_mut(2).wrapped = true;
+
+        g.scroll(1, 3, 1, colored);
+        expect_text(g.live(0), "AAAA");
+        expect_text(g.live(1), "CCCC");
+        expect_text(g.live(2), "    ");
+        expect_text(g.live(3), "DDDD");
+        assert!(
+            g.live(2)
+                .cells
+                .iter()
+                .all(|cell| cell.style == colored && cell.width == 1)
+        );
+        assert!(!g.live(2).wrapped);
+        assert!(g.live(1).wrapped);
+        assert!(g.history.is_empty());
+
+        g.scroll(1, 3, -1, Style::default());
+        expect_text(g.live(1), "    ");
+        expect_text(g.live(2), "CCCC");
+        assert!(g.live(2).wrapped);
+        assert!(g.history.is_empty());
+
+        // Full-screen downward scroll drops bottom rows without touching history.
+        g.scroll(0, 4, -2, colored);
+        expect_text(g.live(0), "    ");
+        expect_text(g.live(1), "    ");
+        expect_text(g.live(2), "AAAA");
+        expect_text(g.live(3), "    ");
+        assert!(
+            g.live(0)
+                .cells
+                .iter()
+                .all(|cell| cell.style == colored && cell.width == 1)
+        );
+        assert!(g.history.is_empty());
+
+        // Full-screen upward scroll stores history and blanks with the style.
+        g.scroll(0, 4, 1, colored);
+        assert_eq!(g.history.len(), 1);
+        assert!(
+            history_row(&g, 0)
+                .cells
+                .iter()
+                .all(|cell| cell.style == colored && cell.width == 1)
+        );
+        expect_text(g.live(0), "    ");
+        expect_text(g.live(1), "AAAA");
+        expect_text(g.live(2), "    ");
+        expect_text(g.live(3), "    ");
+        assert!(
+            g.live(3)
+                .cells
+                .iter()
+                .all(|cell| cell.style == colored && cell.width == 1)
+        );
+
+        // Oversized scroll clamps to the region and history limit.
+        g.scroll(0, 4, 99, colored);
+        assert_eq!(g.history.len(), 2);
+        for y in 0..4 {
+            expect_text(g.live(y), "    ");
+            assert!(g.live(y).cells.iter().all(|cell| cell.style == colored));
+        }
+    }
+
+    #[test]
+    fn erase_clears_orphaned_wide_halves_and_styles_blanks() {
+        let colored = colored();
+        let mut g = Grid::new(8, 2, 0);
+        put_text(&mut g, 0, "ABCDEFGH");
+        g.put(0, 1, '界', 2, Style::default());
+        g.put(0, 5, '界', 2, Style::default());
+
+        // Erasing only the spacer blanks the lead too.
+        g.erase(0, 2, 3, colored);
+        assert_eq!(g.live(0).cells[1].width, 1);
+        assert_eq!(g.live(0).cells[1].ch, ' ');
+        assert_eq!(g.live(0).cells[1].style, colored);
+        assert_eq!(g.live(0).cells[2].width, 1);
+        assert_eq!(g.live(0).cells[2].ch, ' ');
+        assert_eq!(g.live(0).cells[2].style, colored);
+        assert_eq!(g.live(0).cells[3].ch, 'D');
+        assert_eq!(g.live(0).cells[5].ch, '界');
+        assert_eq!(g.live(0).cells[5].width, 2);
+        assert_eq!(g.live(0).cells[6].width, 0);
+
+        // Erasing only the lead blanks the trailing spacer too.
+        g.erase(0, 6, 7, Style::default());
+        assert_eq!(g.live(0).cells[5].width, 1);
+        assert_eq!(g.live(0).cells[5].ch, ' ');
+        assert_eq!(g.live(0).cells[6].width, 1);
+        assert_eq!(g.live(0).cells[6].ch, ' ');
+        assert_eq!(g.live(0).cells[7].ch, 'H');
+
+        // Empty and reversed ranges are no-ops.
+        g.erase(0, 0, 1, colored);
+        assert_eq!(g.live(0).cells[0].ch, ' ');
+        g.erase(0, 4, 4, colored);
+        assert_eq!(g.live(0).cells[4].ch, 'E');
+        g.erase(0, 6, 2, colored);
+        assert_eq!(g.live(0).cells[4].ch, 'E');
+
+        // Erasing the whole row resets the wrap flag.
+        g.live_mut(1).wrapped = true;
+        put_text(&mut g, 1, "XY");
+        g.erase(1, 0, 8, colored);
+        expect_text(g.live(1), "        ");
+        assert!(!g.live(1).wrapped);
+        assert!(g.live(1).cells.iter().all(|cell| cell.style == colored));
+    }
+
+    #[test]
+    fn insert_and_delete_keep_wide_glyphs_whole() {
+        let colored = colored();
+        let mut g = Grid::new(7, 1, 0);
+        g.put(0, 1, '界', 2, Style::default());
+        g.put(0, 3, 'a', 1, Style::default());
+        g.put(0, 4, '界', 2, Style::default());
+        g.insert(0, 2, 2, colored);
+        expect_text(g.live(0), "     a ");
+        assert_eq!(g.live(0).cells[1].style, colored);
+        assert_eq!(g.live(0).cells[2].style, colored);
+        assert_eq!(g.live(0).cells[3].style, colored);
+        assert_eq!(g.live(0).cells[4].style, colored);
+        assert_eq!(g.live(0).cells[6].style, colored);
+
+        g.put(0, 2, '界', 2, Style::default());
+        g.put(0, 4, '界', 2, Style::default());
+        g.delete(0, 3, 2, colored);
+        expect_text(g.live(0), "       ");
+        assert!(g.live(0).cells.iter().all(|cell| cell.width == 1));
+        g.put(0, 4, '界', 2, Style::default());
+        g.insert(0, 3, 1, Style::default());
+        g.delete(0, 1, 3, Style::default());
+        assert_eq!(g.live(0).cells[2].ch, '界');
+        assert_eq!(g.live(0).cells[2].width, 2);
+        assert_eq!(g.live(0).cells[3].width, 0);
+
+        g.live_mut(0).wrapped = true;
+        g.delete(0, 0, 99, colored);
+        expect_text(g.live(0), "       ");
+        assert!(!g.live(0).wrapped);
+        assert!(g.live(0).cells.iter().all(|cell| cell.style == colored));
+
+        let mut g = Grid::new(5, 1, 0);
+        put_text(&mut g, 0, "ABCDE");
+        g.insert(0, 1, 2, Style::default());
+        expect_text(g.live(0), "A  BC");
+        g.delete(0, 1, 2, Style::default());
+        expect_text(g.live(0), "ABC  ");
+        g.insert(0, 5, 1, colored);
+        expect_text(g.live(0), "ABC  ");
+    }
+
+    #[test]
+    fn put_clamps_wide_at_right_edge_and_overwrites_halves() {
+        let colored = colored();
+        let mut g = Grid::new(4, 1, 0);
+        g.put(0, 3, '界', 2, colored);
+        assert_eq!(g.live(0).cells[3].ch, '界');
+        assert_eq!(g.live(0).cells[3].width, 1);
+        assert_eq!(g.live(0).cells[3].style, colored);
+        g.put(0, 4, 'X', 1, Style::default());
+        g.put(0, 0, 'X', 1, Style::default());
+        assert_eq!(g.live(0).cells[0].ch, 'X');
+        assert_eq!(g.live(0).cells[3].ch, '界');
+
+        let mut g = Grid::new(6, 1, 0);
+        g.put(0, 0, '甲', 2, Style::default());
+        g.put(0, 2, '乙', 2, Style::default());
+        g.put(0, 4, '丙', 2, Style::default());
+        g.put(0, 1, '丁', 2, colored);
+        assert_eq!(g.live(0).cells[0].width, 1);
+        assert_eq!(g.live(0).cells[0].ch, ' ');
+        assert_eq!(g.live(0).cells[0].style, colored);
+        assert_eq!(g.live(0).cells[1].ch, '丁');
+        assert_eq!(g.live(0).cells[1].width, 2);
+        assert_eq!(g.live(0).cells[2].width, 0);
+        assert_eq!(g.live(0).cells[3].width, 1);
+        assert_eq!(g.live(0).cells[3].ch, ' ');
+        assert_eq!(g.live(0).cells[3].style, colored);
+        assert_eq!(g.live(0).cells[4].ch, '丙');
+        assert_eq!(g.live(0).cells[4].width, 2);
+        assert_eq!(g.live(0).cells[5].width, 0);
+
+        // Overwriting a wide lead with a narrow glyph blanks its spacer.
+        g.put(0, 4, 'Z', 1, Style::default());
+        assert_eq!(g.live(0).cells[4].ch, 'Z');
+        assert_eq!(g.live(0).cells[4].width, 1);
+        assert_eq!(g.live(0).cells[5].ch, ' ');
+        assert_eq!(g.live(0).cells[5].width, 1);
+    }
+
+    #[test]
+    fn resize_reflows_history_wide_glyphs_and_cursor() {
+        let colored = colored();
+        let mut g = Grid::new(5, 3, 3);
+        put_text(&mut g, 0, "ABCD");
+        g.live_mut(0).wrapped = true;
+        g.put(1, 0, '界', 2, colored);
+        g.put(1, 3, 'Z', 1, Style::default());
+        g.erase(1, 4, 5, colored);
+        put_text(&mut g, 2, "K");
+        g.scroll(0, 3, 1, Style::default());
+        assert_eq!(g.history.len(), 1);
+
+        let (x, y) = g.resize(3, 3, (3, 0));
+        assert_eq!((x, y), (1, 1));
+        assert_eq!(g.history.len(), 1);
+        assert_eq!(g.live(0).cells[0].ch, 'D');
+        assert_eq!(g.live(0).cells[1].ch, '界');
+        assert_eq!(g.live(0).cells[1].width, 2);
+        assert_eq!(g.live(0).cells[1].style, colored);
+        assert_eq!(g.live(0).cells[2].width, 0);
+        assert!(g.live(0).wrapped);
+        expect_text(g.live(1), " Z ");
+        assert_eq!(g.live(1).cells[2].style, colored);
+        assert!(!g.live(1).wrapped);
+        expect_text(g.live(2), "K  ");
+        g.scroll_view(1);
+        expect_text(g.row(0), "ABC");
+        assert!(g.row(0).wrapped);
+        assert_eq!(g.row(1).cells[0].ch, 'D');
+        assert_eq!(g.row(1).cells[1].ch, '界');
+        assert_eq!(g.row(1).cells[1].width, 2);
+        assert_eq!(g.row(1).cells[2].width, 0);
+        assert!(g.row(1).wrapped);
+        expect_text(g.row(2), " Z ");
+
+        g.scroll_view(-1);
+        let (x, y) = g.resize(5, 3, (1, 1));
+        assert_eq!((x, y), (3, 1));
+        expect_text(g.live(0), "ABCD ");
+        assert!(g.live(0).wrapped);
+        assert_eq!(g.live(1).cells[0].ch, '界');
+        assert_eq!(g.live(1).cells[0].width, 2);
+        assert_eq!(g.live(1).cells[0].style, colored);
+        assert_eq!(g.live(1).cells[1].width, 0);
+        assert_eq!(g.live(1).cells[2].ch, ' ');
+        assert_eq!(g.live(1).cells[3].ch, 'Z');
+        assert_eq!(g.live(1).cells[4].style, colored);
+        expect_text(g.live(2), "K    ");
+
+        let (x, y) = g.resize(9, 3, (3, 1));
+        assert_eq!((x, y), (7, 0));
+        assert!(!g.live(0).wrapped);
+        assert_eq!(g.live(0).cells[0].ch, 'A');
+        assert_eq!(g.live(0).cells[3].ch, 'D');
+        assert_eq!(g.live(0).cells[4].ch, '界');
+        assert_eq!(g.live(0).cells[4].width, 2);
+        assert_eq!(g.live(0).cells[4].style, colored);
+        assert_eq!(g.live(0).cells[5].width, 0);
+        assert_eq!(g.live(0).cells[6].ch, ' ');
+        assert_eq!(g.live(0).cells[7].ch, 'Z');
+        assert_eq!(g.live(0).cells[8].style, colored);
+        expect_text(g.live(1), "K        ");
+        expect_text(g.live(2), "         ");
+    }
+
+    #[test]
+    fn resize_reflow_keeps_hard_lines_separate() {
+        let mut g = Grid::new(6, 3, 4);
+        put_text(&mut g, 0, "AB");
+        put_text(&mut g, 1, "CD");
+        let (x, y) = g.resize(3, 3, (1, 1));
+        assert_eq!((x, y), (1, 1));
+        expect_text(g.live(0), "AB ");
+        expect_text(g.live(1), "CD ");
+        expect_text(g.live(2), "   ");
+
+        let (x, y) = g.resize(7, 3, (1, 1));
+        assert_eq!((x, y), (1, 1));
+        expect_text(g.live(0), "AB     ");
+        expect_text(g.live(1), "CD     ");
+        expect_text(g.live(2), "       ");
+    }
+
+    #[test]
+    fn resize_height_moves_rows_between_history_and_view() {
+        let mut g = Grid::new(4, 4, 2);
+        put_text(&mut g, 0, "AAAA");
+        put_text(&mut g, 1, "BBBB");
+        put_text(&mut g, 2, "CCCC");
+        g.live_mut(0).wrapped = true;
+
+        let (x, y) = g.resize(4, 2, (3, 2));
+        assert_eq!((x, y), (3, 1));
+        assert_eq!(g.history.len(), 1);
+        let saved = history_row(&g, 0);
+        expect_text(&saved, "AAAA");
+        assert!(saved.wrapped);
+        expect_text(g.live(0), "BBBB");
+        expect_text(g.live(1), "CCCC");
+
+        let (x, y) = g.resize(4, 4, (3, 1));
+        assert_eq!((x, y), (3, 2));
+        assert!(g.history.is_empty());
+        expect_text(g.live(0), "AAAA");
+        assert!(g.live(0).wrapped);
+        expect_text(g.live(1), "BBBB");
+        expect_text(g.live(2), "CCCC");
+        expect_text(g.live(3), "    ");
+    }
+
+    #[test]
+    fn height_shrink_trims_trailing_blank_rows() {
+        let mut g = Grid::new(3, 4, 4);
+        put_text(&mut g, 0, "A");
+        put_text(&mut g, 1, "B");
+        let (x, y) = g.resize(3, 2, (0, 1));
+        assert_eq!((x, y), (0, 1));
+        assert!(g.history.is_empty());
+        expect_text(g.live(0), "A  ");
+        expect_text(g.live(1), "B  ");
+    }
+
+    #[test]
+    fn resize_clamps_view_to_new_history() {
+        let mut g = Grid::new(2, 2, 4);
+        for ch in ['a', 'b', 'c'] {
+            g.put(0, 0, ch, 1, Style::default());
+            g.scroll(0, 2, 1, Style::default());
+        }
+        assert_eq!(g.history.len(), 3);
+        g.scroll_view(3);
+        assert_eq!(g.view(), 3);
+
+        let (x, y) = g.resize(2, 4, (0, 0));
+        assert_eq!((x, y), (0, 2));
+        assert_eq!(g.history.len(), 1);
+        assert_eq!(g.view(), 1);
+        expect_text(g.row(0), "a ");
+        expect_text(g.row(1), "b ");
+        expect_text(g.row(2), "c ");
+        expect_text(g.row(3), "  ");
+    }
+
+    #[test]
+    fn alternate_screen_resize_clips_without_history() {
+        let colored = colored();
+        let mut g = Grid::new(4, 2, 0);
+        put_text(&mut g, 0, "AB");
+        g.put(0, 2, '界', 2, colored);
+        g.live_mut(0).wrapped = true;
+        put_text(&mut g, 1, "CDEF");
+
+        let (x, y) = g.resize(3, 1, (3, 1));
+        assert_eq!((x, y), (2, 0));
+        expect_text(g.live(0), "AB ");
+        assert!(g.live(0).wrapped);
+        assert!(g.history.is_empty());
+
+        let (x, y) = g.resize(5, 3, (2, 0));
+        assert_eq!((x, y), (2, 0));
+        expect_text(g.live(0), "AB   ");
+        expect_text(g.live(1), "     ");
+        expect_text(g.live(2), "     ");
+
+        g.scroll(0, 3, 1, colored);
+        assert!(g.history.is_empty());
+        for y in 0..3 {
+            expect_text(g.live(y), "     ");
+        }
+        assert!(
+            g.live(0)
+                .cells
+                .iter()
+                .all(|cell| cell.style == Style::default())
+        );
+        assert!(g.live(2).cells.iter().all(|cell| cell.style == colored));
+
+        // A cut between the two halves of a wide glyph keeps it intact.
+        let mut g = Grid::new(4, 1, 0);
+        g.put(0, 0, 'A', 1, Style::default());
+        g.put(0, 1, '界', 2, colored);
+        g.put(0, 3, 'B', 1, Style::default());
+        let _ = g.resize(3, 1, (0, 0));
+        assert_eq!(g.live(0).cells[1].ch, '界');
+        assert_eq!(g.live(0).cells[1].width, 2);
+        assert_eq!(g.live(0).cells[2].width, 0);
+        let _ = g.resize(2, 1, (0, 0));
+        expect_text(g.live(0), "A ");
+    }
+
+    #[test]
+    fn reflow_one_column_keeps_glyph_and_restores_width() {
+        let mut g = Grid::new(3, 2, 2);
+        g.put(0, 0, '界', 2, Style::default());
+        g.put(0, 2, 'z', 1, Style::default());
+        let (x, y) = g.resize(1, 2, (2, 0));
+        assert_eq!((x, y), (0, 1));
+        assert_eq!(g.live(0).cells.len(), 1);
+        assert_eq!(g.live(0).cells[0].ch, '界');
+        assert_eq!(g.live(0).cells[0].width, 1);
+        assert!(g.live(0).wrapped);
+        assert_eq!(g.live(1).cells[0].ch, 'z');
+        assert!(!g.live(1).wrapped);
+
+        // Widening back restores the two-column glyph and its spacer.
+        let (x, y) = g.resize(3, 2, (0, 1));
+        assert_eq!((x, y), (2, 0));
+        assert_eq!(g.live(0).cells[0].ch, '界');
+        assert_eq!(g.live(0).cells[0].width, 2);
+        assert_eq!(g.live(0).cells[1].width, 0);
+        assert_eq!(g.live(0).cells[2].ch, 'z');
+        assert!(!g.live(0).wrapped);
+        expect_text(g.live(1), "   ");
+    }
+
+    #[test]
+    fn explicit_spaces_track_prints_and_edits() {
+        let colored = colored();
+        let mut g = Grid::new(5, 1, 0);
+        put_text(&mut g, 0, "A  B");
+        assert!(!g.live(0).cells[0].explicit_space);
+        assert!(g.live(0).cells[1].explicit_space);
+        assert!(g.live(0).cells[2].explicit_space);
+        assert!(!g.live(0).cells[3].explicit_space);
+        assert!(!g.live(0).cells[4].explicit_space);
+        assert_eq!(used(g.live(0)), 4);
+
+        // Trailing unused blanks are trimmed, printed trailing spaces are not.
+        g.put(0, 4, ' ', 1, Style::default());
+        assert!(g.live(0).cells[4].explicit_space);
+        assert_eq!(used(g.live(0)), 5);
+        g.erase(0, 4, 5, Style::default());
+        assert!(!g.live(0).cells[4].explicit_space);
+        assert_eq!(used(g.live(0)), 4);
+
+        // Erase and insert produce unused blanks.
+        g.erase(0, 1, 2, Style::default());
+        assert!(!g.live(0).cells[1].explicit_space);
+        g.insert(0, 0, 1, Style::default());
+        assert!(!g.live(0).cells[0].explicit_space);
+        assert_eq!(g.live(0).cells[1].ch, 'A');
+        assert!(!g.live(0).cells[2].explicit_space);
+        assert!(g.live(0).cells[3].explicit_space);
+        assert_eq!(g.live(0).cells[4].ch, 'B');
+
+        // put records whether the glyph is a printed space.
+        g.put(0, 0, ' ', 1, colored);
+        assert!(g.live(0).cells[0].explicit_space);
+        assert_eq!(g.live(0).cells[0].style, colored);
+        g.put(0, 0, 'X', 1, Style::default());
+        assert!(!g.live(0).cells[0].explicit_space);
+
+        // Delete shifts the flag with the cell.
+        g.delete(0, 1, 1, Style::default());
+        assert!(!g.live(0).cells[1].explicit_space);
+        assert!(g.live(0).cells[2].explicit_space);
+        assert_eq!(g.live(0).cells[3].ch, 'B');
+        assert!(!g.live(0).cells[4].explicit_space);
+
+        // Whole-row erase clears flags.
+        g.put(0, 4, ' ', 1, Style::default());
+        g.erase(0, 0, 5, colored);
+        assert!(g.live(0).cells.iter().all(|cell| !cell.explicit_space));
+        assert!(g.live(0).cells.iter().all(|cell| cell.style == colored));
+    }
+
+    #[test]
+    fn reflow_preserves_printed_trailing_spaces() {
+        let mut g = Grid::new(6, 2, 1);
+        put_text(&mut g, 0, "abcd  ");
+        put_text(&mut g, 1, "Z");
+        assert!(g.live(0).cells[4].explicit_space);
+        assert!(g.live(0).cells[5].explicit_space);
+
+        let (x, y) = g.resize(2, 2, (0, 1));
+        assert_eq!((x, y), (0, 1));
+        assert_eq!(g.history.len(), 1);
+        let saved = history_row(&g, 0);
+        expect_text(&saved, "cd");
+        assert!(saved.wrapped);
+        expect_text(g.live(0), "  ");
+        assert!(g.live(0).cells.iter().all(|cell| cell.explicit_space));
+        assert!(!g.live(0).wrapped);
+        expect_text(g.live(1), "Z ");
+        assert!(!g.live(1).cells[1].explicit_space);
+
+        let (x, y) = g.resize(4, 2, (0, 1));
+        assert_eq!((x, y), (0, 1));
+        assert!(g.history.is_empty());
+        expect_text(g.live(0), "cd  ");
+        assert!(!g.live(0).cells[0].explicit_space);
+        assert!(!g.live(0).cells[1].explicit_space);
+        assert!(g.live(0).cells[2].explicit_space);
+        assert!(g.live(0).cells[3].explicit_space);
+        assert!(!g.live(0).wrapped);
+        expect_text(g.live(1), "Z   ");
+        assert!(g.live(1).cells[1..].iter().all(|cell| !cell.explicit_space));
+    }
+
+    #[test]
+    fn reflow_keeps_space_before_wrapped_wide_glyph() {
+        let mut g = Grid::new(5, 2, 2);
+        put_text(&mut g, 0, "AB ");
+        g.put(0, 3, '界', 2, Style::default());
+        assert!(g.live(0).cells[2].explicit_space);
+
+        // Shrinking moves the wide glyph to the next wrapped row while the
+        // printed space stays at the end of the previous row.
+        let (x, y) = g.resize(4, 2, (2, 0));
+        assert_eq!((x, y), (2, 0));
+        assert!(g.live(0).wrapped);
+        assert_eq!(g.live(0).cells[0].ch, 'A');
+        assert_eq!(g.live(0).cells[1].ch, 'B');
+        assert_eq!(g.live(0).cells[2].ch, ' ');
+        assert!(g.live(0).cells[2].explicit_space);
+        assert_eq!(g.live(0).cells[3].ch, ' ');
+        assert!(!g.live(0).cells[3].explicit_space);
+        assert_eq!(g.live(1).cells[0].ch, '界');
+        assert_eq!(g.live(1).cells[0].width, 2);
+        assert_eq!(g.live(1).cells[1].width, 0);
+        assert!(!g.live(1).cells[2].explicit_space);
+        assert!(!g.live(1).wrapped);
+
+        // Widening rejoins the logical line without losing the space or
+        // splitting the wide glyph.
+        let (x, y) = g.resize(5, 2, (2, 0));
+        assert_eq!((x, y), (2, 0));
+        assert!(!g.live(0).wrapped);
+        assert_eq!(g.live(0).cells[0].ch, 'A');
+        assert_eq!(g.live(0).cells[1].ch, 'B');
+        assert_eq!(g.live(0).cells[2].ch, ' ');
+        assert!(g.live(0).cells[2].explicit_space);
+        assert_eq!(g.live(0).cells[3].ch, '界');
+        assert_eq!(g.live(0).cells[3].width, 2);
+        assert_eq!(g.live(0).cells[4].width, 0);
+        expect_text(g.live(1), "     ");
+
+        // A printed space in the last column before a wide glyph wrapped to
+        // the next row is content, not the unused wide-glyph gap.
+        let mut g = Grid::new(4, 2, 2);
+        put_text(&mut g, 0, "ABC ");
+        g.live_mut(0).wrapped = true;
+        g.put(1, 0, '界', 2, Style::default());
+        g.put(1, 2, 'Z', 1, Style::default());
+        assert!(g.live(0).cells[3].explicit_space);
+        let (x, y) = g.resize(6, 2, (3, 0));
+        assert_eq!((x, y), (3, 0));
+        assert_eq!(g.live(0).cells[0].ch, 'A');
+        assert_eq!(g.live(0).cells[1].ch, 'B');
+        assert_eq!(g.live(0).cells[2].ch, 'C');
+        assert_eq!(g.live(0).cells[3].ch, ' ');
+        assert!(g.live(0).cells[3].explicit_space);
+        assert_eq!(g.live(0).cells[4].ch, '界');
+        assert_eq!(g.live(0).cells[4].width, 2);
+        assert_eq!(g.live(0).cells[5].width, 0);
+        assert!(g.live(0).wrapped);
+        expect_text(g.live(1), "Z     ");
+    }
+
+    #[test]
+    fn write_ascii_matches_put_and_preserves_boundaries() {
+        let colored = colored();
+        let mut g = Grid::new(8, 1, 0);
+        g.write_ascii(0, 0, b"A B ", Style::default());
+        expect_text(g.live(0), "A B     ");
+        assert!(!g.live(0).cells[0].explicit_space);
+        assert!(g.live(0).cells[1].explicit_space);
+        assert!(g.live(0).cells[3].explicit_space);
+        assert_eq!(used(g.live(0)), 4);
+
+        let mut batch = Grid::new(6, 1, 0);
+        let mut single = Grid::new(6, 1, 0);
+        for grid in [&mut batch, &mut single] {
+            grid.put(0, 0, '甲', 2, colored);
+            grid.put(0, 2, '乙', 2, colored);
+            grid.put(0, 4, '丙', 2, colored);
+        }
+        batch.write_ascii(0, 1, b"ab", Style::default());
+        single.put(0, 1, 'a', 1, Style::default());
+        single.put(0, 2, 'b', 1, Style::default());
+        assert_eq!(batch.live(0), single.live(0));
+        assert_eq!(batch.live(0).cells[0].width, 1);
+        assert_eq!(batch.live(0).cells[0].ch, ' ');
+        assert_eq!(batch.live(0).cells[1].ch, 'a');
+        assert_eq!(batch.live(0).cells[2].ch, 'b');
+        assert_eq!(batch.live(0).cells[3].width, 1);
+        assert_eq!(batch.live(0).cells[3].ch, ' ');
+        assert_eq!(batch.live(0).cells[4].ch, '丙');
+        assert_eq!(batch.live(0).cells[4].width, 2);
+        assert_eq!(batch.live(0).cells[5].width, 0);
+
+        let mut g = Grid::new(4, 1, 0);
+        g.put(0, 0, '界', 2, colored);
+        g.live_mut(0).cells[2].extra.push('\u{301}');
+        g.write_ascii(0, 2, b"XYZW", colored);
+        assert_eq!(g.live(0).cells[0].ch, '界');
+        assert_eq!(g.live(0).cells[0].width, 2);
+        assert_eq!(g.live(0).cells[1].width, 0);
+        assert_eq!(g.live(0).cells[2].ch, 'X');
+        assert_eq!(g.live(0).cells[2].style, colored);
+        assert!(g.live(0).cells[2].extra.is_empty());
+        assert_eq!(g.live(0).cells[3].ch, 'Y');
+        g.write_ascii(0, 4, b"Q", Style::default());
+        g.write_ascii(0, 0, b"", Style::default());
+        assert_eq!(g.live(0).cells[3].ch, 'Y');
+        g.write_ascii(0, 2, b" Z", colored);
+        assert_eq!(g.live(0).cells[2].ch, ' ');
+        assert!(g.live(0).cells[2].explicit_space);
+        assert_eq!(g.live(0).cells[2].style, colored);
+        assert_eq!(g.live(0).cells[3].ch, 'Z');
+        assert!(!g.live(0).cells[3].explicit_space);
+    }
+
+    #[test]
+    fn compressed_history_memory_and_viewport_cache() {
+        let mut g = Grid::new(80, 24, 6000);
+        for i in 0..5000 {
+            let line = format!("{i:05}");
+            g.write_ascii(0, 0, line.as_bytes(), Style::default());
+            g.scroll(0, 24, 1, Style::default());
+        }
+        assert_eq!(g.history_len(), 5000);
+        assert!(g.history.iter().all(|saved| matches!(
+            saved,
+            Saved::Ascii { bytes, wrapped: false } if bytes.len() == 5
+        )));
+        let stored: usize = g
+            .history
+            .iter()
+            .map(|saved| {
+                std::mem::size_of::<Saved>()
+                    + match saved {
+                        Saved::Ascii { bytes, .. } => bytes.len(),
+                        Saved::Rich { cells, .. } => cells.len() * std::mem::size_of::<Cell>(),
+                    }
+            })
+            .sum();
+        let full = 5000 * 80 * std::mem::size_of::<Cell>();
+        assert!(
+            stored * 10 < full,
+            "stored {stored} bytes should be far below {full} bytes"
+        );
+
+        g.scroll_view(5000);
+        assert_eq!(g.view(), 5000);
+        assert_eq!(g.cache.len(), g.rows);
+        expect_prefix(g.row(0), "00000");
+        expect_prefix(g.row(1), "00001");
+        expect_prefix(g.row(23), "00023");
+        g.scroll_view(-4999);
+        assert_eq!(g.view(), 1);
+        assert_eq!(g.cache.len(), 1);
+        expect_prefix(g.row(0), "04999");
+        assert_eq!(g.row(1).cells.len(), 80);
+        assert!(g.row(1).cells.iter().all(is_blank));
+
+        let colored = colored();
+        let mut g = Grid::new(80, 2, 10);
+        g.put(0, 0, 'X', 1, colored);
+        g.put(0, 3, '界', 2, colored);
+        g.scroll(0, 2, 1, Style::default());
+        match &g.history[0] {
+            Saved::Rich { cells, wrapped } => {
+                assert!(!wrapped);
+                assert_eq!(cells.len(), 5);
+            }
+            Saved::Ascii { .. } => panic!("styled row must be rich"),
+        }
+        let mut g = Grid::new(80, 1, 10);
+        g.write_ascii(0, 0, b"hi  ", Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        match &g.history[0] {
+            Saved::Ascii { bytes, wrapped } => {
+                assert_eq!(bytes, b"hi  ");
+                assert!(!wrapped);
+            }
+            Saved::Rich { .. } => panic!("printed spaces are plain ASCII"),
+        }
+    }
+
+    #[test]
+    fn fast_resize_toggles_short_lines_without_reencoding_history() {
+        let mut g = Grid::new(80, 24, 6000);
+        for i in 0..5000 {
+            let line = format!("{i:05}");
+            g.write_ascii(0, 0, line.as_bytes(), Style::default());
+            g.scroll(0, 24, 1, Style::default());
+        }
+        let cursor = (2, 5);
+        for cols in [120, 40, 80, 200, 30, 80, 120, 80] {
+            let (x, y) = g.resize(cols, 24, cursor);
+            assert_eq!((x, y), cursor);
+            assert_eq!(g.cols, cols);
+            assert_eq!(g.rows, 24);
+            assert_eq!(g.history_len(), 5000);
+            assert!(g.history.iter().all(|saved| matches!(
+                saved,
+                Saved::Ascii { bytes, wrapped: false } if bytes.len() == 5
+            )));
+            assert_eq!(g.live(0).cells.len(), cols);
+            g.scroll_view(5000);
+            expect_prefix(g.row(0), "00000");
+            expect_prefix(g.row(23), "00023");
+            g.scroll_view(-4999);
+            expect_prefix(g.row(0), "04999");
+            g.scroll_view(-1);
+            assert_eq!(g.view(), 0);
+        }
+    }
+
+    #[test]
+    fn fast_resize_keeps_wide_glyphs_and_falls_back_to_reflow() {
+        let colored = colored();
+        let mut g = Grid::new(6, 2, 2);
+        g.put(0, 0, '界', 2, colored);
+        g.put(0, 2, 'Z', 1, Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+        let (x, y) = g.resize(10, 2, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        match &g.history[0] {
+            Saved::Rich { cells, .. } => assert_eq!(cells.len(), 3),
+            Saved::Ascii { .. } => panic!("wide glyph row must be rich"),
+        }
+        g.scroll_view(1);
+        assert_eq!(g.row(0).cells[0].ch, '界');
+        assert_eq!(g.row(0).cells[0].width, 2);
+        assert_eq!(g.row(0).cells[1].width, 0);
+        assert_eq!(g.row(0).cells[2].ch, 'Z');
+        g.scroll_view(-1);
+        let (x, y) = g.resize(4, 2, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        g.scroll_view(1);
+        assert_eq!(g.row(0).cells[0].ch, '界');
+        assert_eq!(g.row(0).cells[0].width, 2);
+        assert_eq!(g.row(0).cells[2].ch, 'Z');
+        g.scroll_view(-1);
+        let (x, y) = g.resize(2, 2, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        g.scroll_view(2);
+        assert_eq!(g.row(0).cells[0].ch, '界');
+        assert_eq!(g.row(0).cells[0].width, 2);
+        assert!(g.row(0).wrapped);
+        assert_eq!(g.row(1).cells[0].ch, 'Z');
+        assert!(!g.row(1).wrapped);
+        assert_eq!(g.view(), 2);
+    }
+
+    #[test]
+    fn resize_fixed_retains_history_and_clips_without_reflow() {
+        let colored = colored();
+        let mut g = Grid::new(8, 3, 3);
+        g.write_ascii(0, 0, b"ABCDEFGH", Style::default());
+        g.write_ascii(1, 0, b"IJ", Style::default());
+        g.write_ascii(2, 0, b"K", Style::default());
+        g.live_mut(1).wrapped = true;
+        g.scroll(0, 3, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+
+        let ((x, y), shift) = g.resize_fixed(4, 3, (1, 1));
+        assert_eq!((x, y), (1, 1));
+        assert_eq!(shift, 0);
+        assert_eq!(g.history_len(), 1);
+        expect_text(g.live(0), "IJ  ");
+        assert!(g.live(0).wrapped);
+        expect_text(g.live(1), "K   ");
+        g.scroll_view(1);
+        expect_text(g.row(0), "ABCD");
+        g.scroll_view(-1);
+
+        let ((x, y), shift) = g.resize_fixed(4, 1, (1, 1));
+        assert_eq!((x, y), (1, 0));
+        assert_eq!(shift, 1);
+        assert_eq!(g.history_len(), 2);
+        expect_text(g.live(0), "K   ");
+        g.scroll_view(1);
+        expect_text(g.row(0), "IJ  ");
+        assert!(g.row(0).wrapped);
+        g.scroll_view(-1);
+
+        let ((x, y), shift) = g.resize_fixed(4, 2, (1, 0));
+        assert_eq!((x, y), (1, 1));
+        assert_eq!(shift, -1);
+        assert_eq!(g.history_len(), 1);
+        g.scroll_view(1);
+        expect_text(g.row(0), "ABCD");
+        expect_text(g.row(1), "IJ  ");
+        assert!(g.row(1).wrapped);
+        g.scroll_view(-1);
+
+        let ((x, y), shift) = g.resize_fixed(6, 2, (1, 1));
+        assert_eq!((x, y), (1, 1));
+        assert_eq!(shift, 0);
+        assert_eq!(g.history_len(), 1);
+        expect_text(g.live(0), "IJ    ");
+        expect_text(g.live(1), "K     ");
+        g.scroll_view(1);
+        expect_text(g.row(0), "ABCD  ");
+        expect_text(g.row(1), "IJ    ");
+        g.scroll_view(-1);
+
+        let mut g = Grid::new(6, 1, 2);
+        g.write_ascii(0, 0, b"A", Style::default());
+        g.put(0, 1, '界', 2, colored);
+        g.write_ascii(0, 3, b"B", Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+        let ((_, _), shift) = g.resize_fixed(2, 1, (0, 0));
+        assert_eq!(shift, 0);
+        g.scroll_view(1);
+        expect_text(g.row(0), "A ");
+        g.scroll_view(-1);
+        let ((_, _), shift) = g.resize_fixed(4, 1, (0, 0));
+        assert_eq!(shift, 0);
+        g.scroll_view(1);
+        expect_text(g.row(0), "A   ");
+        g.scroll_view(-1);
+    }
+
+    #[test]
+    fn resize_fixed_reports_real_shift_with_full_history() {
+        let mut g = Grid::new(3, 4, 4);
+        for i in 0..4 {
+            let line = [b'0' + i as u8, b' ', b' '];
+            g.write_ascii(0, 0, &line, Style::default());
+            g.scroll(0, 4, 1, Style::default());
+        }
+        assert_eq!(g.history_len(), 4);
+        g.write_ascii(3, 0, b"A  ", Style::default());
+        g.scroll_view(4);
+        assert_eq!(g.view(), 4);
+        expect_prefix(g.row(0), "0  ");
+
+        // Shrinking height with full history still reports the true scroll-up
+        // even though `history_len` stays at its limit.
+        let ((x, y), shift) = g.resize_fixed(3, 3, (0, 3));
+        assert_eq!((x, y), (0, 2));
+        assert_eq!(shift, 1);
+        assert_eq!(g.history_len(), 4);
+        expect_text(g.live(0), "   ");
+        expect_text(g.live(1), "   ");
+        expect_text(g.live(2), "A  ");
+        assert_eq!(g.view(), 4);
+        expect_prefix(g.row(0), "1  ");
+        expect_prefix(g.row(1), "2  ");
+        expect_prefix(g.row(2), "3  ");
+
+        // Growing height pulls history rows down into the viewport.
+        let ((x, y), shift) = g.resize_fixed(3, 5, (0, 2));
+        assert_eq!((x, y), (0, 4));
+        assert_eq!(shift, -2);
+        assert_eq!(g.history_len(), 2);
+        expect_text(g.live(0), "3  ");
+        expect_text(g.live(4), "A  ");
+        assert_eq!(g.view(), 2);
+        expect_prefix(g.row(0), "1  ");
+        expect_prefix(g.row(1), "2  ");
+        expect_prefix(g.row(2), "3  ");
+
+        // Alternate screen clipping reports no shift.
+        let mut g = Grid::new(4, 4, 0);
+        g.write_ascii(0, 0, b"ABCD", Style::default());
+        let ((x, y), shift) = g.resize_fixed(3, 2, (3, 3));
+        assert_eq!((x, y), (2, 1));
+        assert_eq!(shift, 0);
+        expect_text(g.live(0), "ABC");
+    }
+
+    #[test]
+    fn small_history_limit_handles_resize_boundaries() {
+        let mut g = Grid::new(3, 4, 2);
+        g.write_ascii(0, 0, b"AAA", Style::default());
+        g.write_ascii(1, 0, b"BBB", Style::default());
+        g.write_ascii(2, 0, b"CCC", Style::default());
+        g.write_ascii(3, 0, b"DDD", Style::default());
+        g.scroll(0, 4, 3, Style::default());
+        assert_eq!(g.history_len(), 2);
+        g.scroll_view(2);
+        expect_text(g.row(0), "BBB");
+        expect_text(g.row(1), "CCC");
+        expect_text(g.row(2), "DDD");
+        g.scroll_view(-2);
+
+        let (x, y) = g.resize(3, 1, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        assert_eq!(g.history_len(), 2);
+        expect_text(g.live(0), "DDD");
+
+        let (x, y) = g.resize(3, 6, (0, 0));
+        assert_eq!((x, y), (0, 2));
+        assert_eq!(g.history_len(), 0);
+        expect_text(g.live(0), "BBB");
+        expect_text(g.live(1), "CCC");
+        expect_text(g.live(2), "DDD");
+        expect_text(g.live(3), "   ");
+        expect_text(g.live(4), "   ");
+        expect_text(g.live(5), "   ");
+
+        let mut g = Grid::new(3, 4, 1);
+        g.write_ascii(0, 0, b"AAA", Style::default());
+        g.write_ascii(1, 0, b"BBB", Style::default());
+        g.write_ascii(2, 0, b"CCC", Style::default());
+        g.write_ascii(3, 0, b"DDD", Style::default());
+        g.scroll(0, 4, 3, Style::default());
+        assert_eq!(g.history_len(), 1);
+        g.scroll_view(1);
+        expect_text(g.row(0), "CCC");
+        g.scroll_view(-1);
+        let (x, y) = g.resize(3, 1, (0, 3));
+        assert_eq!((x, y), (0, 0));
+        assert_eq!(g.history_len(), 1);
+        assert_eq!(g.history[0].width(), 0);
+        expect_text(g.live(0), "   ");
+        g.scroll_view(1);
+        expect_text(g.row(0), "   ");
+    }
+
+    #[test]
+    fn scroll_reuses_anchored_cache_and_scroll_view_anchors() {
+        let mut g = Grid::new(2, 4, 10);
+        for i in 0..4 {
+            let line = [b'0' + i as u8, b' '];
+            g.write_ascii(0, 0, &line, Style::default());
+            g.scroll(0, 4, 1, Style::default());
+        }
+        assert_eq!(g.history_len(), 4);
+        g.scroll_view(3);
+        assert_eq!(g.cache.len(), 3);
+        expect_prefix(g.row(0), "1 ");
+        expect_prefix(g.row(1), "2 ");
+        expect_prefix(g.row(2), "3 ");
+        expect_text(g.row(3), "  ");
+
+        g.write_ascii(0, 0, b"4 ", Style::default());
+        g.scroll(0, 4, 1, Style::default());
+        assert_eq!(g.view(), 4);
+        assert_eq!(g.cache.len(), 4);
+        expect_prefix(g.row(0), "1 ");
+        expect_prefix(g.row(1), "2 ");
+        expect_prefix(g.row(2), "3 ");
+        expect_prefix(g.row(3), "4 ");
+
+        g.cache[0].cells[0].ch = 'X';
+        g.write_ascii(0, 0, b"5 ", Style::default());
+        g.scroll(0, 4, 1, Style::default());
+        assert_eq!(g.view(), 5);
+        assert_eq!(g.cache.len(), 4);
+        assert_eq!(g.row(0).cells[0].ch, 'X');
+        assert_eq!(history_row(&g, 1).cells[0].ch, '1');
+
+        let mut g = Grid::new(2, 2, 4);
+        for i in 0..4 {
+            let line = [b'0' + i as u8, b' '];
+            g.write_ascii(0, 0, &line, Style::default());
+            g.scroll(0, 2, 1, Style::default());
+        }
+        assert_eq!(g.history_len(), 4);
+        g.scroll_view(3);
+        assert_eq!(g.cache.len(), 2);
+        g.cache[0].cells[0].ch = 'X';
+        g.write_ascii(0, 0, b"4 ", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.view(), 4);
+        assert_eq!(g.cache.len(), 2);
+        assert_eq!(g.row(0).cells[0].ch, 'X');
+        assert_eq!(history_row(&g, 0).cells[0].ch, '1');
+        g.write_ascii(0, 0, b"5 ", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.view(), 4);
+        assert_eq!(g.row(0).cells[0].ch, '2');
+        expect_prefix(g.row(1), "3 ");
+
+        let mut g = Grid::new(2, 2, 10);
+        for i in 0..3 {
+            let line = [b'0' + i as u8, b' '];
+            g.write_ascii(0, 0, &line, Style::default());
+            g.scroll(0, 2, 1, Style::default());
+        }
+        g.scroll_view(2);
+        expect_prefix(g.row(0), "1 ");
+        expect_prefix(g.row(1), "2 ");
+        g.scroll_view(-2);
+        assert_eq!(g.view(), 0);
+        assert!(g.cache.is_empty());
+        expect_text(g.row(0), "  ");
+        expect_text(g.row(1), "  ");
+        g.scroll_view(1);
+        expect_prefix(g.row(0), "2 ");
+        expect_text(g.row(1), "  ");
+        g.scroll_view(1);
+        expect_prefix(g.row(0), "1 ");
+        expect_prefix(g.row(1), "2 ");
+    }
+
+    #[test]
+    fn reflow_keeps_wide_glyph_after_wrapped_history_row() {
+        let colored = colored();
+        let mut g = Grid::new(4, 2, 4);
+        put_text(&mut g, 0, "AB ");
+        g.live_mut(0).wrapped = true;
+        g.put(1, 0, '界', 2, colored);
+        g.scroll(0, 2, 1, Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_len(), 2);
+        let _ = g.resize(6, 2, (0, 0));
+        g.scroll_view(1);
+        let row = g.row(0);
+        assert_eq!(row.cells[0].ch, 'A');
+        assert_eq!(row.cells[1].ch, 'B');
+        assert_eq!(row.cells[2].ch, ' ');
+        assert!(row.cells[2].explicit_space);
+        assert_eq!(row.cells[3].ch, '界');
+        assert_eq!(row.cells[3].width, 2);
+        assert_eq!(row.cells[4].width, 0);
+        assert!(!row.wrapped);
+    }
+}
