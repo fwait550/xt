@@ -435,7 +435,13 @@ impl App {
             return;
         }
 
-        if let Some(shortcut) = self.options.config.shortcut(&event.logical_key, self.mods) {
+        let ctrl_fallback = input::ctrl_ascii_fallback(&event.logical_key, physical, self.mods);
+        if let Some(shortcut) = resolve_shortcut(
+            &self.options.config,
+            &event.logical_key,
+            ctrl_fallback.as_ref(),
+            self.mods,
+        ) {
             if event.repeat
                 && matches!(
                     shortcut,
@@ -448,11 +454,12 @@ impl App {
             return;
         }
 
+        let paste_key = ctrl_fallback.as_ref().unwrap_or(&event.logical_key);
         if prefers_png_paste(
             self.options.config.default_paste(),
             self.terminal.paste_events,
             self.focused,
-            &event.logical_key,
+            paste_key,
             self.mods,
         ) {
             if event.repeat {
@@ -819,6 +826,17 @@ impl ForwardedKeys {
     }
 }
 
+fn resolve_shortcut(
+    config: &crate::config::Config,
+    key: &Key,
+    fallback: Option<&Key>,
+    mods: ModifiersState,
+) -> Option<Shortcut> {
+    config
+        .shortcut(key, mods)
+        .or_else(|| fallback.and_then(|fallback_key| config.shortcut(fallback_key, mods)))
+}
+
 fn is_ctrl_v_key(key: &Key, mods: ModifiersState) -> bool {
     mods == ModifiersState::CONTROL
         && matches!(key, Key::Character(chars) if chars.as_str().eq_ignore_ascii_case("v"))
@@ -857,6 +875,7 @@ fn page(rows: u16) -> i32 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use winit::keyboard::KeyCode;
 
     const CTRL: ModifiersState = ModifiersState::CONTROL;
     const SHIFT: ModifiersState = ModifiersState::SHIFT;
@@ -1136,20 +1155,63 @@ mod tests {
     fn ctrl_v_png_paste_requires_default_enabled_and_focus() {
         let v = Key::Character("v".into());
         let upper = Key::Character("V".into());
+        let cyr_v = Key::Character("м".into());
+        let fallback_v =
+            input::ctrl_ascii_fallback(&cyr_v, PhysicalKey::Code(KeyCode::KeyV), CTRL).unwrap();
         assert!(prefers_png_paste(true, true, true, &v, CTRL));
         assert!(prefers_png_paste(true, true, true, &upper, CTRL));
+        assert!(prefers_png_paste(true, true, true, &fallback_v, CTRL));
         assert!(!prefers_png_paste(false, true, true, &v, CTRL));
         assert!(!prefers_png_paste(true, false, true, &v, CTRL));
         assert!(!prefers_png_paste(true, true, false, &v, CTRL));
         assert!(!prefers_png_paste(true, true, true, &v, CTRL | SHIFT));
         assert!(!prefers_png_paste(true, true, true, &v, CTRL | ALT));
-        assert!(!prefers_png_paste(
-            true,
-            true,
-            true,
-            &Key::Character("x".into()),
-            CTRL
-        ));
+        assert!(!prefers_png_paste(true, true, true, &cyr_v, CTRL));
+    }
+
+    fn load_config(text: &str) -> crate::config::Config {
+        let temp = TempDir::new("config");
+        let path = temp.path().join("xt.ini");
+        fs::write(&path, text).unwrap();
+        crate::config::Config::load(Some(&path)).unwrap()
+    }
+
+    #[test]
+    fn ctrl_fallback_shortcuts_keep_original_custom_conflict_and_none() {
+        let mods = CTRL | SHIFT;
+        let cyr_c = Key::Character("с".into());
+        let cyr_v = Key::Character("м".into());
+        let fallback_c = input::ctrl_ascii_fallback(&cyr_c, PhysicalKey::Code(KeyCode::KeyC), mods);
+        let fallback_v = input::ctrl_ascii_fallback(&cyr_v, PhysicalKey::Code(KeyCode::KeyV), mods);
+        let default = crate::config::Config::default();
+        assert_eq!(
+            resolve_shortcut(&default, &cyr_c, fallback_c.as_ref(), mods),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(
+            resolve_shortcut(&default, &cyr_v, fallback_v.as_ref(), mods),
+            Some(Shortcut::Paste)
+        );
+        let v = Key::Character("v".into());
+        let c = Key::Character("c".into());
+        assert_eq!(
+            resolve_shortcut(&default, &c, Some(&v), mods),
+            Some(Shortcut::Copy)
+        );
+        let conflict = load_config("[key-bindings]\ncopy=Ctrl+Shift+V\npaste=none\n");
+        assert_eq!(
+            resolve_shortcut(&conflict, &cyr_v, fallback_v.as_ref(), mods),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(
+            resolve_shortcut(&conflict, &cyr_c, fallback_c.as_ref(), mods),
+            None
+        );
+        let disabled = load_config("[key-bindings]\npaste=none\n");
+        assert_eq!(
+            resolve_shortcut(&disabled, &cyr_v, fallback_v.as_ref(), mods),
+            None
+        );
     }
 
     #[test]

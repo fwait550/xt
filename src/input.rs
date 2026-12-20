@@ -4,7 +4,7 @@ mod kitty;
 
 use crate::model::TermMode;
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 const ESC: u8 = 0x1b;
 /// Maximum raw text size accepted for one explicit paste.
@@ -14,6 +14,61 @@ const BRACKETED_PASTE_OPEN: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
 pub(crate) const BRACKETED_PASTE_MARKER_BYTES: usize =
     BRACKETED_PASTE_OPEN.len() + BRACKETED_PASTE_CLOSE.len();
+
+/// Return the ASCII key for a Ctrl-modified non-ASCII logical character on a
+/// physical `KeyA..KeyZ`, used by legacy Ctrl encoding and shortcut matching.
+/// ASCII layouts (including Dvorak), AltGr/Ctrl+Alt, Super, IME/Dead keys and
+/// unmapped physical keys are left unchanged.
+pub(crate) fn ctrl_ascii_fallback(
+    key: &Key,
+    physical: PhysicalKey,
+    mods: ModifiersState,
+) -> Option<Key> {
+    if !mods.control_key() || mods.alt_key() || mods.super_key() {
+        return None;
+    }
+    let Key::Character(chars) = key else {
+        return None;
+    };
+    let mut iter = chars.chars();
+    let ch = iter.next()?;
+    if iter.next().is_some() || ch.is_ascii() {
+        return None;
+    }
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
+    let letter = match code {
+        KeyCode::KeyA => "a",
+        KeyCode::KeyB => "b",
+        KeyCode::KeyC => "c",
+        KeyCode::KeyD => "d",
+        KeyCode::KeyE => "e",
+        KeyCode::KeyF => "f",
+        KeyCode::KeyG => "g",
+        KeyCode::KeyH => "h",
+        KeyCode::KeyI => "i",
+        KeyCode::KeyJ => "j",
+        KeyCode::KeyK => "k",
+        KeyCode::KeyL => "l",
+        KeyCode::KeyM => "m",
+        KeyCode::KeyN => "n",
+        KeyCode::KeyO => "o",
+        KeyCode::KeyP => "p",
+        KeyCode::KeyQ => "q",
+        KeyCode::KeyR => "r",
+        KeyCode::KeyS => "s",
+        KeyCode::KeyT => "t",
+        KeyCode::KeyU => "u",
+        KeyCode::KeyV => "v",
+        KeyCode::KeyW => "w",
+        KeyCode::KeyX => "x",
+        KeyCode::KeyY => "y",
+        KeyCode::KeyZ => "z",
+        _ => return None,
+    };
+    Some(Key::Character(letter.into()))
+}
 
 /// Encode a key press or repeat event for the PTY in legacy mode.
 ///
@@ -58,8 +113,15 @@ fn encode_key_parts(
     {
         return kitty::encode(&event, flags);
     }
+    let fallback = if modify_other_keys != 2
+        && flags & (kitty::ALL | kitty::DISAMBIGUATE | kitty::EVENTS) == 0
+    {
+        ctrl_ascii_fallback(event.key, event.physical, event.mods)
+    } else {
+        None
+    };
     legacy_event_parts(
-        event.key,
+        fallback.as_ref().unwrap_or(event.key),
         event.text,
         event.location,
         event.mods,
@@ -345,7 +407,7 @@ fn control_code(ch: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::keyboard::{KeyCode, NativeKey, NativeKeyCode, PhysicalKey};
+    use winit::keyboard::{NativeKey, NativeKeyCode};
 
     const SHIFT: ModifiersState = ModifiersState::SHIFT;
     const CTRL: ModifiersState = ModifiersState::CONTROL;
@@ -959,6 +1021,93 @@ mod tests {
             let actual = encode_key_parts(event, TermMode::APP_KEYPAD, flags, 1);
             assert_eq!(actual.as_slice(), expected);
         }
+    }
+
+    fn event_with<'a>(
+        key: &'a Key,
+        physical: PhysicalKey,
+        mods: ModifiersState,
+    ) -> kitty::Event<'a> {
+        let mut event = kitty_event(key, mods, kitty::Kind::Press);
+        event.physical = physical;
+        event
+    }
+
+    #[test]
+    fn ctrl_fallback_uses_physical_letter_only_for_plain_ctrl() {
+        let mode = TermMode::empty();
+        let cyr = character("с");
+        let upper = character("С");
+        let ascii_c = character("c");
+        let euro = character("€");
+        let physical_c = PhysicalKey::Code(KeyCode::KeyC);
+        assert_eq!(
+            ctrl_ascii_fallback(&cyr, physical_c, CTRL),
+            Some(character("c"))
+        );
+        assert_eq!(ctrl_ascii_fallback(&cyr, physical_c, CTRL | ALT), None);
+        assert_eq!(ctrl_ascii_fallback(&cyr, physical_c, CTRL | SUPER), None);
+        let cases = [
+            (&cyr, KeyCode::KeyC, CTRL, "\x03"),
+            (&upper, KeyCode::KeyC, CTRL | SHIFT, "\x03"),
+            (&cyr, KeyCode::KeyC, CTRL | ALT, "\x1bс"),
+            (&cyr, KeyCode::KeyC, CTRL | SUPER, "\x1b[27;13;1089~"),
+            (&ascii_c, KeyCode::KeyI, CTRL, "\x03"),
+            (&cyr, KeyCode::KeyC, ModifiersState::empty(), "с"),
+            (&euro, KeyCode::KeyE, ModifiersState::empty(), "€"),
+            (&cyr, KeyCode::Numpad5, CTRL, "с"),
+        ];
+        for (key, code, mods, expected) in cases {
+            let actual =
+                encode_key_parts(event_with(key, PhysicalKey::Code(code), mods), mode, 0, 1);
+            assert_eq!(
+                actual.as_slice(),
+                expected.as_bytes(),
+                "code={code:?}, mods={mods:?}"
+            );
+        }
+        let dead = Key::Dead(Some('´'));
+        let unidentified = Key::Unidentified(NativeKey::Unidentified);
+        let multi = Key::Character("e\u{301}".into());
+        for key in [&dead, &unidentified, &multi] {
+            assert_eq!(ctrl_ascii_fallback(key, physical_c, CTRL), None);
+        }
+        assert!(encode_key_parts(event_with(&dead, physical_c, CTRL), mode, 0, 1).is_empty());
+        assert!(
+            encode_key_parts(event_with(&unidentified, physical_c, CTRL), mode, 0, 1).is_empty()
+        );
+    }
+
+    #[test]
+    fn ctrl_fallback_keeps_kitty_events_and_modify_other_keys() {
+        let mode = TermMode::empty();
+        let cyr = character("с");
+        let physical = PhysicalKey::Code(KeyCode::KeyC);
+        let encode = |kind: kitty::Kind, flags: u8, modify: u8| {
+            let mut event = event_with(&cyr, physical, CTRL);
+            event.kind = kind;
+            encode_key_parts(event, mode, flags, modify)
+        };
+        assert_eq!(
+            encode(kitty::Kind::Press, kitty::DISAMBIGUATE, 1).as_slice(),
+            b"\x1b[1089;5u"
+        );
+        assert_eq!(
+            encode(kitty::Kind::Press, kitty::EVENTS, 1).as_slice(),
+            "с".as_bytes()
+        );
+        assert_eq!(
+            encode(kitty::Kind::Repeat, kitty::EVENTS, 1).as_slice(),
+            b"\x1b[1089;5:2u"
+        );
+        assert_eq!(
+            encode(kitty::Kind::Release, kitty::EVENTS, 1).as_slice(),
+            b"\x1b[1089;5:3u"
+        );
+        assert_eq!(
+            encode(kitty::Kind::Press, 0, 2).as_slice(),
+            b"\x1b[27;5;1089~"
+        );
     }
 
     #[test]
