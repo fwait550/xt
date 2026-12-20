@@ -55,6 +55,10 @@ pub struct View {
     /// Renderer damage of the last presented frame, used to merge incremental
     /// updates when the back buffer's age is 2.
     last_damage: Vec<Range<u32>>,
+    /// Reusable rows for the age-2 copy union.
+    damage_scratch: Vec<Range<u32>>,
+    /// Reusable rectangles passed to `present_with_damage`.
+    rect_scratch: Vec<Rect>,
     /// Number of upcoming presented frames that must be copied in full while
     /// softbuffer's two buffers settle after a resize or renderer rebuild.
     full_frames: u8,
@@ -140,6 +144,8 @@ impl View {
             scale,
             cursor: options.config.cursor,
             last_damage: Vec::new(),
+            damage_scratch: Vec::new(),
+            rect_scratch: Vec::new(),
             full_frames: 0,
             ime_area: None,
             last_focused: None,
@@ -206,29 +212,32 @@ impl View {
             .renderer
             .draw(term, width, height, self.origin, focused, preedit)?
             .clone();
-        let current = normalize_damage(self.renderer.damage(), height);
-        if current.is_empty() && !size_changed {
+        // Renderer damage is already sorted, merged, and clamped to `height`.
+        if self.renderer.damage().is_empty() && !size_changed {
             return Ok(());
         }
 
         self.resize_surface(width, height)?;
+        let current = self.renderer.damage();
         let mut buffer = self.surface.buffer_mut()?;
         let plan = plan_damage(
             buffer.age(),
             full_required(size_changed, self.full_frames),
             &self.last_damage,
-            &current,
+            current,
+            &mut self.damage_scratch,
             height,
         );
         if plan.full {
             copy_xrgb8888(&image, &mut buffer, width, height)?;
         } else {
-            copy_xrgb8888_rows(&image, &mut buffer, width, height, &plan.rows)?;
+            copy_xrgb8888_rows(&image, &mut buffer, width, height, plan.copy)?;
         }
-        let rects = damage_rects(&plan.rows, width, height);
+        damage_rects_into(plan.notify, width, height, &mut self.rect_scratch);
         self.window.pre_present_notify();
-        buffer.present_with_damage(&rects)?;
-        self.last_damage = current;
+        buffer.present_with_damage(&self.rect_scratch)?;
+        self.last_damage.clear();
+        self.last_damage.extend_from_slice(current);
         self.full_frames = next_full_frames(size_changed, self.full_frames);
         Ok(())
     }
@@ -442,40 +451,9 @@ fn next_full_frames(size_changed: bool, pending_full: u8) -> u8 {
     }
 }
 
-fn normalize_damage(ranges: &[Range<u32>], height: u32) -> Vec<Range<u32>> {
-    let mut rows: Vec<Range<u32>> = ranges
-        .iter()
-        .filter_map(|range| {
-            let start = range.start.min(height);
-            let end = range.end.min(height);
-            (start < end).then_some(start..end)
-        })
-        .collect();
-    rows.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<u32>> = Vec::with_capacity(rows.len());
-    for range in rows {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    merged
-}
-
-fn full_damage(height: u32) -> Vec<Range<u32>> {
-    if height == 0 {
-        Vec::new()
-    } else {
-        std::iter::once(0..height).collect()
-    }
-}
-
-/// Merge two sorted, disjoint, already clamped damage lists in linear time.
-fn merge_normalized(first: &[Range<u32>], second: &[Range<u32>]) -> Vec<Range<u32>> {
-    let mut merged: Vec<Range<u32>> = Vec::with_capacity(first.len() + second.len());
+fn merge_normalized_into(first: &[Range<u32>], second: &[Range<u32>], out: &mut Vec<Range<u32>>) {
+    out.clear();
+    out.reserve(first.len() + second.len());
     let mut i = 0;
     let mut j = 0;
     while i < first.len() || j < second.len() {
@@ -488,63 +466,69 @@ fn merge_normalized(first: &[Range<u32>], second: &[Range<u32>]) -> Vec<Range<u3
             j += 1;
             range
         };
-        if let Some(last) = merged.last_mut()
+        if let Some(last) = out.last_mut()
             && range.start <= last.end
         {
             last.end = last.end.max(range.end);
         } else {
-            merged.push(range.clone());
+            out.push(range.clone());
         }
     }
-    merged
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DamagePlan {
-    rows: Vec<Range<u32>>,
+struct DamagePlan<'a> {
+    copy: &'a [Range<u32>],
+    notify: &'a [Range<u32>],
     full: bool,
 }
 
-/// Choose rows to copy for a frame. `last` and `current` must already be
-/// normalized for `height`, so age-1 clones `current` and age-2 merges them
-/// without running normalization again.
-fn plan_damage(
+/// Choose rows to copy and rows to report. `last` and `current` come from
+/// `Renderer::damage` and are already sorted, merged, and height-clamped.
+/// At age 2 the back buffer needs the union of both frames, while the
+/// compositor only needs the current frame's damage over the displayed front.
+fn plan_damage<'a>(
     age: u8,
     force_full: bool,
-    last: &[Range<u32>],
-    current: &[Range<u32>],
+    last: &'a [Range<u32>],
+    current: &'a [Range<u32>],
+    scratch: &'a mut Vec<Range<u32>>,
     height: u32,
-) -> DamagePlan {
-    if force_full || !matches!(age, 1 | 2) {
-        return DamagePlan {
-            rows: full_damage(height),
-            full: true,
-        };
-    }
-    let rows = match age {
-        1 => current.to_vec(),
-        _ => merge_normalized(last, current),
+) -> DamagePlan<'a> {
+    let full = force_full || !matches!(age, 1 | 2);
+    let copy = if full {
+        scratch.clear();
+        if height > 0 {
+            scratch.push(0..height);
+        }
+        scratch.as_slice()
+    } else if age == 2 {
+        merge_normalized_into(last, current, scratch);
+        scratch.as_slice()
+    } else {
+        current
     };
-    DamagePlan { rows, full: false }
+    DamagePlan {
+        copy,
+        notify: if full { copy } else { current },
+        full,
+    }
 }
 
-fn damage_rects(rows: &[Range<u32>], width: u32, height: u32) -> Vec<Rect> {
+fn damage_rects_into(rows: &[Range<u32>], width: u32, height: u32, out: &mut Vec<Rect>) {
+    out.clear();
+    out.reserve(rows.len());
     let width = NonZeroU32::new(width.max(1)).expect("clamped width is nonzero");
-    rows.iter()
-        .filter_map(|range| {
-            let start = range.start.min(height);
-            let end = range.end.min(height);
-            if start >= end {
-                return None;
-            }
-            Some(Rect {
-                x: 0,
-                y: start,
-                width,
-                height: NonZeroU32::new(end - start)?,
-            })
+    out.extend(rows.iter().filter_map(|range| {
+        let start = range.start.min(height);
+        let end = range.end.min(height);
+        (start < end).then(|| Rect {
+            x: 0,
+            y: start,
+            width,
+            height: NonZeroU32::new(end - start).expect("range is nonempty"),
         })
-        .collect()
+    }));
 }
 
 /// Copy Cairo's native-endian RGB24 pixels into softbuffer's xRGB8888 words.
@@ -795,106 +779,168 @@ mod tests {
         assert!(copy_xrgb8888(&surface, &mut small, width as u32, height as u32).is_err());
     }
 
-    #[test]
-    fn normalize_damage_sorts_merges_and_clips() {
-        assert_eq!(normalize_damage(&[], 10), Vec::<Range<u32>>::new());
-        assert_eq!(
-            normalize_damage(&rows(&[(0, 5)]), 0),
-            Vec::<Range<u32>>::new()
-        );
-        assert_eq!(
-            normalize_damage(&[5..6, 1..3, 3..4, 5..7, 9..9, 8..20, 20..25], 10),
-            rows(&[(1, 4), (5, 7), (8, 10)])
-        );
+    fn assert_plan(
+        plan: DamagePlan<'_>,
+        copy: Vec<Range<u32>>,
+        notify: Vec<Range<u32>>,
+        full: bool,
+    ) {
+        assert_eq!(plan.copy, copy.as_slice());
+        assert_eq!(plan.notify, notify.as_slice());
+        assert_eq!(plan.full, full);
     }
 
     #[test]
     fn damage_plan_handles_age_zero_one_two_three_and_force_full() {
         let last = rows(&[(1, 3), (5, 6)]);
-        let current = normalize_damage(&[5..7, 9..12], 10);
-        let full = DamagePlan {
-            rows: full_damage(10),
-            full: true,
-        };
-
-        assert_eq!(plan_damage(0, false, &last, &current, 10), full);
-        assert_eq!(plan_damage(3, false, &last, &current, 10), full);
-        assert_eq!(plan_damage(4, false, &last, &current, 10), full);
-        assert_eq!(plan_damage(255, false, &last, &current, 10), full);
-        assert_eq!(plan_damage(1, true, &last, &current, 10), full);
-        assert_eq!(plan_damage(2, true, &last, &current, 10), full);
-
-        let one = plan_damage(1, false, &last, &current, 10);
-        assert!(!one.full);
-        assert_eq!(one.rows, rows(&[(5, 7), (9, 10)]));
-
-        let two = plan_damage(2, false, &last, &current, 10);
-        assert!(!two.full);
-        assert_eq!(two.rows, rows(&[(1, 3), (5, 7), (9, 10)]));
-
-        assert_eq!(
-            plan_damage(1, false, &last, &[], 10),
-            DamagePlan {
-                rows: Vec::new(),
-                full: false,
-            }
+        let current = rows(&[(5, 7), (9, 10)]);
+        let full = rows(&[(0, 10)]);
+        let mut scratch = Vec::new();
+        for (age, force) in [
+            (0, false),
+            (3, false),
+            (4, false),
+            (255, false),
+            (1, true),
+            (2, true),
+        ] {
+            assert_plan(
+                plan_damage(age, force, &last, &current, &mut scratch, 10),
+                full.clone(),
+                full.clone(),
+                true,
+            );
+        }
+        assert_plan(
+            plan_damage(1, false, &last, &current, &mut scratch, 10),
+            current.clone(),
+            current.clone(),
+            false,
+        );
+        assert_plan(
+            plan_damage(2, false, &last, &current, &mut scratch, 10),
+            rows(&[(1, 3), (5, 7), (9, 10)]),
+            current.clone(),
+            false,
+        );
+        assert_plan(
+            plan_damage(1, false, &last, &[], &mut scratch, 10),
+            Vec::new(),
+            Vec::new(),
+            false,
         );
     }
 
     #[test]
+    fn age_two_merges_copy_reuses_scratch_and_notifies_current() {
+        let last = rows(&[(1, 3)]);
+        let current = rows(&[(2, 5)]);
+        let mut scratch = Vec::with_capacity(3);
+        {
+            let plan = plan_damage(2, false, &last, &current, &mut scratch, 10);
+            assert_eq!(plan.copy, rows(&[(1, 5)]).as_slice());
+            assert_eq!(plan.notify, current.as_slice());
+        }
+        assert_eq!(scratch.as_slice(), rows(&[(1, 5)]).as_slice());
+        let ptr = scratch.as_ptr();
+        let cap = scratch.capacity();
+        let multi_last = rows(&[(1, 3)]);
+        let multi_current = rows(&[(2, 4), (6, 8)]);
+        {
+            let plan = plan_damage(2, false, &multi_last, &multi_current, &mut scratch, 10);
+            assert_eq!(plan.copy, rows(&[(1, 4), (6, 8)]).as_slice());
+            assert_eq!(plan.notify, multi_current.as_slice());
+        }
+        assert_eq!((scratch.as_ptr(), scratch.capacity()), (ptr, cap));
+        let mut rects = Vec::new();
+        damage_rects_into(&multi_current, 40, 10, &mut rects);
+        assert_eq!(rects.len(), 2);
+    }
+
+    #[test]
+    fn age_two_back_buffer_copy_and_present_damage_match_displayed_frame() {
+        // The front buffer displays frame 2; the back buffer still holds frame 1.
+        let frame1 = [1u8, 1, 1, 1];
+        let frame2 = [2u8, 1, 1, 1];
+        let frame3 = [2u8, 1, 3, 1];
+        let last = rows(&[(0, 1)]);
+        let current = rows(&[(2, 3)]);
+        let mut scratch = Vec::new();
+        let mut rects = Vec::new();
+        let plan = plan_damage(2, false, &last, &current, &mut scratch, 4);
+        let mut back = frame1;
+        for range in plan.copy {
+            for y in range.start..range.end {
+                back[y as usize] = frame3[y as usize];
+            }
+        }
+        assert_eq!(back, frame3);
+        damage_rects_into(plan.notify, 1, 4, &mut rects);
+        assert_eq!(rects.len(), 1);
+        assert_eq!((rects[0].y, rects[0].height.get()), (2, 1));
+        // The compositor updates the displayed frame 2 using only the
+        // notified rows from the repaired back buffer.
+        let mut displayed = frame2;
+        for range in plan.notify {
+            for y in range.start..range.end {
+                displayed[y as usize] = back[y as usize];
+            }
+        }
+        assert_eq!(displayed, frame3);
+    }
+
+    #[test]
     fn resize_prewarms_both_softbuffer_targets() {
+        let mut scratch = Vec::new();
         // The frame after a size change is full even if its buffer reports a
         // usable age, because the old contents have the wrong dimensions.
-        let first = plan_damage(
-            2,
-            full_required(true, 0),
-            &rows(&[(1, 2)]),
-            &rows(&[(4, 5)]),
-            8,
-        );
-        assert_eq!(
-            first,
-            DamagePlan {
-                rows: full_damage(8),
-                full: true,
-            }
+        assert_plan(
+            plan_damage(
+                2,
+                full_required(true, 0),
+                &rows(&[(1, 2)]),
+                &rows(&[(4, 5)]),
+                &mut scratch,
+                8,
+            ),
+            rows(&[(0, 8)]),
+            rows(&[(0, 8)]),
+            true,
         );
         let pending = next_full_frames(true, 0);
         assert_eq!(pending, 1);
 
         // The other softbuffer still holds pre-resize content, so the next
         // presented frame must fill it in full as well.
-        let second = plan_damage(
-            2,
-            full_required(false, pending),
-            &rows(&[(4, 5)]),
-            &rows(&[(6, 7)]),
-            8,
-        );
-        assert_eq!(
-            second,
-            DamagePlan {
-                rows: full_damage(8),
-                full: true,
-            }
+        assert_plan(
+            plan_damage(
+                2,
+                full_required(false, pending),
+                &rows(&[(4, 5)]),
+                &rows(&[(6, 7)]),
+                &mut scratch,
+                8,
+            ),
+            rows(&[(0, 8)]),
+            rows(&[(0, 8)]),
+            true,
         );
         let pending = next_full_frames(false, pending);
         assert_eq!(pending, 0);
 
         // Both buffers are valid again: incremental age-2 updates resume.
-        let third = plan_damage(
-            2,
-            full_required(false, pending),
-            &rows(&[(6, 7)]),
-            &rows(&[(7, 8)]),
-            8,
-        );
-        assert_eq!(
-            third,
-            DamagePlan {
-                rows: rows(&[(6, 8)]),
-                full: false,
-            }
+        assert_plan(
+            plan_damage(
+                2,
+                full_required(false, pending),
+                &rows(&[(6, 7)]),
+                &rows(&[(7, 8)]),
+                &mut scratch,
+                8,
+            ),
+            rows(&[(6, 8)]),
+            rows(&[(7, 8)]),
+            false,
         );
         assert!(!full_required(false, 0));
         assert!(full_required(false, 1));
@@ -902,25 +948,36 @@ mod tests {
 
     #[test]
     fn renderer_rebuild_prewarms_two_full_frames() {
+        let mut scratch = Vec::new();
         let pending = 2;
-        let first = plan_damage(
-            2,
-            full_required(false, pending),
-            &rows(&[(1, 2)]),
-            &rows(&[(2, 3)]),
-            8,
+        assert_plan(
+            plan_damage(
+                2,
+                full_required(false, pending),
+                &rows(&[(1, 2)]),
+                &rows(&[(2, 3)]),
+                &mut scratch,
+                8,
+            ),
+            rows(&[(0, 8)]),
+            rows(&[(0, 8)]),
+            true,
         );
-        assert!(first.full);
         let pending = next_full_frames(false, pending);
         assert_eq!(pending, 1);
-        let second = plan_damage(
-            2,
-            full_required(false, pending),
-            &rows(&[(2, 3)]),
-            &rows(&[(3, 4)]),
-            8,
+        assert_plan(
+            plan_damage(
+                2,
+                full_required(false, pending),
+                &rows(&[(2, 3)]),
+                &rows(&[(3, 4)]),
+                &mut scratch,
+                8,
+            ),
+            rows(&[(0, 8)]),
+            rows(&[(0, 8)]),
+            true,
         );
-        assert!(second.full);
         assert_eq!(next_full_frames(false, pending), 0);
     }
 
@@ -929,19 +986,19 @@ mod tests {
         // Skipped static frames leave last_damage untouched; the next age-2
         // frame merges it with the current damage instead of losing history.
         let last = rows(&[(0, 2), (4, 5)]);
-        let plan = plan_damage(2, false, &last, &rows(&[(4, 7)]), 10);
-        assert_eq!(
-            plan,
-            DamagePlan {
-                rows: rows(&[(0, 2), (4, 7)]),
-                full: false,
-            }
+        let mut scratch = Vec::new();
+        assert_plan(
+            plan_damage(2, false, &last, &rows(&[(4, 7)]), &mut scratch, 10),
+            rows(&[(0, 2), (4, 7)]),
+            rows(&[(4, 7)]),
+            false,
         );
     }
 
     #[test]
     fn damage_rects_clip_and_skip_empty() {
-        let rects = damage_rects(&[1..3, 3..12, 20..25, 4..4], 40, 10);
+        let mut rects = Vec::new();
+        damage_rects_into(&[1..3, 3..12, 20..25, 4..4], 40, 10, &mut rects);
         assert_eq!(rects.len(), 2);
         assert_eq!((rects[0].x, rects[0].y), (0, 1));
         assert_eq!((rects[0].width.get(), rects[0].height.get()), (40, 2));
