@@ -164,6 +164,7 @@ pub struct Renderer {
 
     text: Text,
     text_buf: String,
+    powerline_tiles: symbols::PowerlineTiles,
 
     cell_width: f64,
     cell_height: f64,
@@ -269,6 +270,7 @@ impl Renderer {
                 baseline,
             },
             text_buf: String::new(),
+            powerline_tiles: symbols::PowerlineTiles::default(),
             cell_width,
             cell_height,
             line: scale.round().max(1.0),
@@ -699,7 +701,7 @@ impl Renderer {
             term.graphics().paint(&self.cr, Layer::BelowText, term)?;
         }
         self.cr.set_antialias(Antialias::Default);
-        self.draw_text(term, view, rows)?;
+        self.draw_text(term, view, rows, graphics_empty)?;
         if !graphics_empty {
             term.graphics().paint(&self.cr, Layer::AboveText, term)?;
         }
@@ -749,6 +751,7 @@ impl Renderer {
         term: &Terminal,
         view: Viewport,
         rows: Range<usize>,
+        graphics_empty: bool,
     ) -> Result<(), Box<dyn Error>> {
         for y in rows {
             let row = term.row(y);
@@ -809,13 +812,20 @@ impl Renderer {
                     continue;
                 }
 
+                let allow_tile = graphics_empty
+                    && symbols::is_half_circle(cell.ch)
+                    && self.previous_cell_safe(&row.cells, x);
                 self.draw_cell(
                     term,
                     cell,
                     selected,
-                    (x as f64 * self.cell_width, top),
-                    span as f64 * self.cell_width,
+                    (
+                        x as f64 * self.cell_width,
+                        top,
+                        span as f64 * self.cell_width,
+                    ),
                     None,
+                    allow_tile,
                 )?;
                 x += span;
             }
@@ -823,18 +833,33 @@ impl Renderer {
         Ok(())
     }
 
+    fn previous_cell_safe(&self, cells: &[Cell], x: usize) -> bool {
+        if x == 0 {
+            return true;
+        }
+        let prev = &cells[x - 1];
+        if prev.width != 1 {
+            return false;
+        }
+        if !self.cell_visible(prev) {
+            return true;
+        }
+        prev.extra.is_empty() && (prev.ch == ' ' || symbols::is_symbol(prev.ch))
+    }
+
     fn draw_cell(
         &mut self,
         term: &Terminal,
         cell: &Cell,
         selected: bool,
-        pos: (f64, f64),
-        width: f64,
+        rect: (f64, f64, f64),
         fg_override: Option<u32>,
+        allow_tile: bool,
     ) -> Result<(), Box<dyn Error>> {
         if !self.cell_visible(cell) {
             return Ok(());
         }
+        let (left, top, width) = rect;
         let (fg, bg) = cell_colors(term, cell, selected);
         let fg = dimmed(
             fg_override.unwrap_or(fg),
@@ -845,19 +870,26 @@ impl Renderer {
         let has_text = !(cell.ch == ' ' && cell.extra.is_empty());
 
         set_rgb(&self.cr, fg);
+        let tile_colors = (allow_tile && fg_override.is_none()).then_some((fg, bg));
         let symbol = has_text
             && cell.width == 1
             && cell.extra.is_empty()
-            && symbols::draw(&self.cr, cell.ch, pos.0, pos.1, width, self.cell_height)?;
+            && symbols::draw(
+                &self.cr,
+                &mut self.powerline_tiles,
+                cell.ch,
+                (left, top, width, self.cell_height),
+                tile_colors,
+            )?;
         if has_text && !symbol {
             self.text_buf.clear();
             self.text_buf.push(cell.ch);
             self.text_buf.push_str(&cell.extra);
             let variant = font_variant(cell.style);
             self.text
-                .draw_run(&self.cr, &self.text_buf, pos.0, pos.1, width, variant)?;
+                .draw_run(&self.cr, &self.text_buf, left, top, width, variant)?;
         }
-        self.draw_decorations(term, pos.0, pos.1, width, cell.style, fg)?;
+        self.draw_decorations(term, left, top, width, cell.style, fg)?;
         Ok(())
     }
 
@@ -999,9 +1031,9 @@ impl Renderer {
                     term,
                     cell,
                     selected,
-                    (geometry.x, geometry.y),
-                    geometry.width,
+                    (geometry.x, geometry.y, geometry.width),
                     Some(actual_bg),
+                    false,
                 )?;
             }
             CursorShape::Underline | CursorShape::Beam => {
@@ -1620,6 +1652,42 @@ mod tests {
                 "row {y} outside damage changed"
             );
         }
+    }
+
+    #[test]
+    fn selected_powerline_tiles_match_fresh_renderer() {
+        for scale in [1.0, 1.1, 1.25, 1.5, 2.0] {
+            let (mut renderer, mut term, cell) = setup(
+                4,
+                1,
+                scale,
+                "\x1b[?12l\x1b[?25l\x1b[38;2;18;154;212m\u{e0b4}\u{e0b6}".as_bytes(),
+            );
+            term.start_selection(0, 0);
+            term.update_selection(1, 0);
+            let width = u32::from(cell.0) * 4;
+            let height = u32::from(cell.1);
+            let (damage, image) =
+                draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+            assert_eq!(damage, vec![0..height]);
+            assert_eq!(
+                surface_bytes(&image),
+                fresh_surface_bytes(scale, &term, width, height, (0, 0), false, "")
+            );
+            let selected_fg = palette::resolve(Color::Background, &term.colors);
+            assert_eq!(pixel_at(&image, 0, usize::from(cell.1) / 2), selected_fg);
+        }
+    }
+
+    #[test]
+    fn powerline_tile_previous_cell_guard() {
+        let (renderer, term, _) =
+            setup(4, 1, 1.0, "\x1b[?12l\x1b[?25lA \u{e0b4}\u{2502}".as_bytes());
+        let cells = &term.row(0).cells;
+        assert!(renderer.previous_cell_safe(cells, 0));
+        assert!(!renderer.previous_cell_safe(cells, 1));
+        assert!(renderer.previous_cell_safe(cells, 2));
+        assert!(renderer.previous_cell_safe(cells, 3));
     }
 
     #[test]
