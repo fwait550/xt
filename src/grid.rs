@@ -1,27 +1,32 @@
 //! Scrollback-aware terminal grid.
 //!
-//! The visible area holds live rows that terminal output edits. Full-screen
-//! upward scrolls push compact rows into a bounded history; viewport-relative
+//! Live rows keep default blanks and plain default-style ASCII as compact
+//! deferred bytes and only expand to a `Row` on demand. Full-screen upward
+//! scrolls move rows through a bounded compact history ring; viewport-relative
 //! reads (`row`) decode only the visible history window into a small cache,
-//! while editing methods always target the live screen. Scrolling reuses row
-//! buffers instead of copying cells.
+//! while editing methods always target the live screen.
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 
 use unicode_width::UnicodeWidthChar;
 
 use crate::model::{Cell, Row, Style};
 
+const HOLE: u8 = 0x80;
+
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     /// Lines scrolled up into history; zero shows the live screen.
     view: usize,
-    visible: Vec<Row>,
+    visible: VecDeque<LiveRow>,
     history: VecDeque<Saved>,
     history_limit: usize,
     /// Decoded history rows for the current viewport window (at most `rows`).
     cache: Vec<Row>,
+    /// Shared all-blank row for deferred blank live rows.
+    blank: Row,
 }
 
 fn blank_cell(style: Style) -> Cell {
@@ -29,12 +34,6 @@ fn blank_cell(style: Style) -> Cell {
         style,
         ..Cell::default()
     }
-}
-
-fn reset_blank(row: &mut Row, cols: usize, style: Style) {
-    row.cells.clear();
-    row.cells.resize_with(cols, || blank_cell(style));
-    row.wrapped = false;
 }
 
 fn is_blank(cell: &Cell) -> bool {
@@ -45,20 +44,245 @@ fn is_blank(cell: &Cell) -> bool {
         && !cell.explicit_space
 }
 
-/// Number of columns up to the last non-blank cell.
-fn used(row: &Row) -> usize {
-    let mut end = row.cells.len();
+fn used_to(row: &Row, end: usize) -> usize {
+    let mut end = end.min(row.cells.len());
     while end > 0 && is_blank(&row.cells[end - 1]) {
         end -= 1;
     }
     end
 }
 
+/// Number of columns up to the last non-blank cell.
+fn used(row: &Row) -> usize {
+    used_to(row, row.cells.len())
+}
+
+fn ascii_used(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == HOLE {
+        end -= 1;
+    }
+    end
+}
+
+fn trim_ascii_holes(bytes: &mut Vec<u8>) {
+    let end = ascii_used(bytes);
+    bytes.truncate(end);
+}
+
+fn push_ascii_cells(cells: &mut Vec<Cell>, bytes: &[u8]) {
+    for &byte in bytes {
+        if byte == HOLE {
+            cells.push(Cell::default());
+        } else {
+            let ch = byte as char;
+            cells.push(Cell {
+                ch,
+                extra: Default::default(),
+                width: 1,
+                style: Style::default(),
+                explicit_space: ch == ' ',
+            });
+        }
+    }
+}
+
+fn expand_ascii(bytes: &[u8], wrapped: bool, cols: usize) -> Row {
+    let mut cells = Vec::with_capacity(cols);
+    let count = bytes.len().min(cols);
+    push_ascii_cells(&mut cells, &bytes[..count]);
+    cells.resize_with(cols, Cell::default);
+    Row { cells, wrapped }
+}
+
+/// Deferred live row: compact ASCII bytes (`HOLE` marks unprinted blanks,
+/// ordinary spaces are explicit printed spaces) or an authoritative rich row.
+enum LiveRow {
+    Ascii {
+        bytes: Vec<u8>,
+        wrapped: bool,
+        expanded: OnceCell<Row>,
+    },
+    Rich {
+        row: Row,
+        /// Conservative upper bound on non-default-blank content; trailing
+        /// cells at and beyond this index are guaranteed blank.
+        dirty_end: usize,
+    },
+}
+
+impl LiveRow {
+    fn blank() -> Self {
+        LiveRow::Ascii {
+            bytes: Vec::new(),
+            wrapped: false,
+            expanded: OnceCell::new(),
+        }
+    }
+
+    fn wrapped(&self) -> bool {
+        match self {
+            LiveRow::Ascii { wrapped, .. } => *wrapped,
+            LiveRow::Rich { row, .. } => row.wrapped,
+        }
+    }
+
+    fn used(&self) -> usize {
+        match self {
+            LiveRow::Ascii { bytes, .. } => ascii_used(bytes),
+            LiveRow::Rich { row, dirty_end, .. } => used_to(row, *dirty_end),
+        }
+    }
+
+    fn first_width(&self) -> u8 {
+        match self {
+            LiveRow::Ascii { .. } => 1,
+            LiveRow::Rich { row, .. } => row.cells.first().map_or(1, |cell| cell.width),
+        }
+    }
+
+    fn row(&self, cols: usize) -> &Row {
+        match self {
+            LiveRow::Rich { row, .. } => row,
+            LiveRow::Ascii {
+                bytes,
+                wrapped,
+                expanded,
+                ..
+            } => expanded.get_or_init(|| expand_ascii(bytes, *wrapped, cols)),
+        }
+    }
+
+    fn row_mut(&mut self, cols: usize) -> &mut Row {
+        self.row_mut_to(cols, cols)
+    }
+
+    fn row_mut_to(&mut self, cols: usize, end: usize) -> &mut Row {
+        let end = end.min(cols);
+        if matches!(self, LiveRow::Ascii { .. }) {
+            let old = std::mem::replace(self, LiveRow::blank());
+            let (bytes, wrapped, expanded) = match old {
+                LiveRow::Ascii {
+                    bytes,
+                    wrapped,
+                    expanded,
+                    ..
+                } => (bytes, wrapped, expanded),
+                LiveRow::Rich { .. } => unreachable!(),
+            };
+            let dirty_end = bytes.len().min(cols).max(end);
+            let row = expanded
+                .into_inner()
+                .unwrap_or_else(|| expand_ascii(&bytes, wrapped, cols));
+            *self = LiveRow::Rich { row, dirty_end };
+        }
+        match self {
+            LiveRow::Rich { row, dirty_end } => {
+                *dirty_end = (*dirty_end).max(end).min(cols);
+                row
+            }
+            LiveRow::Ascii { .. } => unreachable!(),
+        }
+    }
+
+    fn fit(&mut self, cols: usize) {
+        match self {
+            LiveRow::Ascii {
+                bytes, expanded, ..
+            } => {
+                if bytes.len() > cols {
+                    bytes.truncate(cols);
+                    trim_ascii_holes(bytes);
+                }
+                if let Some(row) = expanded.get_mut() {
+                    fit_row(row, cols);
+                }
+            }
+            LiveRow::Rich { row, dirty_end } => {
+                fit_row(row, cols);
+                *dirty_end = cols;
+            }
+        }
+    }
+
+    fn set_wrapped(&mut self, wrapped: bool) {
+        match self {
+            LiveRow::Ascii {
+                wrapped: w,
+                expanded,
+                ..
+            } => {
+                *w = wrapped;
+                if let Some(row) = expanded.get_mut() {
+                    row.wrapped = wrapped;
+                }
+            }
+            LiveRow::Rich { row, .. } => {
+                row.wrapped = wrapped;
+            }
+        }
+    }
+
+    fn reset_blank(&mut self, cols: usize, style: Style) {
+        let default = style == Style::default();
+        if matches!(self, LiveRow::Ascii { .. }) {
+            let old = std::mem::replace(self, LiveRow::blank());
+            if let LiveRow::Ascii {
+                mut bytes,
+                expanded,
+                ..
+            } = old
+            {
+                if default {
+                    bytes.clear();
+                    *self = LiveRow::Ascii {
+                        bytes,
+                        wrapped: false,
+                        expanded: OnceCell::new(),
+                    };
+                } else {
+                    let mut row = expanded.into_inner().unwrap_or_default();
+                    row.cells.clear();
+                    row.cells.resize_with(cols, || blank_cell(style));
+                    row.wrapped = false;
+                    *self = LiveRow::Rich {
+                        row,
+                        dirty_end: cols,
+                    };
+                }
+            }
+            return;
+        }
+        if let LiveRow::Rich { row, dirty_end } = self {
+            if default {
+                if row.cells.len() == cols {
+                    let end = (*dirty_end).min(cols);
+                    row.cells[..end].fill(Cell::default());
+                } else {
+                    row.cells.clear();
+                    row.cells.resize_with(cols, Cell::default);
+                }
+                *dirty_end = 0;
+            } else {
+                let template = blank_cell(style);
+                if row.cells.len() == cols {
+                    row.cells.fill(template);
+                } else {
+                    row.cells.clear();
+                    row.cells.resize_with(cols, || template.clone());
+                }
+                *dirty_end = cols;
+            }
+            row.wrapped = false;
+        }
+    }
+}
+
 /// Number of visible rows from the top through the last non-empty row,
 /// never fewer than `minimum` (clamped to the visible height).
-fn content_rows(visible: &[Row], minimum: usize) -> usize {
+fn content_rows(visible: &VecDeque<LiveRow>, minimum: usize) -> usize {
     let mut end = visible.len();
-    while end > minimum && !visible[end - 1].wrapped && used(&visible[end - 1]) == 0 {
+    while end > minimum && !visible[end - 1].wrapped() && visible[end - 1].used() == 0 {
         end -= 1;
     }
     end
@@ -71,50 +295,97 @@ enum Saved {
     Rich { cells: Vec<Cell>, wrapped: bool },
 }
 
+fn clip_rich_cells(cells: &mut Vec<Cell>, cols: usize) {
+    if cols < cells.len() {
+        let mut count = cols;
+        if count > 0 && cells[count - 1].width == 2 {
+            count -= 1;
+        }
+        cells.truncate(count);
+    }
+}
+
 impl Saved {
-    fn from_row(row: &Row) -> Self {
+    fn from_live(live: &mut LiveRow, cols: usize) -> Self {
         let mut saved = Saved::Ascii {
             bytes: Vec::new(),
             wrapped: false,
         };
-        saved.store(row);
+        saved.store_live(live, cols);
         saved
     }
 
-    fn store(&mut self, row: &Row) {
-        let width = used(row);
-        let cells = &row.cells[..width];
-        let plain_ascii = cells.iter().all(|cell| {
-            cell.width == 1
-                && cell.ch.is_ascii()
-                && cell.extra.is_empty()
-                && cell.style == Style::default()
-                && cell.explicit_space == (cell.ch == ' ')
-        });
-        if plain_ascii {
-            if let Saved::Ascii { bytes, wrapped } = self {
-                bytes.clear();
-                bytes.extend(cells.iter().map(|cell| cell.ch as u8));
-                *wrapped = row.wrapped;
-            } else {
-                *self = Saved::Ascii {
-                    bytes: cells.iter().map(|cell| cell.ch as u8).collect(),
-                    wrapped: row.wrapped,
-                };
+    /// Store `live` into this history slot, reusing compact buffers while
+    /// leaving the live row's full-width buffer available for reuse.
+    fn store_live(&mut self, live: &mut LiveRow, cols: usize) {
+        match live {
+            LiveRow::Ascii { bytes, wrapped, .. } => {
+                if bytes.len() > cols {
+                    bytes.truncate(cols);
+                    trim_ascii_holes(bytes);
+                }
+                if let Saved::Ascii {
+                    bytes: dst,
+                    wrapped: dst_wrapped,
+                } = self
+                {
+                    std::mem::swap(dst, bytes);
+                    *dst_wrapped = *wrapped;
+                    bytes.clear();
+                } else {
+                    *self = Saved::Ascii {
+                        bytes: std::mem::take(bytes),
+                        wrapped: *wrapped,
+                    };
+                }
             }
-        } else if let Saved::Rich {
-            cells: dst,
-            wrapped,
-        } = self
-        {
-            dst.clear();
-            dst.extend_from_slice(cells);
-            *wrapped = row.wrapped;
-        } else {
-            *self = Saved::Rich {
-                cells: cells.to_vec(),
-                wrapped: row.wrapped,
-            };
+            LiveRow::Rich { row, dirty_end } => {
+                clip_rich_cells(&mut row.cells, cols);
+                *dirty_end = (*dirty_end).min(row.cells.len());
+                let width = used_to(row, *dirty_end);
+                if let Saved::Rich {
+                    cells: dst,
+                    wrapped,
+                } = self
+                {
+                    dst.clear();
+                    dst.extend_from_slice(&row.cells[..width]);
+                    *wrapped = row.wrapped;
+                } else {
+                    *self = Saved::Rich {
+                        cells: row.cells[..width].to_vec(),
+                        wrapped: row.wrapped,
+                    };
+                }
+            }
+        }
+    }
+
+    fn into_live(self, cols: usize) -> LiveRow {
+        match self {
+            Saved::Ascii { mut bytes, wrapped } => {
+                if bytes.len() > cols {
+                    bytes.truncate(cols);
+                    trim_ascii_holes(&mut bytes);
+                }
+                LiveRow::Ascii {
+                    bytes,
+                    wrapped,
+                    expanded: OnceCell::new(),
+                }
+            }
+            Saved::Rich { mut cells, wrapped } => {
+                let mut count = cells.len().min(cols);
+                if count > 0 && cells[count - 1].width == 2 {
+                    count -= 1;
+                }
+                cells.truncate(count);
+                cells.resize_with(cols, Cell::default);
+                LiveRow::Rich {
+                    row: Row { cells, wrapped },
+                    dirty_end: cols,
+                }
+            }
         }
     }
 
@@ -149,7 +420,10 @@ impl Saved {
 
     fn clip(&mut self, cols: usize) {
         match self {
-            Saved::Ascii { bytes, .. } => bytes.truncate(cols),
+            Saved::Ascii { bytes, .. } => {
+                bytes.truncate(cols);
+                trim_ascii_holes(bytes);
+            }
             Saved::Rich { cells, .. } => {
                 cells.truncate(cols);
                 if cells.last().is_some_and(|cell| cell.width == 2) {
@@ -159,6 +433,7 @@ impl Saved {
         }
     }
 
+    #[cfg(test)]
     fn decode(&self, cols: usize) -> Row {
         let mut row = Row::default();
         self.decode_into(&mut row, cols);
@@ -170,16 +445,7 @@ impl Saved {
         match self {
             Saved::Ascii { bytes, wrapped } => {
                 let count = bytes.len().min(cols);
-                dest.cells.extend(bytes[..count].iter().map(|&byte| {
-                    let ch = byte as char;
-                    Cell {
-                        ch,
-                        extra: Default::default(),
-                        width: 1,
-                        style: Style::default(),
-                        explicit_space: ch == ' ',
-                    }
-                }));
+                push_ascii_cells(&mut dest.cells, &bytes[..count]);
                 dest.wrapped = *wrapped;
             }
             Saved::Rich { cells, wrapped } => {
@@ -209,6 +475,31 @@ fn fit_row(row: &mut Row, cols: usize) {
     }
 }
 
+fn write_ascii_rich(
+    row: &mut Row,
+    cols: usize,
+    x: usize,
+    bytes: &[u8],
+    count: usize,
+    style: Style,
+) {
+    let end = x + count;
+    if x > 0 && row.cells[x].width == 0 {
+        row.cells[x - 1] = blank_cell(style);
+    }
+    if end < cols && row.cells[end].width == 0 {
+        row.cells[end] = blank_cell(style);
+    }
+    for (cell, &byte) in row.cells[x..end].iter_mut().zip(&bytes[..count]) {
+        let ch = byte as char;
+        cell.ch = ch;
+        cell.extra.clear();
+        cell.width = 1;
+        cell.style = style;
+        cell.explicit_space = ch == ' ';
+    }
+}
+
 /// Blank the other half of a wide glyph split at `x`.
 fn split_at(row: &mut Row, x: usize, style: Style) {
     if x < row.cells.len() && row.cells[x].width == 0 {
@@ -226,11 +517,25 @@ impl Grid {
             cols,
             rows,
             view: 0,
-            visible: (0..rows).map(|_| Row::new(cols)).collect(),
+            visible: (0..rows).map(|_| LiveRow::blank()).collect(),
             history: VecDeque::new(),
             history_limit,
             cache: Vec::new(),
+            blank: Row::new(cols),
         }
+    }
+
+    fn visible_row(&self, idx: usize) -> &Row {
+        if let LiveRow::Ascii {
+            bytes,
+            wrapped: false,
+            ..
+        } = &self.visible[idx]
+            && bytes.is_empty()
+        {
+            return &self.blank;
+        }
+        self.visible[idx].row(self.cols)
     }
 
     /// Row relative to the viewport, including scrollback when scrolled up.
@@ -239,7 +544,7 @@ impl Grid {
         if y < self.view {
             &self.cache[y]
         } else {
-            &self.visible[y - self.view]
+            self.visible_row(y - self.view)
         }
     }
 
@@ -256,13 +561,20 @@ impl Grid {
     /// Row relative to the live screen, ignoring scrollback.
     pub fn live(&self, y: usize) -> &Row {
         assert!(y < self.rows, "row index out of bounds");
-        &self.visible[y]
+        self.visible_row(y)
     }
 
     /// Mutable row relative to the live screen, ignoring scrollback.
     pub fn live_mut(&mut self, y: usize) -> &mut Row {
         assert!(y < self.rows, "row index out of bounds");
-        &mut self.visible[y]
+        let cols = self.cols;
+        self.visible[y].row_mut(cols)
+    }
+
+    /// Mark a live row as soft-wrapped without expanding a deferred row.
+    pub fn mark_wrapped(&mut self, y: usize) {
+        assert!(y < self.rows, "row index out of bounds");
+        self.visible[y].set_wrapped(true);
     }
 
     /// Scroll the viewport; positive values scroll up into history.
@@ -300,14 +612,20 @@ impl Grid {
                 self.scroll_full_up(count, style);
                 return;
             }
-            self.visible[top..bottom].rotate_left(count);
-            for row in &mut self.visible[bottom - count..bottom] {
-                reset_blank(row, self.cols, style);
+            self.visible.make_contiguous()[top..bottom].rotate_left(count);
+            for i in bottom - count..bottom {
+                self.visible[i].reset_blank(self.cols, style);
+            }
+        } else if top == 0 && bottom == self.rows {
+            for _ in 0..count {
+                let mut row = self.visible.pop_back().expect("visible rows nonempty");
+                row.reset_blank(self.cols, style);
+                self.visible.push_front(row);
             }
         } else {
-            self.visible[top..bottom].rotate_right(count);
-            for row in &mut self.visible[top..top + count] {
-                reset_blank(row, self.cols, style);
+            self.visible.make_contiguous()[top..bottom].rotate_right(count);
+            for i in top..top + count {
+                self.visible[i].reset_blank(self.cols, style);
             }
         }
     }
@@ -315,19 +633,19 @@ impl Grid {
     fn scroll_full_up(&mut self, count: usize, style: Style) {
         let cols = self.cols;
         let old_view = self.view;
-        let tail = self.rows - count;
-        self.visible.rotate_left(count);
-        for i in tail..self.rows {
+        for _ in 0..count {
+            let mut live = self.visible.pop_front().expect("visible rows nonempty");
             if self.history_limit > 0 {
                 if self.history.len() == self.history_limit {
                     let mut slot = self.history.pop_front().expect("history limit is nonzero");
-                    slot.store(&self.visible[i]);
+                    slot.store_live(&mut live, cols);
                     self.history.push_back(slot);
                 } else {
-                    self.history.push_back(Saved::from_row(&self.visible[i]));
+                    self.history.push_back(Saved::from_live(&mut live, cols));
                 }
             }
-            reset_blank(&mut self.visible[i], cols, style);
+            live.reset_blank(cols, style);
+            self.visible.push_back(live);
         }
         if old_view == 0 {
             return;
@@ -381,26 +699,49 @@ impl Grid {
     /// spacer or lead survives.
     pub fn erase(&mut self, y: usize, from: usize, to: usize, style: Style) {
         assert!(y < self.rows, "row index out of bounds");
-        let start = from.min(self.cols);
-        let end = to.min(self.cols);
+        let cols = self.cols;
+        let start = from.min(cols);
+        let end = to.min(cols);
         if start >= end {
             return;
         }
-        let row = &mut self.visible[y];
+        if start == 0 && end == cols {
+            self.visible[y].reset_blank(cols, style);
+            return;
+        }
+        if style == Style::default()
+            && let LiveRow::Ascii {
+                bytes, expanded, ..
+            } = &mut self.visible[y]
+        {
+            let clear_end = end.min(bytes.len());
+            if start < clear_end {
+                bytes[start..clear_end].fill(HOLE);
+                trim_ascii_holes(bytes);
+                if let Some(row) = expanded.get_mut() {
+                    let template = Cell::default();
+                    for cell in &mut row.cells[start..clear_end] {
+                        *cell = template.clone();
+                    }
+                }
+            }
+            return;
+        }
+        let row = self.visible[y].row_mut(cols);
         let mut left = start;
         if start > 0 && row.cells[start].width == 0 {
             left = start - 1;
             row.cells[left] = blank_cell(style);
         }
         let mut right = end;
-        if end < self.cols && row.cells[end].width == 0 {
+        if end < cols && row.cells[end].width == 0 {
             row.cells[end] = blank_cell(style);
             right += 1;
         }
         for cell in &mut row.cells[start..end] {
             *cell = blank_cell(style);
         }
-        if left == 0 && right == self.cols {
+        if left == 0 && right == cols {
             row.wrapped = false;
         }
     }
@@ -424,7 +765,7 @@ impl Grid {
         }
         let cols = self.cols;
         let count = count.min(cols - x);
-        let row = &mut self.visible[y];
+        let row = self.visible[y].row_mut(cols);
         if right {
             let stop = cols - count;
             split_at(row, x, style);
@@ -461,7 +802,33 @@ impl Grid {
         assert!(width == 1 || width == 2, "glyph width must be 1 or 2");
         let cols = self.cols;
         let width = if width == 2 && x + 2 > cols { 1 } else { width };
-        let row = &mut self.visible[y];
+        if width == 1
+            && style == Style::default()
+            && ch.is_ascii()
+            && let LiveRow::Ascii {
+                bytes, expanded, ..
+            } = &mut self.visible[y]
+        {
+            if x >= bytes.len() {
+                if x > bytes.len() {
+                    bytes.resize(x, HOLE);
+                }
+                bytes.push(ch as u8);
+            } else {
+                bytes[x] = ch as u8;
+            }
+            if let Some(row) = expanded.get_mut() {
+                let cell = &mut row.cells[x];
+                cell.ch = ch;
+                cell.extra.clear();
+                cell.width = 1;
+                cell.style = Style::default();
+                cell.explicit_space = ch == ' ';
+            }
+            return;
+        }
+        let end = x + width as usize;
+        let row = self.visible[y].row_mut_to(cols, end);
         if row.cells[x].width == 0 && x > 0 {
             row.cells[x - 1] = blank_cell(style);
         }
@@ -508,22 +875,77 @@ impl Grid {
         let cols = self.cols;
         let count = bytes.len().min(cols - x);
         debug_assert!(bytes[..count].is_ascii(), "write_ascii expects ASCII");
-        let end = x + count;
-        let row = &mut self.visible[y];
-        if x > 0 && row.cells[x].width == 0 {
-            row.cells[x - 1] = blank_cell(style);
+        if style == Style::default() {
+            let input = &bytes[..count];
+            if let LiveRow::Ascii {
+                bytes: dst,
+                expanded,
+                ..
+            } = &mut self.visible[y]
+            {
+                let end = x + count;
+                if dst.len() < end {
+                    if dst.len() < x {
+                        dst.resize(x, HOLE);
+                    }
+                    let overlap = dst.len() - x;
+                    if overlap > 0 {
+                        dst[x..].copy_from_slice(&input[..overlap]);
+                    }
+                    dst.extend_from_slice(&input[overlap..]);
+                } else {
+                    dst[x..end].copy_from_slice(input);
+                }
+                if let Some(row) = expanded.get_mut() {
+                    for (i, &byte) in input.iter().enumerate() {
+                        let ch = byte as char;
+                        let cell = &mut row.cells[x + i];
+                        cell.ch = ch;
+                        cell.extra.clear();
+                        cell.width = 1;
+                        cell.style = Style::default();
+                        cell.explicit_space = ch == ' ';
+                    }
+                }
+                return;
+            }
+            let convert = matches!(
+                &self.visible[y],
+                LiveRow::Rich {
+                    row,
+                    dirty_end,
+                    ..
+                } if x == 0
+                    && (count == cols
+                        || *dirty_end == 0
+                        || row.cells[..(*dirty_end).min(row.cells.len())]
+                            .iter()
+                            .all(is_blank))
+            );
+            if convert {
+                let old = std::mem::replace(&mut self.visible[y], LiveRow::blank());
+                if let LiveRow::Rich { mut row, .. } = old {
+                    for (i, &byte) in input.iter().enumerate() {
+                        let ch = byte as char;
+                        let cell = &mut row.cells[i];
+                        cell.ch = ch;
+                        cell.extra.clear();
+                        cell.width = 1;
+                        cell.style = Style::default();
+                        cell.explicit_space = ch == ' ';
+                    }
+                    let wrapped = row.wrapped;
+                    self.visible[y] = LiveRow::Ascii {
+                        bytes: input.to_vec(),
+                        wrapped,
+                        expanded: OnceCell::from(row),
+                    };
+                }
+                return;
+            }
         }
-        if end < cols && row.cells[end].width == 0 {
-            row.cells[end] = blank_cell(style);
-        }
-        for (cell, &byte) in row.cells[x..end].iter_mut().zip(&bytes[..count]) {
-            let ch = byte as char;
-            cell.ch = ch;
-            cell.extra.clear();
-            cell.width = 1;
-            cell.style = style;
-            cell.explicit_space = ch == ' ';
-        }
+        let row = self.visible[y].row_mut_to(cols, x + count);
+        write_ascii_rich(row, cols, x, bytes, count, style);
     }
 
     /// Resize the grid, returning the clamped cursor position `(x, y)`.
@@ -601,16 +1023,17 @@ impl Grid {
         }
         self.visible
             .iter()
-            .all(|row| !row.wrapped && used(row) <= cols)
+            .all(|row| !row.wrapped() && row.used() <= cols)
     }
 
     /// Fast width-only resize when every row already fits: resize visible
     /// rows in place and rebuild only the viewport cache.
     fn fit_visible(&mut self, cols: usize) {
         for row in &mut self.visible {
-            fit_row(row, cols);
+            row.fit(cols);
         }
         self.cols = cols;
+        self.blank = Row::new(cols);
         self.refresh_cache();
     }
 
@@ -662,26 +1085,26 @@ impl Grid {
         let old_visible = std::mem::take(&mut self.visible);
         let mut visible_iter = old_visible.into_iter().skip(vis_hist_start);
         for _ in vis_hist_start..vis_hist_end {
-            let mut row = visible_iter.next().expect("visible row in range");
-            fit_row(&mut row, cols);
-            self.history.push_back(Saved::from_row(&row));
+            let mut live = visible_iter.next().expect("visible row in range");
+            self.history.push_back(Saved::from_live(&mut live, cols));
         }
-        let mut visible = Vec::with_capacity(rows);
+        let mut visible = VecDeque::with_capacity(rows);
         for saved in moved_history {
-            visible.push(saved.decode(cols));
+            visible.push_back(saved.into_live(cols));
         }
-        for mut row in visible_iter.take(keep.saturating_sub(vis_hist_end)) {
-            fit_row(&mut row, cols);
-            visible.push(row);
+        for mut live in visible_iter.take(keep.saturating_sub(vis_hist_end)) {
+            live.fit(cols);
+            visible.push_back(live);
         }
         while visible.len() < rows {
-            visible.push(Row::new(cols));
+            visible.push_back(LiveRow::blank());
         }
         let cy_abs = history_len + cy;
         let new_cy = cy_abs.saturating_sub(screen).min(rows - 1);
         self.visible = visible;
         self.cols = cols;
         self.rows = rows;
+        self.blank = Row::new(cols);
         self.view = self.view.min(self.history.len());
         self.refresh_cache();
         ((cx.min(cols - 1), new_cy), shift)
@@ -710,17 +1133,14 @@ impl Grid {
                 self.history[i].decode_into(&mut scratch, old_cols);
                 &scratch
             } else {
-                &self.visible[i - history_len]
+                self.visible_row(i - history_len)
             };
             let mut width = used(src);
             if src.wrapped && i + 1 < end {
                 let next_first = if i + 1 < history_len {
                     self.history[i + 1].first_width()
                 } else {
-                    self.visible[i + 1 - history_len]
-                        .cells
-                        .first()
-                        .map_or(1, |cell| cell.width)
+                    self.visible[i + 1 - history_len].first_width()
                 };
                 let pad = width < old_cols && next_first == 2;
                 width = old_cols - usize::from(pad);
@@ -781,13 +1201,13 @@ struct Reflow<'a> {
 }
 
 impl Reflow<'_> {
-    fn current(&mut self) -> &mut Row {
+    fn current(&mut self) -> &mut LiveRow {
         let idx = self.line.min(self.grid.rows - 1);
         &mut self.grid.visible[idx]
     }
 
     fn newline(&mut self, wrapped: bool) {
-        self.current().wrapped = wrapped;
+        self.current().set_wrapped(wrapped);
         self.col = 0;
         self.line += 1;
         if self.line >= self.grid.rows {
@@ -796,7 +1216,7 @@ impl Reflow<'_> {
     }
 
     fn finish_line(&mut self) {
-        self.current().wrapped = false;
+        self.current().set_wrapped(false);
     }
 
     fn copy(&mut self, row: &Row, x: usize, end: usize) -> Chunk {
@@ -817,7 +1237,7 @@ impl Reflow<'_> {
         let col = self.col;
         let idx = self.line.min(self.grid.rows - 1);
         let chunk = {
-            let dest = &mut self.grid.visible[idx];
+            let dest = self.grid.visible[idx].row_mut(cols);
             if first.width == 0 {
                 // Orphan spacer: render a styled blank instead of a detached half.
                 dest.cells[col] = blank_cell(first.style);
@@ -2019,5 +2439,430 @@ mod tests {
         assert_eq!(row.cells[3].width, 2);
         assert_eq!(row.cells[4].width, 0);
         assert!(!row.wrapped);
+    }
+
+    #[test]
+    fn write_ascii_overwrites_overlap_and_erase_past_used_is_safe() {
+        let mut g = Grid::new(8, 1, 0);
+        g.write_ascii(0, 0, b"abc", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"abc"));
+        g.write_ascii(0, 1, b"XYZ", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"aXYZ"));
+        expect_text(g.live(0), "aXYZ    ");
+        g.write_ascii(0, 1, b"Q", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"aQYZ"));
+
+        g.erase(0, 0, 8, Style::default());
+        g.write_ascii(0, 2, b"A B", Style::default());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, .. } if bytes == &[HOLE, HOLE, b'A', b' ', b'B']
+        ));
+        let row = g.live(0);
+        assert!(is_blank(&row.cells[0]));
+        assert!(is_blank(&row.cells[1]));
+        assert_eq!(row.cells[2].ch, 'A');
+        assert_eq!(row.cells[3].ch, ' ');
+        assert!(row.cells[3].explicit_space);
+        assert_eq!(row.cells[4].ch, 'B');
+
+        // Cached expansion stays in sync with compact edits.
+        g.put(0, 2, 'Z', 1, Style::default());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, .. } if bytes == &[HOLE, HOLE, b'Z', b' ', b'B']
+        ));
+        assert_eq!(g.live(0).cells[2].ch, 'Z');
+        g.erase(0, 2, 4, Style::default());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, .. } if bytes == &[HOLE, HOLE, HOLE, HOLE, b'B']
+        ));
+        assert!(is_blank(&g.live(0).cells[2]));
+        assert!(is_blank(&g.live(0).cells[3]));
+        assert_eq!(g.live(0).cells[4].ch, 'B');
+
+        let mut g = Grid::new(10, 1, 0);
+        g.write_ascii(0, 0, b"abcd", Style::default());
+        let _ = g.live(0);
+        g.erase(0, 6, 10, Style::default());
+        expect_prefix(g.live(0), "abcd");
+        assert_eq!(used(g.live(0)), 4);
+        g.erase(0, 2, 10, Style::default());
+        expect_prefix(g.live(0), "ab");
+        assert_eq!(used(g.live(0)), 2);
+        assert!(is_blank(&g.live(0).cells[2]));
+        g.write_ascii(0, 2, b"xy", Style::default());
+        expect_prefix(g.live(0), "abxy");
+        g.erase(0, 8, 10, Style::default());
+        expect_prefix(g.live(0), "abxy");
+    }
+
+    #[test]
+    fn deferred_live_rows_roundtrip_history_and_reflow() {
+        let mut g = Grid::new(6, 2, 4);
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, expanded, .. } if bytes.is_empty() && expanded.get().is_none()
+        ));
+        let blank_ptr = g.live(0).cells.as_ptr();
+        assert_eq!(g.live(1).cells.as_ptr(), blank_ptr);
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { expanded, .. } if expanded.get().is_none()
+        ));
+
+        g.write_ascii(0, 2, b"A B", Style::default());
+        g.mark_wrapped(0);
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, wrapped: true, .. }
+                if bytes == &[HOLE, HOLE, b'A', b' ', b'B']
+        ));
+        let row = g.live(0);
+        assert!(row.wrapped);
+        assert!(is_blank(&row.cells[0]));
+        assert!(is_blank(&row.cells[1]));
+        assert_eq!(row.cells[2].ch, 'A');
+        assert_eq!(row.cells[3].ch, ' ');
+        assert!(row.cells[3].explicit_space);
+        assert_eq!(row.cells[4].ch, 'B');
+        assert!(matches!(g.visible[0], LiveRow::Ascii { .. }));
+
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+        match &g.history[0] {
+            Saved::Ascii { bytes, wrapped } => {
+                assert_eq!(bytes, &[HOLE, HOLE, b'A', b' ', b'B']);
+                assert!(wrapped);
+            }
+            Saved::Rich { .. } => panic!("deferred ASCII should stay compact"),
+        }
+        g.scroll_view(1);
+        let row = g.row(0);
+        assert!(is_blank(&row.cells[0]));
+        assert!(is_blank(&row.cells[1]));
+        assert_eq!(row.cells[2].ch, 'A');
+        assert!(row.cells[3].explicit_space);
+        assert_eq!(row.cells[4].ch, 'B');
+        assert!(row.wrapped);
+        g.scroll_view(-1);
+
+        let mut r = Grid::new(4, 2, 2);
+        r.write_ascii(0, 0, b"AB C", Style::default());
+        let (x, y) = r.resize(2, 2, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        assert!(r.live(0).wrapped);
+        expect_text(r.live(0), "AB");
+        expect_text(r.live(1), " C");
+        assert!(r.live(1).cells[0].explicit_space);
+
+        let colored = colored();
+        let mut g = Grid::new(6, 2, 4);
+        g.put(0, 0, 'X', 1, colored);
+        g.live_mut(0).cells[0].extra.push('\u{301}');
+        g.put(0, 1, '界', 2, colored);
+        g.write_ascii(0, 3, b" Z", colored);
+        g.mark_wrapped(0);
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+        match &g.history[0] {
+            Saved::Rich { cells, wrapped } => {
+                assert_eq!(cells.len(), 5);
+                assert!(wrapped);
+            }
+            Saved::Ascii { .. } => panic!("styled wide row must stay rich"),
+        }
+        g.scroll_view(1);
+        let row = g.row(0);
+        assert_eq!(row.cells[0].ch, 'X');
+        assert_eq!(&*row.cells[0].extra, "\u{301}");
+        assert_eq!(row.cells[0].style, colored);
+        assert_eq!(row.cells[1].ch, '界');
+        assert_eq!(row.cells[1].width, 2);
+        assert_eq!(row.cells[2].width, 0);
+        assert_eq!(row.cells[3].ch, ' ');
+        assert_eq!(row.cells[3].style, colored);
+        assert!(row.wrapped);
+        g.scroll_view(-1);
+        let ((_, _), _) = g.resize_fixed(6, 3, (0, 0));
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        let row = g.live(0);
+        assert_eq!(row.cells[0].ch, 'X');
+        assert_eq!(&*row.cells[0].extra, "\u{301}");
+        assert_eq!(row.cells[1].ch, '界');
+        assert_eq!(row.cells[3].ch, ' ');
+        assert!(row.wrapped);
+    }
+
+    #[test]
+    fn cleared_rich_rows_return_to_deferred_ascii_and_reuse_buffers() {
+        let colored = colored();
+        let mut g = Grid::new(8, 2, 8);
+        g.put(0, 0, '界', 2, colored);
+        g.put(0, 2, '中', 2, colored);
+        g.put(1, 0, 'X', 1, colored);
+        g.scroll(0, 2, 2, Style::default());
+        assert_eq!(g.history_len(), 2);
+        assert!(matches!(&g.history[0], Saved::Rich { cells, .. } if cells.len() == 4));
+        // Default-style blanking keeps rich rows rich in place.
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(matches!(g.visible[1], LiveRow::Rich { .. }));
+        assert!(g.visible[0].row(8).cells.iter().all(is_blank));
+        let ptr = match &g.visible[0] {
+            LiveRow::Rich { row, .. } => row.cells.as_ptr(),
+            _ => unreachable!(),
+        };
+
+        // The next default ASCII write from column 0 converts the blank rich
+        // row to deferred ASCII while keeping its row buffer cached.
+        g.write_ascii(0, 0, b"hello", Style::default());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { bytes, expanded, .. }
+                if bytes == b"hello"
+                    && expanded.get().is_some_and(|row| row.cells.as_ptr() == ptr)
+        ));
+        assert_eq!(g.live(0).cells[0].ch, 'h');
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_len(), 3);
+        assert!(matches!(&g.history[2], Saved::Ascii { bytes, .. } if bytes == b"hello"));
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(matches!(g.visible[1], LiveRow::Ascii { .. }));
+
+        // Rich writes reuse the existing rich row allocation.
+        let ptr = match &g.visible[0] {
+            LiveRow::Rich { row, .. } => row.cells.as_ptr(),
+            _ => unreachable!(),
+        };
+        g.put(0, 0, 'Z', 1, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { row, .. } => assert_eq!(row.cells.as_ptr(), ptr),
+            _ => panic!("styled write must stay rich"),
+        }
+        assert_eq!(g.live(0).cells[0].ch, 'Z');
+        assert_eq!(g.live(0).cells[0].style, colored);
+
+        // Clearing a rich row to default blanks keeps it rich until a default
+        // ASCII write converts it back to the deferred path.
+        g.erase(0, 0, 8, Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(g.live(0).cells.iter().all(is_blank));
+        g.write_ascii(0, 0, b"plain", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"plain"));
+        assert_eq!(g.live(0).cells[0].ch, 'p');
+
+        // Default reset of a rich row stays rich, while a styled reset keeps
+        // the styled blank row rich.
+        let mut g = Grid::new(4, 1, 2);
+        g.put(0, 0, 'W', 1, colored);
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        g.write_ascii(0, 0, b"hi", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"hi"));
+        g.put(0, 0, 'V', 1, colored);
+        g.scroll(0, 1, 1, colored);
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(
+            g.live(0)
+                .cells
+                .iter()
+                .all(|cell| cell.style == colored && cell.width == 1)
+        );
+
+        let mut g = Grid::new(4, 1, 0);
+        let _ = g.live_mut(0);
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        g.write_ascii(0, 0, b"hi", Style::default());
+        assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"hi"));
+        expect_prefix(g.live(0), "hi");
+    }
+
+    #[test]
+    fn full_ascii_history_swaps_buffers_with_recycled_row() {
+        let mut g = Grid::new(8, 2, 1);
+        g.write_ascii(0, 0, b"AB", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Ascii { bytes, .. } if bytes == b"AB"));
+        g.write_ascii(0, 0, b"CD", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert!(matches!(&g.history[0], Saved::Ascii { bytes, .. } if bytes == b"CD"));
+        assert!(matches!(
+            &g.visible[1],
+            LiveRow::Ascii { bytes, .. } if bytes.is_empty() && bytes.capacity() >= 2
+        ));
+    }
+
+    #[test]
+    fn dirty_end_bounds_rich_history_and_reset() {
+        let colored = colored();
+        let mut g = Grid::new(12, 2, 4);
+        g.put(0, 2, 'X', 1, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 3),
+            _ => panic!("styled put should be rich"),
+        }
+        assert_eq!(g.visible[0].used(), 3);
+
+        // Shorter writes keep the max bound; wider writes extend it.
+        g.put(0, 0, 'a', 1, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 3),
+            _ => unreachable!(),
+        }
+        g.put(0, 5, '界', 2, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 7),
+            _ => unreachable!(),
+        }
+        g.scroll(0, 2, 1, Style::default());
+        match &g.history[0] {
+            Saved::Rich { cells, .. } => assert_eq!(cells.len(), 7),
+            _ => panic!("styled row should be rich"),
+        }
+
+        // Default reset clears only the dirty prefix and stays rich blank.
+        assert!(matches!(g.visible[1], LiveRow::Rich { .. }));
+        assert!(matches!(
+            &g.visible[1],
+            LiveRow::Rich { row, dirty_end: 0, .. } if row.cells.iter().all(is_blank)
+        ));
+        g.write_ascii(1, 0, b"ok", Style::default());
+        assert!(matches!(&g.visible[1], LiveRow::Ascii { bytes, .. } if bytes == b"ok"));
+        assert_eq!(g.live(1).cells[0].ch, 'o');
+
+        // Non-default style reset fills the whole row and marks it full.
+        let mut g = Grid::new(12, 2, 4);
+        g.put(0, 1, 'Y', 1, colored);
+        g.scroll(0, 2, 1, colored);
+        match &g.visible[1] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 12);
+                assert!(
+                    row.cells
+                        .iter()
+                        .all(|cell| cell.style == colored && cell.width == 1)
+                );
+            }
+            _ => panic!("styled reset should stay rich"),
+        }
+        assert_eq!(g.visible[1].used(), 12);
+
+        // ASCII -> Rich conversion includes existing bytes.len() in the bound.
+        let mut g = Grid::new(12, 1, 0);
+        g.write_ascii(0, 0, b"abcdef", Style::default());
+        g.put(0, 1, 'Z', 1, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 6),
+            _ => unreachable!(),
+        }
+        assert_eq!(g.visible[0].used(), 6);
+
+        // live_mut is a full-row fallback.
+        let _ = g.live_mut(0);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 12),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn dirty_end_wide_truncation_resize_and_complex_edits() {
+        let colored = colored();
+        let mut g = Grid::new(6, 2, 4);
+        g.put(0, 0, '界', 2, colored);
+        g.put(0, 2, '中', 2, colored);
+        g.put(0, 4, '文', 2, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 6),
+            _ => unreachable!(),
+        }
+        let _ = g.resize_fixed(4, 2, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 4);
+                assert_eq!(row.cells[2].ch, '中');
+                assert_eq!(row.cells[2].width, 2);
+                assert_eq!(row.cells[3].width, 0);
+            }
+            _ => panic!("wide row should stay rich"),
+        }
+        let _ = g.resize_fixed(3, 2, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 3);
+                assert_eq!(row.cells[0].ch, '界');
+                assert_eq!(row.cells[1].width, 0);
+                assert!(is_blank(&row.cells[2]));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(g.visible[0].used(), 2);
+
+        // History restored via resize gets the full-width fallback bound.
+        let mut g = Grid::new(8, 1, 4);
+        g.put(0, 1, '界', 2, colored);
+        g.scroll(0, 1, 1, Style::default());
+        assert_eq!(g.history_len(), 1);
+        let ((_, _), _) = g.resize_fixed(8, 2, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 8),
+            _ => unreachable!(),
+        }
+
+        // erase / insert / delete use the full-row fallback.
+        let mut g = Grid::new(8, 2, 4);
+        g.put(0, 2, 'x', 1, colored);
+        g.erase(0, 2, 3, Style::default());
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 8),
+            _ => unreachable!(),
+        }
+        g.put(1, 0, 'y', 1, colored);
+        g.insert(1, 0, 1, Style::default());
+        match &g.visible[1] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 8),
+            _ => unreachable!(),
+        }
+        g.delete(1, 0, 1, Style::default());
+        match &g.visible[1] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 8),
+            _ => unreachable!(),
+        }
+
+        // Whole-row erase shares reset_blank: default clears the bound,
+        // styled fills the whole row and marks it full.
+        g.erase(0, 0, 8, Style::default());
+        match &g.visible[0] {
+            LiveRow::Rich {
+                row, dirty_end: 0, ..
+            } => assert!(row.cells.iter().all(is_blank)),
+            _ => unreachable!(),
+        }
+        g.erase(0, 0, 8, colored);
+        match &g.visible[0] {
+            LiveRow::Rich { row, dirty_end, .. } => {
+                assert_eq!(*dirty_end, 8);
+                assert!(
+                    row.cells
+                        .iter()
+                        .all(|cell| cell.style == colored && cell.width == 1)
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        // Reflowed rich rows also carry the full-width fallback bound.
+        let mut g = Grid::new(4, 2, 4);
+        g.put(0, 0, '界', 2, colored);
+        g.put(0, 2, '中', 2, colored);
+        g.mark_wrapped(0);
+        let _ = g.resize(3, 2, (0, 0));
+        match &g.visible[0] {
+            LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 3),
+            _ => unreachable!(),
+        }
+        assert_eq!(g.live(0).cells[0].ch, '界');
     }
 }

@@ -657,7 +657,7 @@ impl Terminal {
             let mut y = y;
             let mut x = x;
             if wrap {
-                self.screen_mut().grid.live_mut(y).wrapped = true;
+                self.screen_mut().grid.mark_wrapped(y);
                 self.screen_mut().cursor.x = 0;
                 self.advance(1);
                 y = self.screen().cursor.y;
@@ -740,7 +740,7 @@ impl Terminal {
         if cur_wrap || x + cell_width > cols {
             if self.wrap {
                 let y = self.screen().cursor.y;
-                self.screen_mut().grid.live_mut(y).wrapped = true;
+                self.screen_mut().grid.mark_wrapped(y);
                 self.screen_mut().cursor.x = 0;
                 self.advance(1);
                 x = 0;
