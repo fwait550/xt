@@ -194,12 +194,12 @@ fn run_resize() {
     report("resize_5000_short", ns, terminal_checksum(&term));
 }
 
-fn render_setup() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
+fn render_setup_at(scale: f64) -> (Renderer, Terminal, u32, u32, (u16, u16)) {
     let mut config = Config::default();
     config.cursor.blink = false;
     config.cursor.unfocused_blink = false;
     config.cursor.trail_duration = 0;
-    let mut renderer = Renderer::new(&config.font, 1.0).unwrap();
+    let mut renderer = Renderer::new(&config.font, scale).unwrap();
     let cell = renderer.cell_size();
     let mut term = Terminal::new(window(COLS, ROWS, cell));
     term.configure(&config);
@@ -207,6 +207,10 @@ fn render_setup() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
     let width = u32::from(cell.0) * u32::from(COLS);
     let height = u32::from(cell.1) * u32::from(ROWS);
     (renderer, term, width, height, cell)
+}
+
+fn render_setup() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
+    render_setup_at(1.0)
 }
 
 fn fixed_frame() -> (Renderer, Terminal, u32, u32, (u16, u16)) {
@@ -461,4 +465,107 @@ fn benchmark() {
     run_render_image();
     run_render_image_static();
     run_render_image_edit();
+}
+
+fn symbols_row(row: usize, selected: bool) -> String {
+    let text = format!(" M{row:02} file_{row:02}.rs");
+    if selected {
+        format!(
+            "\x1b[{row};41H\x1b[38;2;88;166;255m\u{e0b6}\x1b[48;2;88;166;255m\x1b[38;2;15;20;30m{text:<37}\x1b[49m\x1b[38;2;88;166;255m\u{e0b4}\x1b[0m"
+        )
+    } else {
+        format!("\x1b[{row};41H\x1b[0m{text:<39}\x1b[0m")
+    }
+}
+
+#[test]
+#[ignore = "manual symbol benchmark"]
+fn benchmark_symbols() {
+    let mut yazi = String::from("\x1b[?12l\x1b[?25l\x1b[0m\x1b[2J");
+    for row in 1..usize::from(ROWS) {
+        let left = format!(" L{row:02} parent dir");
+        let mid = format!(" M{row:02} file_{row:02}.rs");
+        let right = format!(" R{row:02} preview line");
+        yazi.push_str(&format!(
+            "\x1b[{row};1H\x1b[0m{left:<39}\x1b[36m│\x1b[0m{mid:<39}\x1b[36m│\x1b[0m{right:<40}"
+        ));
+    }
+    yazi.push_str("\x1b[36;1H\x1b[38;2;255;213;79m\u{e0b6}\x1b[48;2;255;213;79m\x1b[30m");
+    yazi.push_str(&format!("{:<118}", " Yazi  normal  tabs  ~/project "));
+    yazi.push_str("\x1b[49m\x1b[38;2;255;213;79m\u{e0b4}\x1b[0m");
+    yazi.push_str(&symbols_row(5, true));
+
+    let (mut renderer, mut term, width, height, cell) = render_setup_at(1.1);
+    term.feed(yazi.as_bytes());
+    let row_height = u32::from(cell.1);
+    for row in 0..usize::from(ROWS) - 1 {
+        let cells = &term.row(row).cells;
+        assert_eq!((cells[39].ch, cells[79].ch), ('│', '│'));
+        assert_eq!((cells[1].ch, cells[81].ch), ('L', 'R'));
+    }
+    let status = &term.row(usize::from(ROWS) - 1).cells;
+    assert_eq!(status[0].ch, '\u{e0b6}');
+    assert_eq!(status[COLS as usize - 1].ch, '\u{e0b4}');
+    let selected = &term.row(4).cells;
+    assert_eq!((selected[40].ch, selected[78].ch), ('\u{e0b6}', '\u{e0b4}'));
+    assert_eq!(selected[40].style.fg, selected[41].style.bg);
+    assert_eq!(selected[78].style.fg, selected[41].style.bg);
+    let normal = &term.row(5).cells;
+    assert_eq!((normal[40].ch, normal[78].ch), (' ', ' '));
+    assert_ne!(selected[42].style.bg, normal[42].style.bg);
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let to6 = format!("{}{}", symbols_row(5, false), symbols_row(6, true));
+    let to5 = format!("{}{}", symbols_row(6, false), symbols_row(5, true));
+    let mut select5 = true;
+    let ns = measure(if DEBUG { 2 } else { 8 }, || {
+        select5 = !select5;
+        let payload = if select5 { &to5 } else { &to6 };
+        term.feed(black_box(payload.as_bytes()));
+        draw(&mut renderer, &term, width, height);
+    });
+    let rows = 4 * row_height..6 * row_height;
+    assert!(select5);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&rows));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(checksum, baseline);
+    report("symbols_yazi_rows_120x36", ns, checksum);
+    let ns = measure(if DEBUG { 2 } else { 4 }, || {
+        term.reverse = !term.reverse;
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(!term.reverse);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(checksum, baseline);
+    report("symbols_yazi_full_120x36", ns, checksum);
+    let pattern = "\u{e0b6}\u{e0b4}".repeat(usize::from(COLS) / 2);
+    let mut half =
+        String::from("\x1b[?12l\x1b[?25l\x1b[0m\x1b[2J\x1b[38;2;117;241;250m\x1b[48;2;30;30;46m");
+    for row in 1..=usize::from(ROWS) {
+        half.push_str(&format!("\x1b[{row};1H{pattern}"));
+    }
+    half.push_str("\x1b[0m");
+    let (mut renderer, mut term, width, height, _) = render_setup_at(1.1);
+    term.feed(half.as_bytes());
+    for row in 0..usize::from(ROWS) {
+        let cells = &term.row(row).cells;
+        assert_eq!((cells[0].ch, cells[1].ch), ('\u{e0b6}', '\u{e0b4}'));
+        assert!(
+            cells
+                .iter()
+                .all(|cell| matches!(cell.ch, '\u{e0b6}' | '\u{e0b4}'))
+        );
+    }
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let ns = measure(if DEBUG { 2 } else { 4 }, || {
+        term.reverse = !term.reverse;
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(!term.reverse);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(checksum, baseline);
+    report("symbols_halfcircle_120x36", ns, checksum);
 }
