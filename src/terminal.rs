@@ -1,0 +1,2663 @@
+//! Terminal state: applies parser events to the grid, tracks modes, cursor,
+//! scroll region, alternate screen, selection, and query replies.
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::attributes;
+use crate::graphics::Graphics;
+use crate::grid::Grid;
+use crate::model::{Colors, CursorShape, Row, Style, TermMode, WindowSize};
+use crate::parser::{Event, Parser};
+
+const NORMAL_HISTORY: usize = 5000;
+const ALTERNATE_HISTORY: usize = 0;
+const PLACEHOLDER: char = '\u{10eeee}';
+
+type PasteHandler<'a> = dyn FnMut(Option<&[u8]>, bool, &mut Vec<u8>) + 'a;
+
+/// VT100 special graphics, indexed by the original ASCII character `_`..`~`.
+const DEC_GRAPHICS: [char; 32] = [
+    ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─',
+    '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyboardStack {
+    current: u8,
+    saved: [u8; 8],
+    depth: usize,
+}
+
+impl KeyboardStack {
+    fn push(&mut self, value: u8) {
+        if self.depth == self.saved.len() {
+            self.saved.copy_within(1.., 0);
+            self.depth -= 1;
+        }
+        self.saved[self.depth] = self.current;
+        self.depth += 1;
+        self.current = value & 0x1f;
+    }
+
+    fn pop(&mut self, count: usize) {
+        self.current = if count > self.depth {
+            0
+        } else {
+            self.saved[self.depth - count]
+        };
+        self.depth = self.depth.saturating_sub(count);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Cursor {
+    x: usize,
+    y: usize,
+    wrap: bool,
+    style: Style,
+    charset: usize,
+    line_drawing: [bool; 4],
+}
+
+struct Screen {
+    grid: Grid,
+    graphics: Graphics,
+    keyboard: KeyboardStack,
+    cursor: Cursor,
+    saved: Cursor,
+    top: usize,
+    bottom: usize,
+    cursor_visible: bool,
+}
+
+impl Screen {
+    fn new(cols: usize, rows: usize, history: usize) -> Self {
+        Self {
+            grid: Grid::new(cols, rows, history),
+            graphics: Graphics::default(),
+            keyboard: KeyboardStack::default(),
+            cursor: Cursor::default(),
+            saved: Cursor::default(),
+            top: 0,
+            bottom: rows,
+            cursor_visible: true,
+        }
+    }
+
+    fn restore(&mut self) {
+        self.cursor = self.saved;
+        let cols = self.grid.cols;
+        let rows = self.grid.rows;
+        self.cursor.x = self.cursor.x.min(cols.saturating_sub(1));
+        self.cursor.y = self.cursor.y.min(rows.saturating_sub(1));
+        self.cursor.wrap = self.cursor.wrap && self.cursor.x == cols.saturating_sub(1);
+    }
+
+    fn reset(&mut self, cursor_visible: bool) {
+        let cols = self.grid.cols;
+        let rows = self.grid.rows;
+        for y in 0..rows {
+            self.grid.erase(y, 0, cols, Style::default());
+        }
+        self.grid.clear_history();
+        self.grid.scroll_view(i32::MIN);
+        self.graphics = Graphics::default();
+        self.cursor = Cursor::default();
+        self.saved = Cursor::default();
+        self.top = 0;
+        self.bottom = rows;
+        self.cursor_visible = cursor_visible;
+    }
+
+    fn resize(&mut self, cols: usize, rows: usize, size: WindowSize, changed: bool) {
+        let shift = if changed {
+            let cursor = (self.cursor.x, self.cursor.y);
+            let (x, y, shift) = if self.graphics.has_absolute() {
+                let ((x, y), shift) = self.grid.resize_fixed(cols, rows, cursor);
+                (x, y, shift)
+            } else {
+                let old_history = self.grid.history_len();
+                let (x, y) = self.grid.resize(cols, rows, cursor);
+                let new_history = self.grid.history_len();
+                let shift = i32::try_from(new_history as i64 - old_history as i64).unwrap_or(0);
+                (x, y, shift)
+            };
+            self.cursor.x = x;
+            self.cursor.y = y;
+            self.cursor.wrap = false;
+            self.top = 0;
+            self.bottom = rows;
+            shift
+        } else {
+            0
+        };
+        let history = self.grid.history_len();
+        self.graphics.scroll(0, rows, shift, true, history, size);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Point {
+    x: usize,
+    y: usize,
+}
+
+impl Point {
+    fn before(self, other: Point) -> bool {
+        self.y < other.y || (self.y == other.y && self.x < other.x)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    anchor: Point,
+    end: Point,
+}
+
+impl Selection {
+    fn contains(self, point: Point) -> bool {
+        if self.end.before(self.anchor) {
+            !point.before(self.end) && !self.anchor.before(point)
+        } else {
+            !point.before(self.anchor) && !self.end.before(point)
+        }
+    }
+
+    fn ordered(self) -> (Point, Point) {
+        if self.end.before(self.anchor) {
+            (self.end, self.anchor)
+        } else {
+            (self.anchor, self.end)
+        }
+    }
+}
+
+pub struct Terminal {
+    pub size: WindowSize,
+    pub mode: TermMode,
+    pub colors: Colors,
+    pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
+    pub accent: u32,
+    pub modify_other_keys: u8,
+    pub paste_events: bool,
+    pub reverse: bool,
+    pub title: Option<String>,
+    normal: Screen,
+    alternate: Screen,
+    normal_shape: CursorShape,
+    alt_shape: CursorShape,
+    normal_blink: bool,
+    alt_blink: bool,
+    default_shape: CursorShape,
+    default_blink: bool,
+    defaults: Colors,
+    light_theme: bool,
+    parser: Parser,
+    replies: Vec<u8>,
+    tabs: Vec<bool>,
+    wrap: bool,
+    origin: bool,
+    insert: bool,
+    reverse_wrap: bool,
+    report_size: bool,
+    last_printed: Option<char>,
+    single_shift: Option<usize>,
+    selection: Option<Selection>,
+}
+
+impl Terminal {
+    pub fn new(size: WindowSize) -> Self {
+        let cols = usize::from(size.num_cols).max(1);
+        let rows = usize::from(size.num_lines).max(1);
+        let tabs = (0..cols).map(|i| i % 8 == 0).collect();
+        Self {
+            size,
+            mode: TermMode::default(),
+            colors: [None; 259],
+            cursor_shape: CursorShape::default(),
+            cursor_blink: true,
+            accent: 0x89b4fa,
+            modify_other_keys: 1,
+            paste_events: false,
+            reverse: false,
+            title: None,
+            normal: Screen::new(cols, rows, NORMAL_HISTORY),
+            alternate: Screen::new(cols, rows, ALTERNATE_HISTORY),
+            normal_shape: CursorShape::default(),
+            alt_shape: CursorShape::default(),
+            normal_blink: true,
+            alt_blink: true,
+            default_shape: CursorShape::default(),
+            default_blink: true,
+            defaults: [None; 259],
+            light_theme: false,
+            parser: Parser::default(),
+            replies: Vec::new(),
+            tabs,
+            wrap: true,
+            origin: false,
+            insert: false,
+            reverse_wrap: false,
+            report_size: false,
+            last_printed: None,
+            single_shift: None,
+            selection: None,
+        }
+    }
+
+    pub fn configure(&mut self, config: &crate::config::Config) {
+        self.defaults = crate::palette::defaults(config);
+        self.colors = self.defaults;
+        self.accent = config.accent;
+        self.default_shape = config.cursor.shape;
+        self.default_blink = config.cursor.blink;
+        self.light_theme = matches!(config.theme, crate::config::Theme::Latte);
+        self.normal_shape = self.default_shape;
+        self.alt_shape = self.default_shape;
+        self.normal_blink = self.default_blink;
+        self.alt_blink = self.default_blink;
+        self.cursor_shape = self.default_shape;
+        self.cursor_blink = self.default_blink;
+        self.normal.graphics.recolor(&self.colors);
+        self.alternate.graphics.recolor(&self.colors);
+    }
+
+    fn using_alt(&self) -> bool {
+        self.mode.contains(TermMode::ALT_SCREEN)
+    }
+
+    fn screen(&self) -> &Screen {
+        if self.using_alt() {
+            &self.alternate
+        } else {
+            &self.normal
+        }
+    }
+
+    fn screen_mut(&mut self) -> &mut Screen {
+        if self.using_alt() {
+            &mut self.alternate
+        } else {
+            &mut self.normal
+        }
+    }
+
+    pub fn graphics(&self) -> &Graphics {
+        &self.screen().graphics
+    }
+
+    pub fn graphics_mut(&mut self) -> &mut Graphics {
+        &mut self.screen_mut().graphics
+    }
+
+    pub fn view(&self) -> usize {
+        self.screen().grid.view()
+    }
+
+    pub fn keyboard_flags(&self) -> u8 {
+        self.screen().keyboard.current
+    }
+
+    #[cfg(test)]
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut ignore = |_: Option<&[u8]>, _: bool, _: &mut Vec<u8>| {};
+        self.feed_internal(bytes, &mut ignore);
+    }
+
+    pub fn feed_with_paste(
+        &mut self,
+        bytes: &[u8],
+        mut handler: impl FnMut(Option<&[u8]>, bool, &mut Vec<u8>),
+    ) {
+        self.feed_internal(bytes, &mut handler);
+    }
+
+    fn feed_internal(&mut self, bytes: &[u8], handler: &mut PasteHandler<'_>) {
+        // Move the parser out so the event closure can borrow `self` mutably.
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(bytes, |event| self.handle_event(event, &mut *handler));
+        self.parser = parser;
+    }
+
+    fn handle_event(&mut self, event: Event<'_>, handler: &mut PasteHandler<'_>) {
+        match event {
+            Event::Ascii(bytes) => self.print_ascii(bytes),
+            Event::Print(ch) => self.print_char(ch),
+            Event::Control(byte) => self.control(byte),
+            Event::Escape {
+                intermediate,
+                final_byte,
+            } => self.escape(intermediate, final_byte, handler),
+            Event::Csi { params, final_byte } => self.csi(params, final_byte, handler),
+            Event::Osc(data) => self.osc(data, handler),
+            Event::Graphics(apc) => self.graphics_apc(apc),
+            Event::CancelGraphics => self.screen_mut().graphics.cancel(),
+            Event::RequestStatus(request) => self.request_status(request),
+        }
+    }
+
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.replies)
+    }
+
+    fn reply(&mut self, text: &str) {
+        self.replies.extend_from_slice(text.as_bytes());
+    }
+
+    pub fn resize(&mut self, size: WindowSize) {
+        let cols = usize::from(size.num_cols).max(1);
+        let rows = usize::from(size.num_lines).max(1);
+        let old_cols = self.normal.grid.cols;
+        let old_rows = self.normal.grid.rows;
+        let changed = cols != old_cols || rows != old_rows;
+        if changed {
+            if cols != old_cols {
+                let old = self.tabs.len();
+                self.tabs.resize(cols, false);
+                if cols > old {
+                    for (i, tab) in self.tabs.iter_mut().enumerate().skip(old) {
+                        *tab = i % 8 == 0;
+                    }
+                }
+            }
+            self.clear_selection();
+        }
+        self.normal.resize(cols, rows, size, changed);
+        self.alternate.resize(cols, rows, size, changed);
+        self.size = size;
+        if self.report_size {
+            self.report_size_reply();
+        }
+    }
+
+    pub fn row(&self, y: usize) -> &Row {
+        self.screen().grid.row(y)
+    }
+
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        let screen = self.screen();
+        if !screen.cursor_visible {
+            return None;
+        }
+        let x = screen.cursor.x;
+        let y = screen.cursor.y.checked_add(screen.grid.view())?;
+        if x >= screen.grid.cols || y >= screen.grid.rows {
+            return None;
+        }
+        Some((x, y))
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let before = self.screen().grid.view();
+        self.screen_mut().grid.scroll_view(delta);
+        if self.screen().grid.view() != before {
+            self.clear_selection();
+        }
+    }
+
+    pub fn start_selection(&mut self, x: usize, y: usize) {
+        let point = self.clamp_point(x, y);
+        self.selection = Some(Selection {
+            anchor: point,
+            end: point,
+        });
+    }
+
+    pub fn update_selection(&mut self, x: usize, y: usize) {
+        let point = self.clamp_point(x, y);
+        match &mut self.selection {
+            Some(selection) => selection.end = point,
+            None => {
+                self.selection = Some(Selection {
+                    anchor: point,
+                    end: point,
+                });
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn selected(&self, x: usize, y: usize) -> bool {
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        let grid = &self.screen().grid;
+        if x >= grid.cols || y >= grid.rows {
+            return false;
+        }
+        selection.contains(Point { x, y })
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let (first, last) = selection.ordered();
+        let grid = &self.screen().grid;
+        let cols = grid.cols;
+        let rows = grid.rows;
+        let last_y = last.y.min(rows.saturating_sub(1));
+        let mut text = String::new();
+        for y in first.y..=last_y {
+            let row = grid.row(y);
+            let len = row.cells.len();
+            let mut start = if y == first.y { first.x } else { 0 }.min(len);
+            let mut end = if y == last.y {
+                last.x.saturating_add(1)
+            } else {
+                cols
+            }
+            .min(len);
+            if start >= end {
+                if y < last_y {
+                    let hard = !row.wrapped || y == last.y;
+                    if hard {
+                        text.push('\n');
+                    }
+                }
+                continue;
+            }
+            if row.cells[start].width == 0 && start > 0 {
+                start -= 1;
+            }
+            let hard = !row.wrapped || y == last_y;
+            if hard {
+                while end > start {
+                    let cell = &row.cells[end - 1];
+                    if cell.width != 0 && (cell.ch != ' ' || !cell.extra.is_empty()) {
+                        break;
+                    }
+                    end -= 1;
+                }
+            }
+            for cell in &row.cells[start..end] {
+                if cell.width == 0 {
+                    continue;
+                }
+                text.push(cell.ch);
+                text.push_str(&cell.extra);
+            }
+            if hard && y < last_y {
+                text.push('\n');
+            }
+        }
+        Some(text)
+    }
+
+    fn clamp_point(&self, x: usize, y: usize) -> Point {
+        let grid = &self.screen().grid;
+        Point {
+            x: x.min(grid.cols.saturating_sub(1)),
+            y: y.min(grid.rows.saturating_sub(1)),
+        }
+    }
+
+    fn scroll_region(&mut self, top: usize, bottom: usize, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let (rows, bg) = {
+            let screen = self.screen();
+            (screen.grid.rows, screen.cursor.style.bg)
+        };
+        let top = top.min(rows);
+        let bottom = bottom.min(rows);
+        if top >= bottom {
+            return;
+        }
+        let count = delta.unsigned_abs().min((bottom - top) as u64) as i32;
+        let signed = if delta < 0 { -count } else { count };
+        let style = Style {
+            bg,
+            ..Style::default()
+        };
+        let size = self.size;
+        {
+            let screen = self.screen_mut();
+            screen.grid.scroll(top, bottom, signed, style);
+            let history = screen.grid.history_len();
+            let full = top == 0 && bottom == rows && signed > 0;
+            screen
+                .graphics
+                .scroll(top, bottom, signed, full, history, size);
+        }
+        self.clear_selection();
+    }
+
+    fn advance(&mut self, n: usize) {
+        let (extra, top, bottom, scrolls) = {
+            let screen = self.screen_mut();
+            screen.cursor.wrap = false;
+            let rows = screen.grid.rows;
+            let bottom = screen.bottom.min(rows);
+            let y = screen.cursor.y;
+            let end = if y < bottom { bottom } else { rows };
+            let target = y.saturating_add(n);
+            let extra = target.saturating_add(1).saturating_sub(end);
+            screen.cursor.y = target.min(end.saturating_sub(1));
+            (extra, screen.top, bottom, end == bottom)
+        };
+        if scrolls && extra != 0 {
+            let amount = i64::try_from(extra).unwrap_or(i64::MAX);
+            self.scroll_region(top, bottom, amount);
+        }
+    }
+
+    fn tabulate(&mut self, forward: bool, n: usize) {
+        let cols = self.screen().grid.cols;
+        let mut x = self.screen().cursor.x;
+        let mut count = n;
+        while count != 0 {
+            if forward {
+                if x + 1 >= cols {
+                    break;
+                }
+                x += 1;
+            } else {
+                if x == 0 {
+                    break;
+                }
+                x -= 1;
+            }
+            if self.tabs.get(x).copied().unwrap_or(false) {
+                count -= 1;
+            }
+        }
+        self.screen_mut().cursor.x = x;
+    }
+
+    fn control(&mut self, byte: u8) {
+        match byte {
+            7 => {}
+            8 => {
+                let reverse_wrap = self.reverse_wrap;
+                let screen = self.screen_mut();
+                let cols = screen.grid.cols;
+                if screen.cursor.wrap {
+                    screen.cursor.wrap = false;
+                } else if screen.cursor.x == 0 && reverse_wrap && screen.cursor.y > screen.top {
+                    screen.cursor.y -= 1;
+                    screen.cursor.x = cols - 1;
+                } else {
+                    screen.cursor.x = screen.cursor.x.saturating_sub(1);
+                }
+            }
+            9 => self.tabulate(true, 1),
+            10..=12 => {
+                self.advance(1);
+                if self.mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+                    self.screen_mut().cursor.x = 0;
+                }
+            }
+            13 => {
+                let screen = self.screen_mut();
+                screen.cursor.x = 0;
+                screen.cursor.wrap = false;
+            }
+            14 => self.screen_mut().cursor.charset = 1,
+            15 => self.screen_mut().cursor.charset = 0,
+            _ => {}
+        }
+    }
+
+    fn print_char(&mut self, input: char) {
+        let single_shift = self.single_shift;
+        let cursor = &self.screen().cursor;
+        let slot = single_shift.unwrap_or(cursor.charset);
+        let line_drawing = cursor.line_drawing.get(slot).copied().unwrap_or(false);
+        let ch = if line_drawing && ('_'..='~').contains(&input) {
+            let index = (input as u32 - '_' as u32) as usize;
+            DEC_GRAPHICS[index]
+        } else {
+            input
+        };
+        let width = cell_width(ch);
+        self.write_scalar(ch, width);
+    }
+
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let single_shift = self.single_shift;
+        let cursor = &self.screen().cursor;
+        let special = self.insert
+            || single_shift.is_some()
+            || cursor
+                .line_drawing
+                .get(cursor.charset)
+                .copied()
+                .unwrap_or(false);
+        if special {
+            for &byte in bytes {
+                self.print_char(byte as char);
+            }
+            return;
+        }
+        self.last_printed = bytes.last().map(|&byte| byte as char);
+        let cols = self.screen().grid.cols;
+        let style = self.screen().cursor.style;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (y, x, wrap) = {
+                let cursor = &self.screen().cursor;
+                (cursor.y, cursor.x, cursor.wrap)
+            };
+            let mut y = y;
+            let mut x = x;
+            if wrap {
+                self.screen_mut().grid.live_mut(y).wrapped = true;
+                self.screen_mut().cursor.x = 0;
+                self.advance(1);
+                y = self.screen().cursor.y;
+                x = 0;
+            }
+            let count = rest.len().min(cols.saturating_sub(x));
+            self.screen_mut()
+                .grid
+                .write_ascii(y, x, &rest[..count], style);
+            rest = &rest[count..];
+            let end_x = x + count;
+            if end_x == cols {
+                let wrap_mode = self.wrap;
+                self.screen_mut().cursor.x = cols - 1;
+                self.screen_mut().cursor.wrap = wrap_mode;
+                if !wrap_mode {
+                    if let Some(&last) = rest.last() {
+                        self.screen_mut()
+                            .grid
+                            .write_ascii(y, cols - 1, &[last], style);
+                    }
+                    break;
+                }
+            } else {
+                self.screen_mut().cursor.x = end_x;
+                self.screen_mut().cursor.wrap = false;
+            }
+        }
+        self.clear_selection();
+    }
+
+    fn write_scalar(&mut self, ch: char, width: u8) {
+        self.single_shift = None;
+        let cols = self.screen().grid.cols;
+        let cursor = &self.screen().cursor;
+        let cur_x = cursor.x;
+        let cur_y = cursor.y;
+        let cur_wrap = cursor.wrap;
+
+        if width == 0 || (ch as u32) >= 0x1f000 {
+            if cur_x > 0 || cur_wrap {
+                let mut x = if cur_wrap { cur_x } else { cur_x - 1 };
+                {
+                    let row = self.screen().grid.live(cur_y);
+                    if row.cells.get(x).is_some_and(|cell| cell.width == 0) {
+                        x = x.saturating_sub(1);
+                    }
+                    if let Some(prev) = row.cells.get(x) {
+                        let marks = prev.extra.chars().count();
+                        let joined = prev.extra.ends_with('\u{200d}');
+                        let cp = ch as u32;
+                        let skin_tone = (0x1f3fb..=0x1f3ff).contains(&cp);
+                        let prev_cp = prev.ch as u32;
+                        let flag = (0x1f1e6..=0x1f1ff).contains(&cp)
+                            && (0x1f1e6..=0x1f1ff).contains(&prev_cp)
+                            && prev.extra.is_empty();
+                        if width == 0 || joined || skin_tone || flag {
+                            if marks < 3 {
+                                if let Some(cell) =
+                                    self.screen_mut().grid.live_mut(cur_y).cells.get_mut(x)
+                                {
+                                    cell.extra.push(ch);
+                                }
+                                self.clear_selection();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if width == 0 {
+                return;
+            }
+        }
+
+        self.last_printed = Some(ch);
+        let cell_width = if width == 2 && cols > 1 { 2usize } else { 1 };
+        let style = self.screen().cursor.style;
+        let mut x = cur_x;
+        if cur_wrap || x + cell_width > cols {
+            if self.wrap {
+                let y = self.screen().cursor.y;
+                self.screen_mut().grid.live_mut(y).wrapped = true;
+                self.screen_mut().cursor.x = 0;
+                self.advance(1);
+                x = 0;
+            } else {
+                x = x.min(cols - cell_width);
+                self.screen_mut().cursor.x = x;
+            }
+        }
+        let y = self.screen().cursor.y;
+        if self.insert {
+            let insert_style = Style {
+                bg: style.bg,
+                ..Style::default()
+            };
+            self.screen_mut()
+                .grid
+                .insert(y, x, cell_width, insert_style);
+        }
+        self.screen_mut()
+            .grid
+            .put(y, x, ch, cell_width as u8, style);
+        self.clear_selection();
+        let wrap = self.wrap;
+        let cursor = &mut self.screen_mut().cursor;
+        cursor.x = x + cell_width;
+        cursor.wrap = cursor.x == cols && wrap;
+        cursor.x = cursor.x.min(cols - 1);
+    }
+
+    fn reset(&mut self, hard: bool, handler: &mut PasteHandler<'_>) {
+        self.paste_events = false;
+        handler(None, false, &mut self.replies);
+        let keep_alt = !hard && self.using_alt();
+        self.mode = TermMode::default();
+        if keep_alt {
+            self.mode.insert(TermMode::ALT_SCREEN);
+        }
+        self.wrap = true;
+        self.origin = false;
+        self.insert = false;
+        self.reverse_wrap = false;
+        self.reverse = false;
+        self.report_size = false;
+        self.modify_other_keys = 1;
+        self.normal.keyboard = KeyboardStack::default();
+        self.alternate.keyboard = KeyboardStack::default();
+        self.cursor_shape = self.default_shape;
+        self.cursor_blink = self.default_blink;
+        self.last_printed = None;
+        self.single_shift = None;
+        if hard {
+            self.title = None;
+            self.colors = self.defaults;
+            self.clear_selection();
+            let cols = self.normal.grid.cols;
+            self.tabs = (0..cols).map(|i| i % 8 == 0).collect();
+            self.normal.reset(true);
+            self.alternate.reset(true);
+            self.normal_shape = self.default_shape;
+            self.alt_shape = self.default_shape;
+            self.normal_blink = self.default_blink;
+            self.alt_blink = self.default_blink;
+        } else {
+            if keep_alt {
+                self.alt_shape = self.default_shape;
+                self.alt_blink = self.default_blink;
+            } else {
+                self.normal_shape = self.default_shape;
+                self.normal_blink = self.default_blink;
+            }
+            let rows = self.screen().grid.rows;
+            let screen = self.screen_mut();
+            screen.cursor_visible = true;
+            screen.top = 0;
+            screen.bottom = rows;
+            screen.cursor.style = Style::default();
+            screen.cursor.wrap = false;
+            screen.saved = Cursor::default();
+        }
+    }
+
+    fn escape(&mut self, intermediate: u8, final_byte: u8, handler: &mut PasteHandler<'_>) {
+        if intermediate != 0 {
+            if (b'('..=b'+').contains(&intermediate) {
+                let slot = usize::from(intermediate - b'(');
+                self.screen_mut().cursor.line_drawing[slot] = final_byte == b'0';
+            } else if intermediate == b'#' && final_byte == b'8' {
+                let cols = self.screen().grid.cols;
+                let rows = self.screen().grid.rows;
+                for y in 0..rows {
+                    self.screen_mut().grid.erase(y, 0, cols, Style::default());
+                    for x in 0..cols {
+                        self.screen_mut().grid.put(y, x, 'E', 1, Style::default());
+                    }
+                }
+                self.clear_selection();
+            }
+            return;
+        }
+        match final_byte {
+            b'7' => {
+                let screen = self.screen_mut();
+                screen.saved = screen.cursor;
+            }
+            b'8' => self.screen_mut().restore(),
+            b'c' => self.reset(true, handler),
+            b'D' | b'E' => {
+                self.advance(1);
+                if final_byte == b'E' {
+                    self.screen_mut().cursor.x = 0;
+                }
+            }
+            b'M' => {
+                let (top, y) = {
+                    let screen = self.screen_mut();
+                    screen.cursor.wrap = false;
+                    (screen.top, screen.cursor.y)
+                };
+                if y == top {
+                    let bottom = self.screen().bottom;
+                    self.scroll_region(top, bottom, -1);
+                } else {
+                    let screen = self.screen_mut();
+                    screen.cursor.y = screen.cursor.y.saturating_sub(1);
+                }
+            }
+            b'H' => {
+                let x = self.screen().cursor.x;
+                if let Some(tab) = self.tabs.get_mut(x) {
+                    *tab = true;
+                }
+            }
+            b'N' => self.single_shift = Some(2),
+            b'O' => self.single_shift = Some(3),
+            b'=' => self.set_flag(TermMode::APP_KEYPAD, true),
+            b'>' => self.set_flag(TermMode::APP_KEYPAD, false),
+            b'Z' => self.reply("\x1b[?62;22c"),
+            _ => {}
+        }
+    }
+
+    fn csi(&mut self, params: &[u8], final_byte: u8, handler: &mut PasteHandler<'_>) {
+        let mut data = params;
+        let prefix = match data.first() {
+            Some(&byte @ b'<'..=b'?') => {
+                data = &data[1..];
+                byte
+            }
+            _ => 0,
+        };
+        let intermediate = match data.last() {
+            Some(&byte) if byte < b'0' => {
+                data = &data[..data.len() - 1];
+                byte
+            }
+            _ => 0,
+        };
+
+        if final_byte == b'm' && prefix == 0 && intermediate == 0 {
+            attributes::sgr(&mut self.screen_mut().cursor.style, data);
+            return;
+        }
+
+        let mut values = [0usize; 32];
+        let mut len = 0usize;
+        for part in data.split(|&byte| byte == b';') {
+            if len == values.len() {
+                return;
+            }
+            if !part.is_empty() {
+                let Ok(text) = std::str::from_utf8(part) else {
+                    return;
+                };
+                let Ok(value) = text.parse::<u32>() else {
+                    return;
+                };
+                values[len] = value as usize;
+            }
+            len += 1;
+        }
+        let first = values[0];
+        let n = first.max(1);
+        let private = prefix == b'?';
+        let cols = self.screen().grid.cols;
+        let rows = self.screen().grid.rows;
+
+        if intermediate != 0 {
+            if intermediate == b'$' && final_byte == b'p' {
+                let status = match self.get_mode(private, first) {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                let text = format!(
+                    "\x1b[{}{};{}$y",
+                    if private { "?" } else { "" },
+                    first,
+                    status
+                );
+                self.reply(&text);
+            } else if intermediate == b' ' && final_byte == b'q' && first <= 6 {
+                let shape = match first {
+                    0 => self.default_shape,
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Beam,
+                    _ => CursorShape::Block,
+                };
+                let blink = if first == 0 {
+                    self.default_blink
+                } else {
+                    first % 2 == 1
+                };
+                self.set_cursor_shape(shape);
+                self.set_cursor_blink(blink);
+            } else if intermediate == b'!' && final_byte == b'p' {
+                self.reset(false, handler);
+            }
+            return;
+        }
+
+        if final_byte == b'c' {
+            if first != 0 {
+                return;
+            }
+            match prefix {
+                0 => self.reply("\x1b[?62;22c"),
+                b'>' => self.reply("\x1b[>1;100;0c"),
+                _ => {}
+            }
+            return;
+        }
+        if prefix == b'>' && final_byte == b'q' {
+            let text = format!("\x1bP>|xt({})\x1b\\", env!("CARGO_PKG_VERSION"));
+            self.reply(&text);
+            return;
+        }
+        if final_byte == b'u' && prefix != 0 {
+            let flags = (first & 0x1f) as u8;
+            match prefix {
+                b'?' => {
+                    if data.is_empty() {
+                        let current = self.screen().keyboard.current;
+                        let text = format!("\x1b[?{current}u");
+                        self.reply(&text);
+                    }
+                }
+                b'>' => {
+                    if len == 1 {
+                        self.screen_mut().keyboard.push(flags);
+                    }
+                }
+                b'<' => {
+                    if len == 1 {
+                        self.screen_mut().keyboard.pop(n);
+                    }
+                }
+                b'=' if len <= 2 => {
+                    let keyboard = &mut self.screen_mut().keyboard;
+                    match if len == 1 { 1 } else { values[1] } {
+                        1 => keyboard.current = flags,
+                        2 => keyboard.current |= flags,
+                        3 => keyboard.current &= !flags,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if first == 4 && prefix == b'?' && final_byte == b'm' {
+            let text = format!("\x1b[>4;{}m", self.modify_other_keys);
+            self.reply(&text);
+            return;
+        }
+        if first == 4 && prefix == b'>' {
+            if final_byte == b'm' && len <= 2 && values[1] <= 2 {
+                self.modify_other_keys = if len == 1 { 1 } else { values[1] as u8 };
+            }
+            if final_byte == b'n' {
+                self.modify_other_keys = 1;
+            }
+            return;
+        }
+        if prefix != 0 && !private {
+            return;
+        }
+        if final_byte == b'h' || final_byte == b'l' {
+            for &mode in &values[..len] {
+                self.set_mode(private, mode, final_byte == b'h', handler);
+            }
+            return;
+        }
+        if final_byte == b'n' {
+            if first == 5 && !private {
+                self.reply("\x1b[0n");
+            }
+            if first == 6 {
+                let screen = self.screen();
+                let mut row = screen.cursor.y.saturating_add(1);
+                if self.origin {
+                    row = row.saturating_sub(screen.top);
+                }
+                let col = screen.cursor.x.saturating_add(1);
+                let text = format!("\x1b[{}{};{}R", if private { "?" } else { "" }, row, col);
+                self.reply(&text);
+            }
+            if first == 996 && private {
+                let text = format!("\x1b[?997;{}n", if self.light_theme { 2 } else { 1 });
+                self.reply(&text);
+            }
+            return;
+        }
+        if private {
+            return;
+        }
+
+        let (top, bottom, y_min, y_max, cur_x, cur_y, bg) = {
+            let screen = self.screen();
+            let top = if self.origin { screen.top } else { 0 };
+            let bottom = if self.origin { screen.bottom } else { rows };
+            let y_min = if screen.cursor.y >= screen.top {
+                screen.top
+            } else {
+                0
+            };
+            let y_max = if screen.cursor.y < screen.bottom {
+                screen.bottom
+            } else {
+                rows
+            };
+            (
+                top,
+                bottom,
+                y_min,
+                y_max,
+                screen.cursor.x,
+                screen.cursor.y,
+                screen.cursor.style.bg,
+            )
+        };
+        let style = Style {
+            bg,
+            ..Style::default()
+        };
+
+        match final_byte {
+            b'A' | b'F' => {
+                let screen = self.screen_mut();
+                screen.cursor.y = screen.cursor.y.saturating_sub(n).max(y_min);
+            }
+            b'B' | b'e' | b'E' => {
+                let screen = self.screen_mut();
+                screen.cursor.y = screen
+                    .cursor
+                    .y
+                    .saturating_add(n)
+                    .min(y_max.saturating_sub(1));
+            }
+            b'C' | b'a' => {
+                let screen = self.screen_mut();
+                screen.cursor.x = screen
+                    .cursor
+                    .x
+                    .saturating_add(n)
+                    .min(cols.saturating_sub(1));
+            }
+            b'D' => {
+                let screen = self.screen_mut();
+                screen.cursor.x = screen.cursor.x.saturating_sub(n);
+            }
+            b'H' | b'f' => {
+                let y = top
+                    .saturating_add(n)
+                    .saturating_sub(1)
+                    .min(bottom.saturating_sub(1));
+                let x = values[1].saturating_sub(1).min(cols.saturating_sub(1));
+                let screen = self.screen_mut();
+                screen.cursor.x = x;
+                screen.cursor.y = y;
+            }
+            b'G' | b'`' => {
+                let screen = self.screen_mut();
+                screen.cursor.x = n.saturating_sub(1).min(cols.saturating_sub(1));
+            }
+            b'd' => {
+                let screen = self.screen_mut();
+                screen.cursor.y = top
+                    .saturating_add(n)
+                    .saturating_sub(1)
+                    .min(bottom.saturating_sub(1));
+            }
+            b'I' | b'Z' => self.tabulate(final_byte == b'I', n),
+            b'g' => {
+                if first == 0 {
+                    if let Some(tab) = self.tabs.get_mut(cur_x) {
+                        *tab = false;
+                    }
+                } else if first == 3 {
+                    self.tabs.fill(false);
+                }
+            }
+            b'J' => self.erase_display(first),
+            b'K' => {
+                if first <= 2 {
+                    let (from, to) = match first {
+                        0 => (cur_x, cols),
+                        1 => (0, cur_x.saturating_add(1).min(cols)),
+                        _ => (0, cols),
+                    };
+                    self.erase_live_row(cur_y, from, to, style);
+                }
+            }
+            b'X' => {
+                let to = cur_x.saturating_add(n).min(cols);
+                self.erase_live_row(cur_y, cur_x, to, style);
+            }
+            b'@' => {
+                let count = n.min(cols.saturating_sub(cur_x));
+                if count > 0 {
+                    self.screen_mut().grid.insert(cur_y, cur_x, count, style);
+                    self.clear_selection();
+                }
+            }
+            b'P' => {
+                let count = n.min(cols.saturating_sub(cur_x));
+                if count > 0 {
+                    self.screen_mut().grid.delete(cur_y, cur_x, count, style);
+                    self.clear_selection();
+                }
+            }
+            b'L' | b'M' | b'S' | b'T' => {
+                let line_op = final_byte == b'L' || final_byte == b'M';
+                let (region_top, region_bottom) = {
+                    let screen = self.screen();
+                    (screen.top, screen.bottom.min(rows))
+                };
+                if line_op && (cur_y < region_top || cur_y >= region_bottom) {
+                    return;
+                }
+                let start = if line_op { cur_y } else { region_top };
+                let amount = n.min(region_bottom.saturating_sub(start));
+                if amount > 0 {
+                    let delta = if final_byte == b'L' || final_byte == b'T' {
+                        -(amount as i64)
+                    } else {
+                        amount as i64
+                    };
+                    self.scroll_region(start, region_bottom, delta);
+                }
+                if line_op {
+                    self.screen_mut().cursor.x = 0;
+                }
+            }
+            b'r' => {
+                let last = if values[1] == 0 {
+                    rows
+                } else {
+                    values[1].min(rows)
+                };
+                if n >= last {
+                    return;
+                }
+                let origin = self.origin;
+                let screen = self.screen_mut();
+                screen.top = n - 1;
+                screen.bottom = last;
+                screen.cursor.x = 0;
+                screen.cursor.y = if origin { screen.top } else { 0 };
+            }
+            b'b' => {
+                self.rep(n);
+                return;
+            }
+            b's' => {
+                let screen = self.screen_mut();
+                screen.saved = screen.cursor;
+                return;
+            }
+            b'u' => {
+                self.screen_mut().restore();
+                return;
+            }
+            b't' => {
+                self.window_op(first);
+                return;
+            }
+            _ => return,
+        }
+        if final_byte == b'E' || final_byte == b'F' {
+            self.screen_mut().cursor.x = 0;
+        }
+        self.screen_mut().cursor.wrap = false;
+    }
+
+    fn erase_display(&mut self, mode: usize) {
+        if mode == 3 {
+            let size = self.size;
+            let screen = self.screen_mut();
+            screen.grid.clear_history();
+            let rows = screen.grid.rows;
+            screen.graphics.scroll(0, rows, 0, true, 0, size);
+            self.clear_selection();
+            return;
+        }
+        if mode > 2 {
+            return;
+        }
+        if mode == 2 {
+            let size = self.size;
+            self.screen_mut().graphics.clear_visible(size);
+        }
+        let (cols, rows, cur_x, cur_y, bg) = {
+            let screen = self.screen();
+            (
+                screen.grid.cols,
+                screen.grid.rows,
+                screen.cursor.x,
+                screen.cursor.y,
+                screen.cursor.style.bg,
+            )
+        };
+        let style = Style {
+            bg,
+            ..Style::default()
+        };
+        match mode {
+            0 => {
+                self.erase_live_row(cur_y, cur_x, cols, style);
+                for y in cur_y.saturating_add(1)..rows {
+                    self.erase_live_row(y, 0, cols, style);
+                }
+            }
+            1 => {
+                self.erase_live_row(cur_y, 0, cur_x.saturating_add(1), style);
+                for y in 0..cur_y {
+                    self.erase_live_row(y, 0, cols, style);
+                }
+            }
+            _ => {
+                for y in 0..rows {
+                    self.erase_live_row(y, 0, cols, style);
+                }
+            }
+        }
+        self.clear_selection();
+    }
+
+    fn erase_live_row(&mut self, y: usize, from: usize, to: usize, style: Style) {
+        self.screen_mut().grid.erase(y, from, to, style);
+        self.clear_selection();
+    }
+
+    fn rep(&mut self, n: usize) {
+        let Some(ch) = self.last_printed else {
+            return;
+        };
+        let cols = self.screen().grid.cols;
+        let rows = self.screen().grid.rows;
+        let mut left = n.min(cols.saturating_mul(rows));
+        while left > 0 {
+            self.print_char(ch);
+            left -= 1;
+        }
+    }
+
+    fn window_op(&mut self, first: usize) {
+        let rows = self.screen().grid.rows;
+        let cols = self.screen().grid.cols;
+        let cell_height = usize::from(self.size.cell_height);
+        let cell_width = usize::from(self.size.cell_width);
+        match first {
+            11 => self.reply("\x1b[1t"),
+            13 => self.reply("\x1b[3;0;0t"),
+            14 | 15 => {
+                let text = format!(
+                    "\x1b[{};{};{}t",
+                    first - 10,
+                    rows * cell_height,
+                    cols * cell_width
+                );
+                self.reply(&text);
+            }
+            16 => {
+                let text = format!("\x1b[6;{};{}t", cell_height, cell_width);
+                self.reply(&text);
+            }
+            18 | 19 => {
+                let text = format!("\x1b[{};{};{}t", first - 10, rows, cols);
+                self.reply(&text);
+            }
+            _ => {}
+        }
+    }
+
+    fn report_size_reply(&mut self) {
+        let rows = self.screen().grid.rows;
+        let cols = self.screen().grid.cols;
+        let cell_height = usize::from(self.size.cell_height);
+        let cell_width = usize::from(self.size.cell_width);
+        let text = format!(
+            "\x1b[48;{};{};{};{}t",
+            rows,
+            cols,
+            rows * cell_height,
+            cols * cell_width
+        );
+        self.reply(&text);
+    }
+
+    fn set_flag(&mut self, flag: TermMode, enabled: bool) {
+        if enabled {
+            self.mode.insert(flag);
+        } else {
+            self.mode.remove(flag);
+        }
+    }
+
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        self.cursor_shape = shape;
+        if self.using_alt() {
+            self.alt_shape = shape;
+        } else {
+            self.normal_shape = shape;
+        }
+    }
+
+    fn set_cursor_blink(&mut self, blink: bool) {
+        self.cursor_blink = blink;
+        if self.using_alt() {
+            self.alt_blink = blink;
+        } else {
+            self.normal_blink = blink;
+        }
+    }
+
+    fn set_mouse_mode(&mut self, flag: TermMode, enabled: bool) {
+        self.mode.remove(TermMode::MOUSE_MODE);
+        if enabled {
+            self.mode.insert(flag);
+        }
+    }
+
+    fn set_alt_screen(&mut self, mode: usize, enabled: bool) {
+        if self.using_alt() == enabled {
+            return;
+        }
+        self.normal.grid.scroll_view(i32::MIN);
+        self.alternate.grid.scroll_view(i32::MIN);
+        self.set_flag(TermMode::ALT_SCREEN, enabled);
+        self.clear_selection();
+        if mode != 47 {
+            let visible = self.normal.cursor_visible;
+            self.alternate.reset(visible);
+            self.alt_shape = self.normal_shape;
+            self.alt_blink = self.normal_blink;
+        }
+        self.cursor_shape = if enabled {
+            self.alt_shape
+        } else {
+            self.normal_shape
+        };
+        self.cursor_blink = if enabled {
+            self.alt_blink
+        } else {
+            self.normal_blink
+        };
+    }
+
+    fn set_mode(
+        &mut self,
+        private: bool,
+        mode: usize,
+        enabled: bool,
+        handler: &mut PasteHandler<'_>,
+    ) {
+        if !private {
+            match mode {
+                4 => self.insert = enabled,
+                20 => self.set_flag(TermMode::LINE_FEED_NEW_LINE, enabled),
+                _ => {}
+            }
+            return;
+        }
+        match mode {
+            1 => self.set_flag(TermMode::APP_CURSOR, enabled),
+            5 => self.reverse = enabled,
+            6 => {
+                self.origin = enabled;
+                let screen = self.screen_mut();
+                screen.cursor.x = 0;
+                screen.cursor.y = if enabled { screen.top } else { 0 };
+                screen.cursor.wrap = false;
+            }
+            7 => {
+                self.wrap = enabled;
+                if !enabled {
+                    self.screen_mut().cursor.wrap = false;
+                }
+            }
+            12 => self.set_cursor_blink(enabled),
+            25 => self.screen_mut().cursor_visible = enabled,
+            45 => self.reverse_wrap = enabled,
+            47 | 1047 | 1049 => self.set_alt_screen(mode, enabled),
+            66 => self.set_flag(TermMode::APP_KEYPAD, enabled),
+            1000 => self.set_mouse_mode(TermMode::MOUSE_REPORT_CLICK, enabled),
+            1002 => self.set_mouse_mode(TermMode::MOUSE_DRAG, enabled),
+            1003 => self.set_mouse_mode(TermMode::MOUSE_MOTION, enabled),
+            1004 => self.set_flag(TermMode::FOCUS_IN_OUT, enabled),
+            1005 => self.set_flag(TermMode::UTF8_MOUSE, enabled),
+            1006 => self.set_flag(TermMode::SGR_MOUSE, enabled),
+            1007 => self.set_flag(TermMode::ALTERNATE_SCROLL, enabled),
+            1048 => {
+                let screen = self.screen_mut();
+                if enabled {
+                    screen.saved = screen.cursor;
+                } else {
+                    screen.restore();
+                }
+            }
+            2004 => self.set_flag(TermMode::BRACKETED_PASTE, enabled),
+            2048 => {
+                self.report_size = enabled;
+                if enabled {
+                    self.report_size_reply();
+                }
+            }
+            5522 => {
+                self.paste_events = enabled;
+                if !enabled {
+                    handler(None, false, &mut self.replies);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn get_mode(&self, private: bool, mode: usize) -> Option<bool> {
+        if !private {
+            return match mode {
+                4 => Some(self.insert),
+                20 => Some(self.mode.contains(TermMode::LINE_FEED_NEW_LINE)),
+                _ => None,
+            };
+        }
+        match mode {
+            1 => Some(self.mode.contains(TermMode::APP_CURSOR)),
+            5 => Some(self.reverse),
+            6 => Some(self.origin),
+            7 => Some(self.wrap),
+            12 => Some(self.cursor_blink),
+            25 => Some(self.screen().cursor_visible),
+            45 => Some(self.reverse_wrap),
+            47 | 1047 | 1049 => Some(self.using_alt()),
+            66 => Some(self.mode.contains(TermMode::APP_KEYPAD)),
+            1000 => Some(self.mode.contains(TermMode::MOUSE_REPORT_CLICK)),
+            1002 => Some(self.mode.contains(TermMode::MOUSE_DRAG)),
+            1003 => Some(self.mode.contains(TermMode::MOUSE_MOTION)),
+            1004 => Some(self.mode.contains(TermMode::FOCUS_IN_OUT)),
+            1005 => Some(self.mode.contains(TermMode::UTF8_MOUSE)),
+            1006 => Some(self.mode.contains(TermMode::SGR_MOUSE)),
+            1007 => Some(self.mode.contains(TermMode::ALTERNATE_SCROLL)),
+            2004 => Some(self.mode.contains(TermMode::BRACKETED_PASTE)),
+            2048 => Some(self.report_size),
+            5522 => Some(self.paste_events),
+            _ => None,
+        }
+    }
+
+    fn osc(&mut self, data: &[u8], handler: &mut PasteHandler<'_>) {
+        if let Some(payload) = osc_5522_payload(data) {
+            handler(Some(payload), self.paste_events, &mut self.replies);
+            return;
+        }
+        let indexed = matches!(osc_op(data), Some(4) | Some(104));
+        let before = indexed.then_some(self.colors);
+        attributes::osc(
+            data,
+            &mut self.colors,
+            &mut self.title,
+            &mut self.replies,
+            &self.defaults,
+        );
+        if before.is_some_and(|before| before != self.colors) {
+            self.normal.graphics.recolor(&self.colors);
+            self.alternate.graphics.recolor(&self.colors);
+        }
+    }
+
+    fn graphics_apc(&mut self, apc: &[u8]) {
+        let (cursor_x, cursor_y, cols) = {
+            let screen = self.screen();
+            (screen.cursor.x, screen.cursor.y, screen.grid.cols)
+        };
+        let size = self.size;
+        let movement = {
+            let using_alt = self.using_alt();
+            let colors = &self.colors;
+            let replies = &mut self.replies;
+            let screen = if using_alt {
+                &mut self.alternate
+            } else {
+                &mut self.normal
+            };
+            screen
+                .graphics
+                .execute(apc, (cursor_x, cursor_y), size, colors, replies)
+        };
+        if let Some((cols_moved, rows_moved)) = movement {
+            let right = cursor_x.saturating_add(cols_moved);
+            let wrap = right >= cols;
+            self.advance(rows_moved.saturating_sub(1) + usize::from(wrap));
+            self.screen_mut().cursor.x = if wrap { 0 } else { right };
+        }
+    }
+
+    fn request_status(&mut self, request: &[u8]) {
+        if request == b" q" {
+            let mode = caret_mode(self.cursor_shape, self.cursor_blink);
+            let text = format!("\x1bP1$r{mode} q\x1b\\");
+            self.reply(&text);
+        } else if request == b"r" {
+            let screen = self.screen();
+            let text = format!("\x1bP1$r{};{}r\x1b\\", screen.top + 1, screen.bottom);
+            self.reply(&text);
+        } else {
+            self.reply("\x1bP0$r\x1b\\");
+        }
+    }
+}
+
+fn cell_width(ch: char) -> u8 {
+    let cp = ch as u32;
+    if cp < 0x80 || ch == PLACEHOLDER || cp == 0xad {
+        return 1;
+    }
+    match ch.width() {
+        Some(width) => width.min(2) as u8,
+        None => 0,
+    }
+}
+
+fn caret_mode(shape: CursorShape, blink: bool) -> u8 {
+    let steady = match shape {
+        CursorShape::Block | CursorShape::Hollow => 2,
+        CursorShape::Underline => 4,
+        CursorShape::Beam => 6,
+    };
+    steady - u8::from(blink)
+}
+
+fn osc_5522_payload(data: &[u8]) -> Option<&[u8]> {
+    if data == b"5522" {
+        return Some(&[]);
+    }
+    data.strip_prefix(b"5522;")
+}
+
+fn osc_op(data: &[u8]) -> Option<u16> {
+    let end = data
+        .iter()
+        .position(|&byte| byte == b';')
+        .unwrap_or(data.len());
+    let bytes = &data[..end];
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    u16::try_from(value).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Color;
+
+    fn window(cols: u16, rows: u16) -> WindowSize {
+        WindowSize {
+            num_cols: cols,
+            num_lines: rows,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+
+    fn terminal(cols: u16, rows: u16) -> Terminal {
+        Terminal::new(window(cols, rows))
+    }
+
+    /// Visible row text without trailing default blank cells.
+    fn line(term: &Terminal, y: usize) -> String {
+        let row = term.row(y);
+        let mut end = row.cells.len();
+        while end > 0 {
+            let cell = &row.cells[end - 1];
+            if cell.width == 1
+                && cell.ch == ' '
+                && cell.extra.is_empty()
+                && cell.style == Style::default()
+            {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut out = String::new();
+        for cell in &row.cells[..end] {
+            if cell.width == 0 {
+                continue;
+            }
+            out.push(cell.ch);
+            out.push_str(&cell.extra);
+        }
+        out
+    }
+
+    fn replies(term: &mut Terminal) -> String {
+        String::from_utf8(term.take_replies()).expect("replies are UTF-8")
+    }
+
+    #[test]
+    fn split_pty_chunks_wrap_wide_and_reply() {
+        let mut term = terminal(4, 3);
+        for byte in "ab中\u{301}D\r\nE".as_bytes() {
+            term.feed(std::slice::from_ref(byte));
+        }
+        assert_eq!(line(&term, 0), "ab中\u{301}");
+        assert!(term.row(0).wrapped);
+        assert_eq!(term.row(0).cells[2].width, 2);
+        assert_eq!(term.row(0).cells[3].width, 0);
+        assert_eq!(term.row(0).cells[2].extra, "\u{301}");
+        assert_eq!(line(&term, 1), "D");
+        assert_eq!(line(&term, 2), "E");
+        assert_eq!(term.cursor(), Some((1, 2)));
+
+        term.feed(b"\x1b[6");
+        assert!(term.take_replies().is_empty());
+        term.feed(b"n");
+        assert_eq!(replies(&mut term), "\x1b[3;2R");
+        assert!(term.take_replies().is_empty());
+
+        for byte in b"\x1b[c\x1b[>c\x1b[=c\x1b[5n" {
+            term.feed(std::slice::from_ref(byte));
+        }
+        assert_eq!(replies(&mut term), "\x1b[?62;22c\x1b[>1;100;0c\x1b[0n");
+    }
+
+    #[test]
+    fn chunk_boundaries_do_not_change_terminal_state() {
+        let stream = b"\x1b[?2004h\x1b[1;31mhello \xe4\xb8\xad\xcc\x81\x1b[0m\r\n\x1b[2;3H\x1b[?25lworld\x1b]0;title\x1b\\\x1b[6n\x1b[?25h";
+        let mut whole = terminal(12, 3);
+        whole.feed(stream);
+        let mut split1 = terminal(12, 3);
+        for byte in stream {
+            split1.feed(std::slice::from_ref(byte));
+        }
+        let mut split3 = terminal(12, 3);
+        for chunk in stream.chunks(3) {
+            split3.feed(chunk);
+        }
+        let whole_replies = whole.take_replies();
+        for other in [&mut split1, &mut split3] {
+            for y in 0..3 {
+                assert_eq!(whole.row(y), other.row(y));
+            }
+            assert_eq!(whole.cursor(), other.cursor());
+            assert_eq!(whole.mode, other.mode);
+            assert_eq!(whole.title, other.title);
+            assert_eq!(whole.colors, other.colors);
+            assert_eq!(whole_replies, other.take_replies());
+        }
+        assert_eq!(line(&whole, 0), "hello 中\u{301}");
+        assert_eq!(line(&whole, 1), "  world");
+        assert_eq!(whole.title.as_deref(), Some("title"));
+        assert_eq!(whole.cursor(), Some((7, 1)));
+        assert_eq!(whole.row(0).cells[0].style.fg, Color::Indexed(1));
+        assert!(whole.row(0).cells[0].style.bold);
+    }
+
+    #[test]
+    fn autowrap_wide_edges_and_wrap_mode() {
+        let mut term = terminal(3, 3);
+        term.feed(b"abcd");
+        assert_eq!(line(&term, 0), "abc");
+        assert!(term.row(0).wrapped);
+        assert_eq!(line(&term, 1), "d");
+        assert_eq!(term.cursor(), Some((1, 1)));
+
+        term.feed(b"\x1b[?7l\x1b[Habcdef");
+        assert_eq!(line(&term, 0), "abf");
+        assert_eq!(term.cursor(), Some((2, 0)));
+
+        term.feed("\x1b[?7h\x1b[Hx中".as_bytes());
+        assert_eq!(line(&term, 0), "x中");
+        assert_eq!(term.cursor(), Some((2, 0)));
+        term.feed("\x1b[1;3H界".as_bytes());
+        assert!(term.row(0).wrapped);
+        assert_eq!(line(&term, 1), "界");
+        assert_eq!(term.cursor(), Some((2, 1)));
+
+        let mut narrow = terminal(1, 2);
+        narrow.feed("中a".as_bytes());
+        assert_eq!(line(&narrow, 0), "中");
+        assert_eq!(line(&narrow, 1), "a");
+        assert_eq!(narrow.cursor(), Some((0, 1)));
+    }
+
+    #[test]
+    fn cursor_editing_erase_and_tabs() {
+        let mut term = terminal(6, 3);
+        term.feed(b"abcdef\r\n123456\r\nghijkl\x1b[H");
+        assert_eq!(term.cursor(), Some((0, 0)));
+        term.feed(b"\x1b[2C\x1b[2@");
+        assert_eq!(line(&term, 0), "ab  cd");
+        term.feed(b"\x1b[2P");
+        assert_eq!(line(&term, 0), "abcd");
+        term.feed(b"\x1b[2X");
+        assert_eq!(line(&term, 0), "ab");
+        term.feed(b"\x1b[2G\x1b[0K");
+        assert_eq!(line(&term, 0), "a");
+        term.feed(b"\x1b[2K");
+        assert_eq!(line(&term, 0), "");
+        term.feed(b"\x1b[2J");
+        assert_eq!(line(&term, 1), "");
+        assert_eq!(line(&term, 2), "");
+        term.feed(b"\x1b[41m\x1b[2K");
+        assert_eq!(term.row(0).cells[0].style.bg, Color::Indexed(1));
+        assert_eq!(term.row(0).cells[5].style.bg, Color::Indexed(1));
+
+        let mut moves = terminal(10, 5);
+        moves.feed(b"\x1b[3;4H");
+        assert_eq!(moves.cursor(), Some((3, 2)));
+        moves.feed(b"\x1b[2A");
+        assert_eq!(moves.cursor(), Some((3, 0)));
+        moves.feed(b"\x1b[5B");
+        assert_eq!(moves.cursor(), Some((3, 4)));
+        moves.feed(b"\x1b[2D");
+        assert_eq!(moves.cursor(), Some((1, 4)));
+        moves.feed(b"\x1b[9C");
+        assert_eq!(moves.cursor(), Some((9, 4)));
+        moves.feed(b"\x1b[1;1H\x1b[3G\x1b[4d");
+        assert_eq!(moves.cursor(), Some((2, 3)));
+        moves.feed(b"\x1b[F");
+        assert_eq!(moves.cursor(), Some((0, 2)));
+        moves.feed(b"\x1b[E");
+        assert_eq!(moves.cursor(), Some((0, 3)));
+
+        let mut tabs = terminal(20, 2);
+        tabs.feed(b"\t\t\t");
+        assert_eq!(tabs.cursor(), Some((19, 0)));
+        tabs.feed(b"\x1b[5G\x1bH\r\t");
+        assert_eq!(tabs.cursor(), Some((4, 0)));
+        tabs.feed(b"\x1b[3g\r\t");
+        assert_eq!(tabs.cursor(), Some((19, 0)));
+    }
+
+    #[test]
+    fn scroll_region_origin_and_line_operations() {
+        let mut term = terminal(5, 5);
+        term.feed(b"0\r\n1\r\n2\r\n3\r\n4");
+        term.feed(b"\x1b[2;4r\x1b[2;1HX\n\n\n");
+        for (y, expected) in ["0", "2", "3", "", "4"].iter().enumerate() {
+            assert_eq!(line(&term, y), *expected, "row {y}");
+        }
+        assert_eq!(term.cursor(), Some((1, 3)));
+
+        term.feed(b"\x1b[2;1H\x1bM");
+        for (y, expected) in ["0", "", "2", "3", "4"].iter().enumerate() {
+            assert_eq!(line(&term, y), *expected, "row {y}");
+        }
+        term.feed(b"\x1b[2S");
+        for (y, expected) in ["0", "3", "", "", "4"].iter().enumerate() {
+            assert_eq!(line(&term, y), *expected, "row {y}");
+        }
+        term.feed(b"\x1b[1T");
+        for (y, expected) in ["0", "", "3", "", "4"].iter().enumerate() {
+            assert_eq!(line(&term, y), *expected, "row {y}");
+        }
+        term.feed(b"\x1b[3;1H\x1b[L");
+        assert_eq!(line(&term, 2), "");
+        assert_eq!(line(&term, 3), "3");
+        term.feed(b"\x1b[M");
+        assert_eq!(line(&term, 2), "3");
+        assert_eq!(line(&term, 3), "");
+
+        // Line operations outside the scrolling region are ignored.
+        term.feed(b"\x1b[1;1H\x1b[4G\x1b[L");
+        assert_eq!(term.cursor(), Some((3, 0)));
+        assert_eq!(line(&term, 2), "3");
+
+        term.feed(b"\x1b[r");
+        term.feed(b"\x1b[2;4r\x1b[?6h");
+        assert_eq!(term.cursor(), Some((0, 1)));
+        term.feed(b"\x1b[1;1H\x1b[6n");
+        assert_eq!(replies(&mut term), "\x1b[1;1R");
+        term.feed(b"\x1b[?6l");
+        assert_eq!(term.cursor(), Some((0, 0)));
+    }
+
+    #[test]
+    fn alt_screen_cursor_shape_and_soft_reset() {
+        let mut term = terminal(10, 3);
+        term.feed(b"\x1b[4 qshell");
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.cursor(), Some((5, 0)));
+
+        term.feed(b"\x1b[?1049h");
+        assert!(term.mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.cursor(), Some((0, 0)));
+        assert_eq!(line(&term, 0), "");
+        term.feed(b"nvim\x1b[2 q\x1b[?25l");
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.cursor(), None);
+        assert_eq!(line(&term, 0), "nvim");
+
+        term.feed(b"\x1b[?1049l");
+        assert!(!term.mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.cursor(), Some((5, 0)));
+        assert_eq!(line(&term, 0), "shell");
+
+        term.feed(b"\x1b[?1049h");
+        assert_eq!(line(&term, 0), "");
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.cursor(), Some((0, 0)));
+        term.feed(b"\x1b[?1049l");
+
+        term.feed(b"\x1b[?1048h\x1b[1;1H\x1b[?1048l");
+        assert_eq!(term.cursor(), Some((5, 0)));
+
+        term.feed(b"\x1b[?47h");
+        assert_eq!(line(&term, 0), "");
+        term.feed(b"alt");
+        assert_eq!(term.cursor(), Some((3, 0)));
+        term.feed(b"\x1b[?47l");
+        assert_eq!(line(&term, 0), "shell");
+        assert_eq!(term.cursor(), Some((5, 0)));
+        term.feed(b"\x1b[?47h");
+        assert_eq!(line(&term, 0), "alt");
+        assert_eq!(term.cursor(), Some((3, 0)));
+        term.feed(b"\x1b[?47l");
+
+        term.feed(b"\x1b[4 q\x1b[?1049h\x1b[?2004h\x1b[?1h\x1b[2 q\x1b[!p");
+        assert!(term.mode.contains(TermMode::ALT_SCREEN));
+        assert!(!term.mode.contains(TermMode::BRACKETED_PASTE));
+        assert!(!term.mode.contains(TermMode::APP_CURSOR));
+        assert!(term.mode.contains(TermMode::ALTERNATE_SCROLL));
+        assert_eq!(term.cursor_shape, CursorShape::Beam);
+        assert!(term.cursor_blink);
+        term.feed(b"soft");
+        assert_eq!(line(&term, 0), "soft");
+        term.feed(b"\x1b[?1049l");
+        assert!(!term.mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(!term.cursor_blink);
+        assert_eq!(line(&term, 0), "shell");
+
+        term.feed(b"\x1b[?1049h\x1b[?2004h\x1bc");
+        assert_eq!(term.mode, TermMode::default());
+        assert_eq!(term.cursor_shape, CursorShape::Beam);
+        assert!(term.cursor_blink);
+        assert_eq!(term.title, None);
+        assert_eq!(line(&term, 0), "");
+        assert_eq!(term.cursor(), Some((0, 0)));
+    }
+
+    #[test]
+    fn modes_decrqm_and_removed_capabilities() {
+        let mut term = terminal(10, 3);
+        assert_eq!(term.mode, TermMode::ALTERNATE_SCROLL);
+
+        term.feed(b"\x1b[?2004$p");
+        assert_eq!(replies(&mut term), "\x1b[?2004;2$y");
+        term.feed(b"\x1b[?2004h\x1b[?2004$p");
+        assert_eq!(replies(&mut term), "\x1b[?2004;1$y");
+        assert!(term.mode.contains(TermMode::BRACKETED_PASTE));
+        term.feed(b"\x1b[?2004l\x1b[?2004$p");
+        assert_eq!(replies(&mut term), "\x1b[?2004;2$y");
+
+        for removed in [1015u32, 1016, 2026] {
+            let query = format!("\x1b[?{removed}$p");
+            term.feed(query.as_bytes());
+            assert_eq!(replies(&mut term), format!("\x1b[?{removed};0$y"));
+        }
+        term.feed(b"\x1b[?2026h");
+        assert_eq!(term.mode, TermMode::ALTERNATE_SCROLL);
+
+        term.feed(b"\x1b[?5522$p");
+        assert_eq!(replies(&mut term), "\x1b[?5522;2$y");
+        term.feed(b"\x1b[?2004;5522h\x1b[?5522$p");
+        assert_eq!(replies(&mut term), "\x1b[?5522;1$y");
+        assert!(term.mode.contains(TermMode::BRACKETED_PASTE));
+        assert!(term.paste_events);
+        term.feed(b"\x1b[?5522l\x1b[?5522$p\x1b[?2004l");
+        assert_eq!(replies(&mut term), "\x1b[?5522;2$y");
+        assert!(!term.paste_events);
+        term.feed(b"\x1b[?12$p");
+        assert_eq!(replies(&mut term), "\x1b[?12;1$y");
+        term.feed(b"\x1b[?12l\x1b[?12$p\x1b[?12h");
+        assert_eq!(replies(&mut term), "\x1b[?12;2$y");
+        assert!(term.cursor_blink);
+
+        term.feed(b"\x1b[?1000h");
+        assert_eq!(
+            term.mode & TermMode::MOUSE_MODE,
+            TermMode::MOUSE_REPORT_CLICK
+        );
+        term.feed(b"\x1b[?1002h\x1b[?1000$p\x1b[?1002$p");
+        assert_eq!(term.mode & TermMode::MOUSE_MODE, TermMode::MOUSE_DRAG);
+        assert_eq!(replies(&mut term), "\x1b[?1000;2$y\x1b[?1002;1$y");
+        term.feed(b"\x1b[?1003h\x1b[?1003l");
+        assert!(!term.mode.intersects(TermMode::MOUSE_MODE));
+
+        term.feed(b"\x1b[?1005h\x1b[?1006h\x1b[?1005$p\x1b[?1006$p");
+        assert!(term.mode.contains(TermMode::UTF8_MOUSE));
+        assert!(term.mode.contains(TermMode::SGR_MOUSE));
+        assert_eq!(replies(&mut term), "\x1b[?1005;1$y\x1b[?1006;1$y");
+        term.feed(b"\x1b[?1005l\x1b[?1006l");
+
+        term.feed(b"\x1b[?1004h\x1b[?1h\x1b[?25l\x1b[?25$p");
+        assert!(term.mode.contains(TermMode::FOCUS_IN_OUT));
+        assert!(term.mode.contains(TermMode::APP_CURSOR));
+        assert_eq!(term.cursor(), None);
+        assert_eq!(replies(&mut term), "\x1b[?25;2$y");
+        term.feed(b"\x1b[?25h");
+        assert_eq!(term.cursor(), Some((0, 0)));
+
+        term.feed(b"\x1b=\x1b[?66$p");
+        assert!(term.mode.contains(TermMode::APP_KEYPAD));
+        assert_eq!(replies(&mut term), "\x1b[?66;1$y");
+        term.feed(b"\x1b>");
+        assert!(!term.mode.contains(TermMode::APP_KEYPAD));
+
+        term.feed(b"\x1b[?5h\x1b[?5$p\x1b[?5l");
+        assert_eq!(replies(&mut term), "\x1b[?5;1$y");
+        assert!(!term.reverse);
+
+        term.feed(b"\x1b[?45h\x1b[abc\r\nx\r\x08");
+        assert_eq!(term.cursor(), Some((9, 0)));
+        term.feed(b"\x1b[?45l");
+
+        term.feed(b"\x1b[4h\x1b[4$p\x1b[4l\x1b[4$p");
+        assert_eq!(replies(&mut term), "\x1b[4;1$y\x1b[4;2$y");
+        term.feed(b"\x1b[?999$p\x1b[999$p");
+        assert_eq!(replies(&mut term), "\x1b[?999;0$y\x1b[999;0$y");
+
+        let mut lnm = terminal(5, 2);
+        lnm.feed(b"\x1b[20h\x1b[20$p");
+        assert!(lnm.mode.contains(TermMode::LINE_FEED_NEW_LINE));
+        assert_eq!(replies(&mut lnm), "\x1b[20;1$y");
+        lnm.feed(b"a\nb");
+        assert_eq!(line(&lnm, 0), "a");
+        assert_eq!(line(&lnm, 1), "b");
+    }
+
+    #[test]
+    fn colors_title_sgr_and_osc_replies() {
+        let mut term = terminal(8, 2);
+        assert_eq!(term.title, None);
+        assert_eq!(term.colors, [None; 259]);
+
+        term.feed(b"\x1b]0;hello\x07");
+        assert_eq!(term.title.as_deref(), Some("hello"));
+        term.feed(b"\x1b]2;world\x1b\\");
+        assert_eq!(term.title.as_deref(), Some("world"));
+        term.feed(b"\x1b]0;\x1b\\");
+        assert_eq!(term.title.as_deref(), Some(""));
+
+        term.feed(b"\x1b[1;31mX\x1b[0mY\x1b[38;2;1;2;3mZ");
+        assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(1));
+        assert!(term.row(0).cells[0].style.bold);
+        assert_eq!(term.row(0).cells[1].style, Style::default());
+        assert_eq!(term.row(0).cells[2].style.fg, Color::Rgb(1, 2, 3));
+        term.feed(b"\x1b[5;58;5;42mB\x1b[0m");
+        assert!(term.row(0).cells[3].style.blink);
+        assert_eq!(
+            term.row(0).cells[3].style.underline_color,
+            Color::Indexed(42)
+        );
+
+        term.feed(b"\x1b]10;#123456\x1b\\\x1b]11;#abcdef\x1b\\");
+        assert_eq!(term.colors[256], Some(0x123456));
+        assert_eq!(term.colors[257], Some(0xabcdef));
+        term.feed(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b]10;rgb:1212/3434/5656\x1b\\\x1b]11;rgb:abab/cdcd/efef\x1b\\"
+        );
+        term.feed(b"\x1b]4;1;#ff0000\x1b\\\x1b]4;1;?\x1b\\");
+        assert_eq!(term.colors[1], Some(0xff0000));
+        assert_eq!(replies(&mut term), "\x1b]4;1;rgb:ffff/0000/0000\x1b\\");
+        term.feed(b"\x1b]104;1\x1b\\");
+        assert_eq!(term.colors[1], None);
+
+        term.feed(b"\x1bc");
+        assert_eq!(term.title, None);
+        assert_eq!(term.colors, [None; 259]);
+    }
+
+    #[test]
+    fn selection_text_wraps_wide_and_clears() {
+        let mut term = terminal(4, 3);
+        term.feed("ab中\u{301}D\r\nE".as_bytes());
+        term.start_selection(1, 2);
+        term.update_selection(3, 0);
+        assert!(term.selected(3, 0));
+        assert!(!term.selected(2, 0));
+        assert!(term.selected(0, 1));
+        assert!(term.selected(1, 2));
+        assert!(!term.selected(2, 2));
+        assert_eq!(term.selection_text().as_deref(), Some("中\u{301}D\nE"));
+
+        term.start_selection(3, 0);
+        term.update_selection(1, 2);
+        assert_eq!(term.selection_text().as_deref(), Some("中\u{301}D\nE"));
+        term.clear_selection();
+        assert_eq!(term.selection_text(), None);
+        assert!(!term.selected(0, 0));
+
+        let mut wide = terminal(5, 2);
+        wide.feed("a中b".as_bytes());
+        wide.start_selection(2, 0);
+        wide.update_selection(2, 0);
+        assert_eq!(wide.selection_text().as_deref(), Some("中"));
+        wide.start_selection(1, 0);
+        wide.update_selection(1, 0);
+        assert_eq!(wide.selection_text().as_deref(), Some("中"));
+        wide.start_selection(3, 0);
+        wide.update_selection(3, 0);
+        assert_eq!(wide.selection_text().as_deref(), Some("b"));
+
+        let mut trim = terminal(8, 2);
+        trim.feed(b"  hi  \r\ncd");
+        trim.start_selection(0, 0);
+        trim.update_selection(5, 0);
+        assert_eq!(trim.selection_text().as_deref(), Some("  hi"));
+        trim.start_selection(4, 0);
+        trim.update_selection(5, 0);
+        assert_eq!(trim.selection_text().as_deref(), Some(""));
+        trim.start_selection(0, 0);
+        trim.update_selection(1, 1);
+        assert_eq!(trim.selection_text().as_deref(), Some("  hi\ncd"));
+
+        let mut wrapped = terminal(4, 3);
+        wrapped.feed(b"abcdef");
+        wrapped.start_selection(0, 0);
+        wrapped.update_selection(1, 1);
+        assert_eq!(wrapped.selection_text().as_deref(), Some("abcdef"));
+
+        let mut clearing = terminal(5, 2);
+        clearing.feed(b"hello");
+        clearing.start_selection(0, 0);
+        clearing.update_selection(2, 0);
+        clearing.feed(b"\x1b[2;2H");
+        assert!(clearing.selection_text().is_some());
+        clearing.feed(b"\x1b[6n");
+        assert!(clearing.selection_text().is_some());
+        clearing.feed(b"x");
+        assert_eq!(clearing.selection_text(), None);
+
+        clearing.start_selection(0, 0);
+        clearing.update_selection(2, 0);
+        clearing.resize(window(6, 2));
+        assert_eq!(clearing.selection_text(), None);
+
+        clearing.start_selection(0, 0);
+        clearing.update_selection(2, 0);
+        clearing.feed(b"\x1b[?1049h");
+        assert_eq!(clearing.selection_text(), None);
+
+        clearing.feed(b"\x1b[?1049l");
+        clearing.start_selection(99, 99);
+        clearing.update_selection(0, 0);
+        assert_eq!(clearing.cursor(), Some((2, 1)));
+        assert!(clearing.selection_text().is_some());
+    }
+
+    #[test]
+    fn resize_reflow_tabs_and_size_queries() {
+        let mut term = terminal(5, 3);
+        term.feed(b"abcdefgh");
+        assert_eq!(line(&term, 0), "abcde");
+        assert!(term.row(0).wrapped);
+        assert_eq!(line(&term, 1), "fgh");
+        term.resize(window(10, 3));
+        assert_eq!(line(&term, 0), "abcdefgh");
+        assert_eq!(line(&term, 1), "");
+        assert_eq!(term.cursor(), Some((8, 0)));
+        assert!(!term.row(0).wrapped);
+
+        let mut report = terminal(5, 3);
+        report.feed(b"\x1b[?2048h");
+        assert_eq!(replies(&mut report), "\x1b[48;3;5;48;40t");
+        report.resize(window(10, 4));
+        assert_eq!(replies(&mut report), "\x1b[48;4;10;64;80t");
+        report.feed(b"\x1b[14t\x1b[15t\x1b[16t\x1b[18t\x1b[19t\x1b[11t\x1b[13t");
+        assert_eq!(
+            replies(&mut report),
+            "\x1b[4;64;80t\x1b[5;64;80t\x1b[6;16;8t\x1b[8;4;10t\x1b[9;4;10t\x1b[1t\x1b[3;0;0t"
+        );
+
+        let mut tabs = terminal(20, 2);
+        tabs.resize(window(10, 2));
+        tabs.feed(b"\r\t");
+        assert_eq!(tabs.cursor(), Some((8, 0)));
+        tabs.resize(window(20, 2));
+        tabs.feed(b"\r\t\t");
+        assert_eq!(tabs.cursor(), Some((16, 0)));
+    }
+
+    #[test]
+    fn scrollback_view_cursor_and_erase_history() {
+        let mut term = terminal(5, 2);
+        term.feed(b"0\r\n1\r\n2\r\n3");
+        assert_eq!(line(&term, 0), "2");
+        assert_eq!(line(&term, 1), "3");
+        term.scroll(1);
+        assert_eq!(line(&term, 0), "1");
+        assert_eq!(line(&term, 1), "2");
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.cursor(), None);
+        term.scroll(1);
+        assert_eq!(line(&term, 0), "0");
+        assert_eq!(line(&term, 1), "1");
+        term.scroll(-1);
+        assert_eq!(line(&term, 0), "1");
+        term.scroll(-99);
+        assert_eq!(line(&term, 0), "2");
+        assert_eq!(term.view(), 0);
+        assert_eq!(term.cursor(), Some((1, 1)));
+        term.scroll(99);
+        assert_eq!(line(&term, 0), "0");
+        term.scroll(i32::MIN);
+        assert_eq!(line(&term, 0), "2");
+        assert_eq!(term.cursor(), Some((1, 1)));
+        term.feed(b"\x1b[3J");
+        term.scroll(1);
+        assert_eq!(line(&term, 0), "2");
+
+        let mut visible = terminal(5, 3);
+        visible.feed(b"0\r\n1\r\n2\r\n3\x1b[1;1H");
+        assert_eq!(visible.cursor(), Some((0, 0)));
+        visible.scroll(1);
+        assert_eq!(line(&visible, 0), "0");
+        assert_eq!(line(&visible, 1), "1");
+        assert_eq!(visible.cursor(), Some((0, 1)));
+        assert_eq!(visible.row(1), visible.screen().grid.live(0));
+    }
+
+    #[test]
+    fn dec_graphics_decaln_and_rep() {
+        let mut term = terminal(6, 2);
+        term.feed(b"\x1b(0lqk");
+        assert_eq!(line(&term, 0), "┌─┐");
+        term.feed(b"\x1b(Blqk");
+        assert_eq!(line(&term, 0), "┌─┐lqk");
+
+        let mut so = terminal(6, 2);
+        so.feed(b"\x1b)0\x0ex\x0fx");
+        assert_eq!(line(&so, 0), "│x");
+
+        let mut ss2 = terminal(6, 2);
+        ss2.feed(b"\x1b*0\x1bNqq");
+        assert_eq!(line(&ss2, 0), "─q");
+
+        let mut decaln = terminal(4, 2);
+        decaln.feed(b"\x1b#8");
+        assert_eq!(line(&decaln, 0), "EEEE");
+        assert_eq!(line(&decaln, 1), "EEEE");
+        assert!(!decaln.row(0).wrapped);
+
+        let mut rep = terminal(6, 2);
+        rep.feed(b"a\x1b[3b");
+        assert_eq!(line(&rep, 0), "aaaa");
+        assert_eq!(rep.cursor(), Some((4, 0)));
+    }
+
+    #[test]
+    fn sgr_cursor_save_restore_insert_and_scroll_style() {
+        let mut term = terminal(10, 2);
+        term.feed(b"\x1b[1;31mA\x1b7\x1b[0mB\x1b8C");
+        assert_eq!(term.row(0).cells[0].ch, 'A');
+        assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(1));
+        assert!(term.row(0).cells[0].style.bold);
+        assert_eq!(term.row(0).cells[1].ch, 'C');
+        assert_eq!(term.row(0).cells[1].style.fg, Color::Indexed(1));
+        assert!(term.row(0).cells[1].style.bold);
+        assert_eq!(term.cursor(), Some((2, 0)));
+
+        term.feed(b"\x1b[s\x1b[2;5H\x1b[u");
+        assert_eq!(term.cursor(), Some((2, 0)));
+
+        let mut insert = terminal(5, 1);
+        insert.feed(b"abc\x1b[1G\x1b[4hXY");
+        assert_eq!(line(&insert, 0), "XYabc");
+        insert.feed(b"\x1b[4l");
+        insert.feed(b"\x1b[1;1HZ");
+        assert_eq!(line(&insert, 0), "ZYabc");
+
+        let mut shapes = terminal(4, 2);
+        for (param, expected) in [
+            (0, CursorShape::Beam),
+            (1, CursorShape::Block),
+            (2, CursorShape::Block),
+            (3, CursorShape::Underline),
+            (4, CursorShape::Underline),
+            (5, CursorShape::Beam),
+            (6, CursorShape::Beam),
+            (7, CursorShape::Beam),
+        ] {
+            let seq = format!("\x1b[{param} q");
+            shapes.feed(seq.as_bytes());
+            assert_eq!(shapes.cursor_shape, expected, "param {param}");
+        }
+
+        let mut scroll = terminal(4, 2);
+        scroll.feed(b"\x1b[42ma\n\n");
+        assert_eq!(scroll.row(1).cells[0].style.bg, Color::Indexed(2));
+    }
+
+    #[test]
+    fn combining_emoji_clusters_and_overwrite() {
+        let mut term = terminal(8, 2);
+        term.feed("e\u{301}\u{302}\u{303}\u{304}".as_bytes());
+        let cell = &term.row(0).cells[0];
+        assert_eq!(cell.ch, 'e');
+        assert_eq!(cell.extra, "\u{301}\u{302}\u{303}");
+        assert_eq!(term.cursor(), Some((1, 0)));
+        term.feed("a\u{200d}\u{1f600}".as_bytes());
+        let cell = &term.row(0).cells[1];
+        assert_eq!(cell.ch, 'a');
+        assert_eq!(cell.extra, "\u{200d}\u{1f600}");
+        assert_eq!(term.cursor(), Some((2, 0)));
+        term.feed(b"\x1b[1Gz");
+        let cell = &term.row(0).cells[0];
+        assert_eq!(cell.ch, 'z');
+        assert!(cell.extra.is_empty());
+
+        let mut flag = terminal(8, 2);
+        flag.feed("🇺🇸".as_bytes());
+        let cell = &flag.row(0).cells[0];
+        assert_eq!(cell.ch, '🇺');
+        assert_eq!(cell.extra, "🇸");
+        assert_eq!(cell.width, 1);
+
+        let mut skin = terminal(8, 2);
+        skin.feed("👍🏽".as_bytes());
+        let cell = &skin.row(0).cells[0];
+        assert_eq!(cell.ch, '👍');
+        assert_eq!(cell.extra, "🏽");
+        assert_eq!(cell.width, 2);
+        assert_eq!(skin.row(0).cells[1].width, 0);
+        assert_eq!(skin.cursor(), Some((2, 0)));
+
+        let mut overwrite = terminal(8, 2);
+        overwrite.feed("中".as_bytes());
+        overwrite.feed(b"\x1b[1;2Ha");
+        assert_eq!(overwrite.row(0).cells[0].ch, ' ');
+        assert_eq!(overwrite.row(0).cells[0].width, 1);
+        assert_eq!(overwrite.row(0).cells[1].ch, 'a');
+
+        let mut placeholder = terminal(4, 2);
+        placeholder.feed("\u{10eeee}\u{305}".as_bytes());
+        let cell = &placeholder.row(0).cells[0];
+        assert_eq!(cell.ch, '\u{10eeee}');
+        assert_eq!(cell.width, 1);
+        assert_eq!(cell.extra, "\u{305}");
+        assert_eq!(placeholder.cursor(), Some((1, 0)));
+    }
+
+    #[test]
+    fn tui_alternate_screen_flow() {
+        let mut term = terminal(10, 4);
+        term.feed(
+            b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[1;44;37m  editor  \x1b[0m\r\n\x1b[4;1H\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h",
+        );
+        assert_eq!(
+            term.mode,
+            TermMode::ALT_SCREEN
+                | TermMode::ALTERNATE_SCROLL
+                | TermMode::BRACKETED_PASTE
+                | TermMode::MOUSE_REPORT_CLICK
+                | TermMode::SGR_MOUSE
+                | TermMode::FOCUS_IN_OUT
+        );
+        assert_eq!(term.cursor(), None);
+        assert_eq!(line(&term, 0), "  editor  ");
+        assert_eq!(term.row(0).cells[0].style.bg, Color::Indexed(4));
+        assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(7));
+        assert!(term.row(0).cells[0].style.bold);
+        term.feed(b"\x1b[7m\x1b[4;1H\x1b[Kstatus");
+        assert_eq!(line(&term, 3), "status");
+        assert!(term.row(3).cells[0].style.inverse);
+        term.feed(b"\x1b[?25h\x1b[?1049l");
+        assert!(!term.mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.cursor(), Some((0, 0)));
+        term.feed(b"shell");
+        assert_eq!(line(&term, 0), "shell");
+    }
+
+    #[test]
+    fn ascii_batching_matches_zoot() {
+        let mut term = terminal(5, 4);
+        term.feed(b"abcdefghijklmnopqrs\x1b[?7l12345678");
+        assert!(term.row(0).wrapped);
+        assert!(term.row(1).wrapped);
+        assert!(term.row(2).wrapped);
+        assert!(!term.row(3).wrapped);
+        assert_eq!(term.row(3).cells[3].ch, 's');
+        assert_eq!(term.row(3).cells[4].ch, '8');
+        term.feed(b"\x1b[H\x1b[4hXY\x1b[4l\x1b(0qxl\x1b(B");
+        assert_eq!(term.row(0).cells[0].ch, 'X');
+        assert_eq!(term.row(0).cells[1].ch, 'Y');
+        assert_eq!(term.row(0).cells[2].ch, '─');
+        assert_eq!(term.row(0).cells[3].ch, '│');
+        assert_eq!(term.row(0).cells[4].ch, '┌');
+    }
+
+    #[test]
+    fn unicode_batches_preserve_rep_and_wide_edges() {
+        let mut term = terminal(5, 3);
+        term.feed("\x1b[32m甲乙丙丁\x1b[b\x1b[6n".as_bytes());
+        assert!(term.row(0).wrapped);
+        assert!(term.row(1).wrapped);
+        assert_eq!(term.row(0).cells[2].ch, '乙');
+        assert_eq!(term.row(0).cells[4].ch, ' ');
+        assert_eq!(term.row(1).cells[0].ch, '丙');
+        assert_eq!(term.row(1).cells[1].width, 0);
+        assert_eq!(term.row(2).cells[0].ch, '丁');
+        assert_eq!(term.row(2).cells[1].style.fg, Color::Indexed(2));
+        assert_eq!(replies(&mut term), "\x1b[3;3R");
+        term.feed("\x1b[?7l\x1b[H甲乙丙".as_bytes());
+        assert_eq!(term.row(0).cells[2].ch, ' ');
+        assert_eq!(term.row(0).cells[3].ch, '丙');
+        assert_eq!(term.row(0).cells[4].width, 0);
+    }
+
+    #[test]
+    fn keyboard_stack_and_modify_other_keys() {
+        let mut term = terminal(10, 5);
+        term.feed(b"\x1b[>7u\x1b[?u\x1b[c");
+        assert_eq!(replies(&mut term), "\x1b[?7u\x1b[?62;22c");
+        assert_eq!(term.keyboard_flags(), 7);
+        term.feed(b"\x1b[?1049h\x1b[?u\x1b[>9u\x1b[=6;2u\x1b[=8;3u\x1b[?u");
+        term.feed(b"\x1b[=255u\x1b[?u\x1b[?1049l\x1b[?u\x1b[?1049h\x1b[?u");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b[?0u\x1b[?7u\x1b[?31u\x1b[?7u\x1b[?31u"
+        );
+        assert_eq!(term.keyboard_flags(), 31);
+        term.feed(b"\x1b[<u\x1b[?u\x1b[?1049l\x1b[>9u\x1b[<2u\x1b[?u");
+        term.feed(b"\x1b[>7u\x1bc\x1b[?u\x1b[?1049h\x1b[?u");
+        assert_eq!(replies(&mut term), "\x1b[?0u\x1b[?0u\x1b[?0u\x1b[?0u");
+        assert_eq!(term.keyboard_flags(), 0);
+
+        let mut stack = terminal(10, 5);
+        for _ in 0..20 {
+            stack.feed(b"\x1b[>1u");
+        }
+        stack.feed(b"\x1b[>3u\x1b[<u\x1b[?u\x1b[<999u\x1b[?u");
+        assert_eq!(replies(&mut stack), "\x1b[?1u\x1b[?0u");
+        assert_eq!(stack.keyboard_flags(), 0);
+
+        let mut mok = terminal(10, 2);
+        assert_eq!(mok.modify_other_keys, 1);
+        mok.feed(b"\x1b[?4m");
+        assert_eq!(replies(&mut mok), "\x1b[>4;1m");
+        mok.feed(b"\x1b[>4;2m\x1b[?4m");
+        assert_eq!(mok.modify_other_keys, 2);
+        assert_eq!(replies(&mut mok), "\x1b[>4;2m");
+        mok.feed(b"\x1b[>4;3m\x1b[>4;1;2m");
+        assert_eq!(mok.modify_other_keys, 2);
+        mok.feed(b"\x1b[>4m");
+        assert_eq!(mok.modify_other_keys, 1);
+        mok.feed(b"\x1b[>4;0m");
+        assert_eq!(mok.modify_other_keys, 0);
+        mok.feed(b"\x1b[>4;2m\x1b[>4n");
+        assert_eq!(mok.modify_other_keys, 1);
+        mok.feed(b"\x1b[>4;2m\x1bc");
+        assert_eq!(mok.modify_other_keys, 1);
+    }
+
+    #[test]
+    fn cursor_blink_decsuscr_and_dcs_replies() {
+        let query = "\x1b[?12$p\x1bP$q q\x1b\\";
+        let beam = "\x1b[?12;1$y\x1bP1$r5 q\x1b\\";
+        let mut term = terminal(12, 4);
+        for byte in query.bytes() {
+            term.feed(&[byte]);
+        }
+        assert_eq!(replies(&mut term), beam);
+        term.feed(b"\x1b[?1049h\x1b[?25l\x1b[0 q\x1b[?25h\x1b[?1049l");
+        term.feed(b"\x1b[?1049h\x1b[2 q\x1b[?12l");
+        term.feed(query.as_bytes());
+        term.feed(b"\x1b[?1049l");
+        term.feed(query.as_bytes());
+        term.feed(b"\x1b[?1049h\x1b[2 q\x1b[?25l\x1b[?1049l");
+        term.feed(query.as_bytes());
+        assert_eq!(
+            replies(&mut term),
+            format!("\x1b[?12;2$y\x1bP1$r2 q\x1b\\{beam}{beam}")
+        );
+        term.feed(b"\x1b[4 q\x1b[?1049h\x1b[1 q\x1b[?1049h\x1b[?1049l");
+        term.feed(query.as_bytes());
+        assert_eq!(replies(&mut term), "\x1b[?12;2$y\x1bP1$r4 q\x1b\\");
+        term.feed(b"\x1b[2;4r\x1bP$qr\x1b\\\x1bP$qzz\x1b\\");
+        assert_eq!(replies(&mut term), "\x1bP1$r2;4r\x1b\\\x1bP0$r\x1b\\");
+    }
+
+    #[test]
+    fn configure_theme_cursor_accent_and_defaults() {
+        let mut fresh = terminal(4, 2);
+        assert_eq!(fresh.accent, 0x89b4fa);
+        assert_eq!(fresh.colors, [None; 259]);
+        assert!(fresh.cursor_blink);
+        assert_eq!(fresh.modify_other_keys, 1);
+        assert!(!fresh.paste_events);
+        fresh.feed(b"\x1b[?996n");
+        assert_eq!(replies(&mut fresh), "\x1b[?997;1n");
+
+        let mut config = crate::config::Config::default();
+        config.theme = crate::config::Theme::Latte;
+        config.accent = 0x8839ef;
+        config.cursor.shape = CursorShape::Block;
+        config.cursor.color = 0x123456;
+        config.cursor.blink = false;
+        let defaults = crate::palette::defaults(&config);
+        let mut term = terminal(8, 3);
+        term.configure(&config);
+        assert_eq!(term.accent, 0x8839ef);
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.colors, defaults);
+        assert_eq!(term.colors[4], Some(0x1e66f5));
+        assert_eq!(term.colors[256], Some(0x4c4f69));
+        assert_eq!(term.colors[257], Some(0xeff1f5));
+        assert_eq!(term.colors[258], Some(0x123456));
+
+        term.feed(b"\x1b]4;4;#000000\x07\x1b]11;#000000\x07\x1b]12;#000000\x07\x1b[3 q");
+        assert_eq!(term.colors[4], Some(0));
+        assert_eq!(term.colors[257], Some(0));
+        assert_eq!(term.colors[258], Some(0));
+        assert_eq!(term.cursor_shape, CursorShape::Underline);
+        assert!(term.cursor_blink);
+
+        term.feed(b"\x1b]104;4\x07\x1b]111\x07\x1b]112\x07\x1b[0 q\x1b[?996n");
+        assert_eq!(term.colors[4], Some(0x1e66f5));
+        assert_eq!(term.colors[257], Some(0xeff1f5));
+        assert_eq!(term.colors[258], Some(0x123456));
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+
+        term.feed(b"\x1b[5 q\x1b]10;#000000\x07\x1b]12;#ff0000\x07\x1bc");
+        assert_eq!(term.colors, defaults);
+        assert_eq!(term.colors[256], Some(0x4c4f69));
+        assert_eq!(term.colors[258], Some(0x123456));
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(term.accent, 0x8839ef);
+        term.feed(b"\x1b[?996n");
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+
+        term.feed(b"\x1b[1 q\x1b[!p\x1bP$q q\x1b\\");
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(replies(&mut term), "\x1bP1$r2 q\x1b\\");
+
+        term.feed(b"\x1b[5 q\x1bc\x1bP$q q\x1b\\");
+        assert_eq!(term.cursor_shape, CursorShape::Block);
+        assert!(!term.cursor_blink);
+        assert_eq!(replies(&mut term), "\x1bP1$r2 q\x1b\\");
+    }
+
+    #[test]
+    fn cursor_boundaries_origin_and_restore_after_resize() {
+        let mut one = terminal(1, 1);
+        one.feed(b"a");
+        assert_eq!(one.cursor(), Some((0, 0)));
+        assert_eq!(line(&one, 0), "a");
+        one.feed(b"b\x1b[6n");
+        assert_eq!(line(&one, 0), "b");
+        assert_eq!(one.cursor(), Some((0, 0)));
+        assert_eq!(replies(&mut one), "\x1b[1;1R");
+
+        let mut term = terminal(4, 4);
+        term.feed(b"\x1b[2;3r\x1b[?6h");
+        assert_eq!(term.cursor(), Some((0, 1)));
+        term.feed(b"\x1b[99;99H\x1b[6n");
+        assert_eq!(term.cursor(), Some((3, 2)));
+        assert_eq!(replies(&mut term), "\x1b[2;4R");
+        term.feed(b"\x1b[99A");
+        assert_eq!(term.cursor(), Some((3, 1)));
+        term.feed(b"\x1b[99D");
+        assert_eq!(term.cursor(), Some((0, 1)));
+        term.feed(b"\x1b[99B");
+        assert_eq!(term.cursor(), Some((0, 2)));
+        term.feed(b"\x1b[99C");
+        assert_eq!(term.cursor(), Some((3, 2)));
+        term.feed(b"\x1b[?6l");
+        assert_eq!(term.cursor(), Some((0, 0)));
+        term.feed(b"\x1b[99;99H");
+        assert_eq!(term.cursor(), Some((3, 3)));
+
+        let mut saved = terminal(5, 3);
+        saved.feed(b"\x1b[3;5H\x1b7");
+        assert_eq!(saved.cursor(), Some((4, 2)));
+        saved.resize(window(5, 1));
+        assert_eq!(saved.cursor(), Some((4, 0)));
+        saved.feed(b"\x1b8");
+        assert_eq!(saved.cursor(), Some((4, 0)));
+
+        let mut hidden = terminal(4, 2);
+        hidden.feed(b"\x1b[?25l\x1b[!p");
+        assert_eq!(hidden.cursor(), Some((0, 0)));
+    }
+
+    #[test]
+    fn paste_events_and_feed_with_paste() {
+        fn run(term: &mut Terminal, bytes: &[u8], calls: &mut Vec<(Option<Vec<u8>>, bool)>) {
+            term.feed_with_paste(bytes, |payload, mode, replies| {
+                calls.push((payload.map(|bytes| bytes.to_vec()), mode));
+                replies.extend_from_slice(b"!");
+            });
+        }
+
+        let mut term = terminal(10, 3);
+        let mut calls = Vec::new();
+        run(&mut term, b"\x1b]5522;secret\x07", &mut calls);
+        assert_eq!(calls, vec![(Some(b"secret".to_vec()), false)]);
+        assert_eq!(replies(&mut term), "!");
+        calls.clear();
+
+        run(&mut term, b"\x1b[?5522$p", &mut calls);
+        assert_eq!(replies(&mut term), "\x1b[?5522;2$y");
+        run(
+            &mut term,
+            b"\x1b[?5522h\x1b]5522;a;b\x1b\\\x1b[6n",
+            &mut calls,
+        );
+        assert_eq!(calls, vec![(Some(b"a;b".to_vec()), true)]);
+        assert_eq!(replies(&mut term), "!\x1b[1;1R");
+        calls.clear();
+
+        // Disabling and immediately re-enabling in one chunk still revokes.
+        run(&mut term, b"\x1b[?5522l\x1b[?5522h\x1b[?5522$p", &mut calls);
+        assert_eq!(calls, vec![(None, false)]);
+        assert_eq!(replies(&mut term), "!\x1b[?5522;1$y");
+        assert!(term.paste_events);
+        calls.clear();
+
+        run(&mut term, b"\x1bc\x1b[?5522$p", &mut calls);
+        assert_eq!(calls, vec![(None, false)]);
+        assert_eq!(replies(&mut term), "!\x1b[?5522;2$y");
+        calls.clear();
+
+        run(&mut term, b"\x1b[?5522h\x1b[!p\x1b[?5522$p", &mut calls);
+        assert_eq!(calls, vec![(None, false)]);
+        assert_eq!(replies(&mut term), "!\x1b[?5522;2$y");
+        calls.clear();
+
+        run(&mut term, b"\x1b]5522;\x07\x1b]5522\x07", &mut calls);
+        assert_eq!(
+            calls,
+            vec![(Some(Vec::new()), false), (Some(Vec::new()), false)]
+        );
+        term.feed(b"\x1b]5522;ignored\x07");
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn graphics_cursor_wrap_clear_alt_and_resize() {
+        let red = b"\x1b_Ga=T,f=24,i=42,s=1,v=1,C=1;/wAA\x1b\\";
+        let mut term = terminal(10, 5);
+        term.feed(red);
+        let _ = replies(&mut term);
+        assert!(term.graphics().has_absolute());
+        term.feed(b"\x1b[2;4H\x1b_Ga=p,i=42,q=2,c=7,r=2\x1b\\\x1b[6n");
+        term.feed(b"\x1b_Ga=p,i=42,q=2,C=1,c=10,r=5\x1b\\\x1b[6n");
+        assert_eq!(replies(&mut term), "\x1b[4;1R\x1b[4;1R");
+        assert_eq!(term.view(), 0);
+
+        term.feed(b"\x1b[?1049h");
+        assert!(!term.graphics().has_absolute());
+        term.feed(red);
+        assert!(term.graphics().has_absolute());
+        term.feed(b"\x1b[2J");
+        assert!(!term.graphics().has_absolute());
+        term.feed(b"\x1b[?1049l");
+        assert!(term.graphics().has_absolute());
+        term.feed(b"\x1b[2J");
+        assert!(!term.graphics().has_absolute());
+        term.feed(red);
+        assert!(term.graphics().has_absolute());
+        term.graphics_mut().cancel();
+        term.feed(b"\x1bc");
+        assert!(!term.graphics().has_absolute());
+
+        let mut small = terminal(5, 2);
+        small.feed(red);
+        small.feed(b"\r\n\n");
+        assert!(small.graphics().has_absolute());
+        assert_eq!(small.view(), 0);
+        small.feed(b"\x1b[3J");
+        assert!(!small.graphics().has_absolute());
+
+        let mut fixed = terminal(5, 3);
+        fixed.feed(b"abcdefgh");
+        fixed.feed(red);
+        fixed.resize(window(10, 3));
+        assert_eq!(line(&fixed, 0), "abcde");
+        assert!(fixed.row(0).wrapped);
+        assert_eq!(line(&fixed, 1), "fgh");
+    }
+}

@@ -8,11 +8,16 @@ mod placeholder;
 mod placement;
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::time::Instant;
 
+use pangocairo::cairo::{Antialias, Context, ImageSurface};
+
 use crate::model::{Color, Colors, Row, WindowSize};
+use crate::terminal::Terminal;
 use animation::Animation;
 use command::Command;
+pub use placement::Layer;
 use placement::{CellSize, Placement, Point};
 
 const ANONYMOUS: u64 = 1 << 32;
@@ -833,6 +838,137 @@ impl Graphics {
         (dirty, next)
     }
 
+    fn cached_surface<'a>(
+        &self,
+        surfaces: &'a mut HashMap<u64, ImageSurface>,
+        key: u64,
+    ) -> Result<Option<&'a ImageSurface>, Box<dyn StdError>> {
+        match surfaces.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(Some(entry.into_mut())),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Some(image) = self.images.get(&key) else {
+                    return Ok(None);
+                };
+                let surface = placement::image_surface(image.animation.raster())?;
+                Ok(Some(entry.insert(surface)))
+            }
+        }
+    }
+
+    pub fn paint(
+        &self,
+        cr: &Context,
+        layer: Layer,
+        term: &Terminal,
+    ) -> Result<(), Box<dyn StdError>> {
+        if !self
+            .placements
+            .iter()
+            .any(|placement| placement.layer() == layer)
+        {
+            return Ok(());
+        }
+        let cols = usize::from(term.size.num_cols);
+        let rows = usize::from(term.size.num_lines);
+        let view = term.view();
+        let cell = CellSize::from_window(term.size);
+        let layout =
+            if self.placements.iter().any(|placement| placement.virtual_) && cols > 0 && rows > 0 {
+                build_spans(&self.placements, view, cols, rows, |y| {
+                    if y < rows { Some(term.row(y)) } else { None }
+                })
+            } else {
+                VirtualLayout {
+                    spans: HashMap::new(),
+                    anchors: HashMap::new(),
+                }
+            };
+        cr.save()?;
+        let result = (|| -> Result<(), Box<dyn StdError>> {
+            cr.rectangle(
+                0.0,
+                0.0,
+                cols as f64 * f64::from(cell.width),
+                rows as f64 * f64::from(cell.height),
+            );
+            cr.clip();
+            let mut surfaces: HashMap<u64, ImageSurface> = HashMap::new();
+            for (index, item) in self.placements.iter().enumerate() {
+                if item.layer() != layer {
+                    continue;
+                }
+                let geometry = item.geometry(cell);
+                if item.virtual_ {
+                    let Some(spans) = layout.spans.get(&index) else {
+                        continue;
+                    };
+                    if !spans
+                        .iter()
+                        .any(|span| span.row < geometry.rows && span.column < geometry.cols)
+                    {
+                        continue;
+                    }
+                    let Some(surface) = self.cached_surface(&mut surfaces, item.image)? else {
+                        continue;
+                    };
+                    for span in spans {
+                        if span.row >= geometry.rows || span.column >= geometry.cols {
+                            continue;
+                        }
+                        cr.save()?;
+                        let draw_result = (|| -> Result<(), Box<dyn StdError>> {
+                            cr.set_antialias(Antialias::None);
+                            cr.rectangle(
+                                span.x as f64 * f64::from(cell.width),
+                                span.y as f64 * f64::from(cell.height),
+                                span.count as f64 * f64::from(cell.width),
+                                f64::from(cell.height),
+                            );
+                            cr.clip();
+                            let point = Point {
+                                x: i64::try_from(span.x)
+                                    .unwrap_or(i64::MAX)
+                                    .saturating_sub(i64::from(span.column)),
+                                y: i64::try_from(span.y)
+                                    .unwrap_or(i64::MAX)
+                                    .saturating_sub(i64::from(span.row)),
+                            };
+                            item.draw(cr, surface, point, cell, &geometry)?;
+                            Ok(())
+                        })();
+                        let restore = cr.restore();
+                        draw_result?;
+                        restore?;
+                    }
+                } else {
+                    let Some(mut position) = position_in(&self.placements, item, &layout.anchors)
+                    else {
+                        continue;
+                    };
+                    position.y = position
+                        .y
+                        .saturating_add(i64::try_from(view).unwrap_or(i64::MAX));
+                    let cols_i = i64::try_from(cols).unwrap_or(i64::MAX);
+                    let rows_i = i64::try_from(rows).unwrap_or(i64::MAX);
+                    let end_x = position.x.saturating_add(i64::from(geometry.cols));
+                    let end_y = position.y.saturating_add(i64::from(geometry.rows));
+                    if position.x >= cols_i || position.y >= rows_i || end_x <= 0 || end_y <= 0 {
+                        continue;
+                    }
+                    let Some(surface) = self.cached_surface(&mut surfaces, item.image)? else {
+                        continue;
+                    };
+                    item.draw(cr, surface, position, cell, &geometry)?;
+                }
+            }
+            Ok(())
+        })();
+        let restore = cr.restore();
+        result?;
+        restore?;
+        Ok(())
+    }
+
     pub fn execute(
         &mut self,
         apc: &[u8],
@@ -1427,6 +1563,53 @@ mod tests {
         assert!(graphics.images.is_empty());
         assert!(graphics.placements.is_empty());
         assert_eq!(graphics.used, 0);
+    }
+
+    #[test]
+    fn paint_draws_absolute_virtual_and_relative_images() {
+        use pangocairo::cairo::Format;
+
+        fn pixel(surface: &mut ImageSurface, x: usize, y: usize) -> u32 {
+            surface.flush();
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let offset = y * stride + x * 4;
+            u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap())
+        }
+
+        let size = window(4, 2);
+        let width = i32::from(size.num_cols) * i32::from(size.cell_width);
+        let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+
+        let mut term = Terminal::new(size);
+        term.feed(b"\x1b_Ga=T,i=42,s=1,v=1,f=24,c=1,r=1,C=1;/wAA\x1b\\");
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        surface.data().unwrap().fill(0);
+        {
+            let cr = Context::new(&surface).unwrap();
+            term.graphics().paint(&cr, Layer::AboveText, &term).unwrap();
+        }
+        assert_eq!(pixel(&mut surface, 0, 0), 0xffff_0000);
+        assert_eq!(pixel(&mut surface, 7, 15), 0xffff_0000);
+        assert_eq!(pixel(&mut surface, 8, 0), 0);
+
+        let mut virtual_term = Terminal::new(size);
+        virtual_term.feed(b"\x1b_Ga=T,i=42,p=6,U=1,c=2,r=1,s=1,v=1,f=24,C=1;/wAA\x1b\\");
+        virtual_term.feed("\x1b[38;5;42;58;5;6m\u{10eeee}\u{305}\u{10eeee}".as_bytes());
+        virtual_term
+            .feed(b"\x1b_Ga=T,i=7,p=1,P=42,Q=6,H=1,z=1,s=1,v=1,f=24,c=1,r=1,C=1;AP8A\x1b\\");
+        let mut virtual_surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        virtual_surface.data().unwrap().fill(0);
+        {
+            let cr = Context::new(&virtual_surface).unwrap();
+            virtual_term
+                .graphics()
+                .paint(&cr, Layer::AboveText, &virtual_term)
+                .unwrap();
+        }
+        assert_eq!(pixel(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel(&mut virtual_surface, 12, 8), 0xff00_ff00);
+        assert_eq!(pixel(&mut virtual_surface, 16, 0), 0);
     }
 
     #[test]

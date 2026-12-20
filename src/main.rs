@@ -9,6 +9,7 @@ pub mod palette;
 pub mod parser;
 pub mod paste;
 pub mod session;
+pub mod terminal;
 
 fn main() {
     println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
