@@ -548,7 +548,7 @@ fn damage_rects(rows: &[Range<u32>], width: u32, height: u32) -> Vec<Rect> {
 }
 
 /// Copy Cairo's native-endian RGB24 pixels into softbuffer's xRGB8888 words.
-fn copy_xrgb8888(
+pub(crate) fn copy_xrgb8888(
     image: &ImageSurface,
     buffer: &mut [u32],
     width: u32,
@@ -564,7 +564,7 @@ fn copy_xrgb8888(
 }
 
 /// Copy only the requested full-width physical row ranges.
-fn copy_xrgb8888_rows(
+pub(crate) fn copy_xrgb8888_rows(
     image: &ImageSurface,
     buffer: &mut [u32],
     width: u32,

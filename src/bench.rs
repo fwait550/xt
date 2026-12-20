@@ -3,9 +3,12 @@ use crate::config::Config;
 use crate::model::{Color, Row, WindowSize};
 use crate::render::Renderer;
 use crate::terminal::Terminal;
+use crate::window::{copy_xrgb8888, copy_xrgb8888_rows};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use pangocairo::cairo::{Format, ImageSurface};
 use std::hint::black_box;
+use std::ops::Range;
 use std::time::Instant;
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
@@ -316,6 +319,84 @@ fn run_render_image() {
     let (checksum, pixel) = draw_frame(&mut renderer, &term, width, height);
     assert_eq!(pixel, 0x000a_0a00);
     report("render_image_256x256", ns, checksum);
+}
+
+fn run_copy_case(name: &str, width: u32, height: u32, rows: Option<&[Range<u32>]>, ops: usize) {
+    let pixels = width as usize * height as usize;
+    let mut data = Vec::with_capacity(pixels * 4);
+    for index in 0..pixels {
+        data.extend_from_slice(&(0xff00_0000 | (0x010203 + index as u32)).to_ne_bytes());
+    }
+    let surface = ImageSurface::create_for_data(
+        data,
+        Format::Rgb24,
+        width as i32,
+        height as i32,
+        (width * 4) as i32,
+    )
+    .unwrap();
+    let sentinel = 0xdead_beef;
+    let mut targets = [vec![sentinel; pixels], vec![sentinel; pixels]];
+    let mut which = 0usize;
+    let ns = measure(if DEBUG { 1 } else { ops }, || {
+        let target: &mut [u32] = &mut targets[which];
+        which ^= 1;
+        match rows {
+            Some(rows) => copy_xrgb8888_rows(
+                black_box(&surface),
+                black_box(target),
+                width,
+                height,
+                black_box(rows),
+            )
+            .unwrap(),
+            None => copy_xrgb8888(black_box(&surface), black_box(target), width, height).unwrap(),
+        }
+    });
+    for y in 0..height as usize {
+        let copied = rows.is_none_or(|ranges| {
+            ranges
+                .iter()
+                .any(|range| y as u32 >= range.start && (y as u32) < range.end)
+        });
+        for x in 0..width as usize {
+            let index = y * width as usize + x;
+            let expected = if copied {
+                0x010203 + index as u32
+            } else {
+                sentinel
+            };
+            assert_ne!(expected, 0, "{name}: zero pixel");
+            assert_eq!(targets[0][index], expected, "{name}: target 0 at {x},{y}");
+            assert_eq!(targets[1][index], expected, "{name}: target 1 at {x},{y}");
+        }
+    }
+    let mut checksum = 0xcbf2_9ce4_8422_2325;
+    for &word in &targets[0] {
+        mix(&mut checksum, &word.to_ne_bytes());
+    }
+    assert_ne!(checksum, 0, "{name}: zero checksum");
+    let copied_rows: u32 = rows.map_or(height, |r| r.iter().map(|x| x.end - x.start).sum());
+    let bytes = u64::from(width) * u64::from(copied_rows) * 4;
+    println!("{name:<26} {ns:>12} ns/op  bytes={bytes:>10}  checksum={checksum:016x}");
+}
+
+#[test]
+#[ignore = "manual copy benchmark"]
+fn benchmark_copy_xrgb8888() {
+    let line = 100..123;
+    let gap = [100..123, 125..148];
+    run_copy_case("copy_full_1216x844", 1216, 844, None, 16);
+    run_copy_case(
+        "copy_rows_1line_1216x844",
+        1216,
+        844,
+        Some(std::slice::from_ref(&line)),
+        64,
+    );
+    run_copy_case("copy_rows_gap2_1216x844", 1216, 844, Some(&gap), 64);
+    run_copy_case("copy_full_1920x1080", 1920, 1080, None, 8);
+    run_copy_case("copy_full_3840x2160", 3840, 2160, None, 4);
 }
 
 #[test]
