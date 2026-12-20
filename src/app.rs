@@ -22,7 +22,7 @@ use winit::window::{ImePurpose, WindowId};
 
 use crate::cli::Options;
 use crate::config::Shortcut;
-use crate::input;
+use crate::input::{self, MAX_PASTE_BYTES};
 use crate::model::{TermMode, WindowSize};
 use crate::mouse::{self, Mouse};
 use crate::paste::Paste;
@@ -36,8 +36,6 @@ const EVENT_CAPACITY: usize = 256;
 const EVENT_BUDGET: usize = 16;
 /// Maximum time spent draining PTY events per wakeup.
 const TIME_BUDGET: Duration = Duration::from_millis(4);
-/// Maximum clipboard payload size accepted for one paste.
-const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
 /// Fallback search path used when `PATH` is unset.
 const DEFAULT_PATH: &str = "/bin:/usr/bin";
 /// Delay between bounded OSC 5522 reply batches.

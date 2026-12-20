@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cli::Options;
+use crate::input::{BRACKETED_PASTE_MARKER_BYTES, MAX_PASTE_BYTES};
 use crate::model::WindowSize;
 
 const TERMINAL_ENV_TO_CLEAR: [&str; 12] = [
@@ -28,7 +29,8 @@ const TERMINAL_ENV_TO_CLEAR: [&str; 12] = [
     "COLUMNS",
     "LINES",
 ];
-const MAX_WRITE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum queued PTY bytes, allowing one maximum bracketed paste and its markers.
+const MAX_WRITE_QUEUE_BYTES: usize = MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES;
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -803,6 +805,61 @@ mod tests {
         assert!(!reserve_write(&pending, 1));
         pending.fetch_sub(MAX_WRITE_QUEUE_BYTES, Ordering::AcqRel);
         assert!(reserve_write(&pending, 1));
+    }
+
+    #[test]
+    fn queue_limit_covers_encoded_paste_and_preserves_pending() {
+        let pending = AtomicUsize::new(0);
+        for text_len in [
+            MAX_PASTE_BYTES - BRACKETED_PASTE_MARKER_BYTES,
+            MAX_PASTE_BYTES - BRACKETED_PASTE_MARKER_BYTES + 1,
+            MAX_PASTE_BYTES,
+        ] {
+            assert!(reserve_write(&pending, text_len));
+            pending.fetch_sub(text_len, Ordering::AcqRel);
+            let bracketed = text_len + BRACKETED_PASTE_MARKER_BYTES;
+            assert!(reserve_write(&pending, bracketed));
+            pending.fetch_sub(bracketed, Ordering::AcqRel);
+        }
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(reserve_write(&pending, MAX_WRITE_QUEUE_BYTES));
+        assert!(!reserve_write(&pending, 1));
+        assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
+        pending.fetch_sub(MAX_WRITE_QUEUE_BYTES, Ordering::AcqRel);
+        assert!(reserve_write(&pending, 5));
+        assert!(!reserve_write(&pending, MAX_WRITE_QUEUE_BYTES - 4));
+        assert_eq!(pending.load(Ordering::Acquire), 5);
+        assert!(reserve_write(&pending, MAX_WRITE_QUEUE_BYTES - 5));
+        assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
+        assert!(!reserve_write(&pending, MAX_WRITE_QUEUE_BYTES + 1));
+        assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn rejected_write_preserves_queued_order() {
+        let options = shell_options(
+            "printf ready; IFS= read -r a; IFS= read -r b; printf '%s|%s' \"$a\" \"$b\"",
+        );
+        let (emit, receiver) = event_channel();
+        let session = Session::spawn(&options, WindowSize::default(), emit).expect("spawn shell");
+
+        let mut sent = false;
+        let (output, code) = wait_for_exit(&receiver, &session, |output, session| {
+            if !sent && contains(output, b"ready") {
+                assert!(session.send(b"A\n".to_vec()));
+                assert!(!session.send(vec![b'x'; MAX_WRITE_QUEUE_BYTES + 1]));
+                assert!(session.send(b"B\n".to_vec()));
+                sent = true;
+            }
+        });
+
+        assert!(sent, "never saw ready output");
+        assert!(
+            contains(&output, b"A|B"),
+            "output: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(code, 0);
     }
 
     #[test]

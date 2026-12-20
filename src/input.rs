@@ -7,6 +7,13 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 
 const ESC: u8 = 0x1b;
+/// Maximum raw text size accepted for one explicit paste.
+pub(crate) const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
+/// Bracketed paste markers wrapped around encoded text.
+const BRACKETED_PASTE_OPEN: &[u8] = b"\x1b[200~";
+const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
+pub(crate) const BRACKETED_PASTE_MARKER_BYTES: usize =
+    BRACKETED_PASTE_OPEN.len() + BRACKETED_PASTE_CLOSE.len();
 
 /// Encode a key press or repeat event for the PTY in legacy mode.
 ///
@@ -142,9 +149,16 @@ fn keypad_key(code: u8, mods: ModifiersState) -> Vec<u8> {
 /// the receiving application.
 pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
     let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
-    let mut out = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    let mut out = Vec::with_capacity(
+        text.len()
+            + if bracketed {
+                BRACKETED_PASTE_MARKER_BYTES
+            } else {
+                0
+            },
+    );
     if bracketed {
-        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(BRACKETED_PASTE_OPEN);
     }
 
     let bytes = text.as_bytes();
@@ -161,7 +175,7 @@ pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 
     if bracketed {
-        out.extend_from_slice(b"\x1b[201~");
+        out.extend_from_slice(BRACKETED_PASTE_CLOSE);
     }
     out
 }
@@ -973,5 +987,15 @@ mod tests {
             let actual = paste(input, paste_mode);
             assert_eq!(actual.as_slice(), expected.as_bytes(), "input={input:?}");
         }
+    }
+
+    #[test]
+    fn paste_max_input_includes_marker_overhead() {
+        let text = "x".repeat(MAX_PASTE_BYTES);
+        let bracketed = paste(&text, TermMode::BRACKETED_PASTE);
+        assert_eq!(
+            bracketed.len(),
+            MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES
+        );
     }
 }
