@@ -113,42 +113,68 @@ def save(path, obj):
         json.dump(obj, f, ensure_ascii=False)
 
 
+def prepare_tty():
+    if not os.isatty(0):
+        raise RuntimeError("stdin 不是 PTY")
+    tty.setraw(0)
+    os.set_blocking(0, False)
+    os.set_blocking(1, False)
+    return check_size()
+
+
+def measure(line, total_deadline):
+    data = line * (1048576 // len(line))
+    payload = data + QUERY
+    samples = []
+    for index in range(10):  # 1 次预热 + 9 次实测
+        now = time.monotonic()
+        if now >= total_deadline:
+            raise TimeoutError(f"总超时 {TOTAL_TIMEOUT:g}s")
+        deadline = min(now + ROUND_TIMEOUT, total_deadline)
+        start = time.monotonic()
+        write_all(1, payload, deadline)
+        read_reply(0, deadline)
+        elapsed = time.monotonic() - start
+        if index == 0:
+            continue
+        if elapsed <= 0:
+            raise RuntimeError("计时结果异常")
+        samples.append(len(data) / elapsed / 1048576.0)
+    return len(data), statistics.median(samples)
+
+
 def worker(result_path, extended=False):
     try:
-        if not os.isatty(0):
-            raise RuntimeError("stdin 不是 PTY")
-        tty.setraw(0)
-        os.set_blocking(0, False)
-        os.set_blocking(1, False)
-        xpix, ypix = check_size()
+        xpix, ypix = prepare_tty()
         total_deadline = time.monotonic() + TOTAL_TIMEOUT
         datasets = []
         entries = DATASETS + EXTENDED if extended else DATASETS
         for name, line in entries:
-            data = line * (1048576 // len(line))
-            payload = data + QUERY
-            samples = []
-            for index in range(10):  # 1 次预热 + 9 次实测
-                now = time.monotonic()
-                if now >= total_deadline:
-                    raise TimeoutError(f"总超时 {TOTAL_TIMEOUT:g}s")
-                deadline = min(now + ROUND_TIMEOUT, total_deadline)
-                start = time.monotonic()
-                write_all(1, payload, deadline)
-                read_reply(0, deadline)
-                elapsed = time.monotonic() - start
-                if index == 0:
-                    continue
-                if elapsed <= 0:
-                    raise RuntimeError("计时结果异常")
-                samples.append(len(data) / elapsed / 1048576.0)
-            datasets.append({"name": name, "bytes": len(data), "median_mib_s": statistics.median(samples)})
+            byte_count, median = measure(line, total_deadline)
+            datasets.append({"name": name, "bytes": byte_count, "median_mib_s": median})
         save(result_path, {"ok": True, "size": [COLS, ROWS], "pixels": [xpix, ypix], "datasets": datasets})
         return 0
     except Exception as exc:
         try:
             save(result_path, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         except OSError:
+            pass
+        return 1
+
+
+def worker_ascii():
+    try:
+        prepare_tty()
+        line = next(line for name, line in DATASETS if name == "ascii")
+        total_deadline = time.monotonic() + TOTAL_TIMEOUT
+        _, median = measure(line, total_deadline)
+        write_all(1, f"{median:.6f}\n".encode(), time.monotonic() + 5.0)
+        return 0
+    except Exception as exc:
+        try:
+            message = f"bench-pty worker-ascii: {type(exc).__name__}: {exc}\n"
+            write_all(1, message.encode("utf-8", "replace"), time.monotonic() + 2.0)
+        except Exception:
             pass
         return 1
 
@@ -210,6 +236,8 @@ def run_one(exe, extended=False):
 
 def main():
     usage = "用法: python3 scripts/bench-pty.py [--extended] EXE [EXE...]"
+    if len(sys.argv) >= 2 and sys.argv[1] == "--worker-ascii":
+        return worker_ascii()
     if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
         args = sys.argv[2:]
         extended = "--extended" in args

@@ -13,6 +13,8 @@ mod mouse;
 mod palette;
 mod parser;
 mod paste;
+#[cfg(test)]
+mod pty_layers;
 mod render;
 mod session;
 mod terminal;
