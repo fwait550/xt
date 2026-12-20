@@ -1710,7 +1710,7 @@ fn osc_op(data: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Color;
+    use crate::model::{Color, StyleFlags};
 
     fn window(cols: u16, rows: u16) -> WindowSize {
         WindowSize {
@@ -1812,7 +1812,7 @@ mod tests {
         assert_eq!(whole.title.as_deref(), Some("title"));
         assert_eq!(whole.cursor(), Some((7, 1)));
         assert_eq!(whole.row(0).cells[0].style.fg, Color::Indexed(1));
-        assert!(whole.row(0).cells[0].style.bold);
+        assert!(whole.row(0).cells[0].style.flags.contains(StyleFlags::BOLD));
     }
 
     #[test]
@@ -2112,11 +2112,11 @@ mod tests {
 
         term.feed(b"\x1b[1;31mX\x1b[0mY\x1b[38;2;1;2;3mZ");
         assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(1));
-        assert!(term.row(0).cells[0].style.bold);
+        assert!(term.row(0).cells[0].style.flags.contains(StyleFlags::BOLD));
         assert_eq!(term.row(0).cells[1].style, Style::default());
         assert_eq!(term.row(0).cells[2].style.fg, Color::Rgb(1, 2, 3));
         term.feed(b"\x1b[5;58;5;42mB\x1b[0m");
-        assert!(term.row(0).cells[3].style.blink);
+        assert!(term.row(0).cells[3].style.flags.contains(StyleFlags::BLINK));
         assert_eq!(
             term.row(0).cells[3].style.underline_color,
             Color::Indexed(42)
@@ -2329,10 +2329,10 @@ mod tests {
         term.feed(b"\x1b[1;31mA\x1b7\x1b[0mB\x1b8C");
         assert_eq!(term.row(0).cells[0].ch, 'A');
         assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(1));
-        assert!(term.row(0).cells[0].style.bold);
+        assert!(term.row(0).cells[0].style.flags.contains(StyleFlags::BOLD));
         assert_eq!(term.row(0).cells[1].ch, 'C');
         assert_eq!(term.row(0).cells[1].style.fg, Color::Indexed(1));
-        assert!(term.row(0).cells[1].style.bold);
+        assert!(term.row(0).cells[1].style.flags.contains(StyleFlags::BOLD));
         assert_eq!(term.cursor(), Some((2, 0)));
 
         term.feed(b"\x1b[s\x1b[2;5H\x1b[u");
@@ -2435,10 +2435,15 @@ mod tests {
         assert_eq!(line(&term, 0), "  editor  ");
         assert_eq!(term.row(0).cells[0].style.bg, Color::Indexed(4));
         assert_eq!(term.row(0).cells[0].style.fg, Color::Indexed(7));
-        assert!(term.row(0).cells[0].style.bold);
+        assert!(term.row(0).cells[0].style.flags.contains(StyleFlags::BOLD));
         term.feed(b"\x1b[7m\x1b[4;1H\x1b[Kstatus");
         assert_eq!(line(&term, 3), "status");
-        assert!(term.row(3).cells[0].style.inverse);
+        assert!(
+            term.row(3).cells[0]
+                .style
+                .flags
+                .contains(StyleFlags::INVERSE)
+        );
         term.feed(b"\x1b[?25h\x1b[?1049l");
         assert!(!term.mode.contains(TermMode::ALT_SCREEN));
         assert_eq!(term.cursor(), Some((0, 0)));

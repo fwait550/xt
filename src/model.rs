@@ -65,20 +65,27 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct StyleFlags: u8 {
+        const BOLD = 1 << 0;
+        const DIM = 1 << 1;
+        const ITALIC = 1 << 2;
+        const UNDERLINE = 1 << 3;
+        const BLINK = 1 << 4;
+        const INVERSE = 1 << 5;
+        const HIDDEN = 1 << 6;
+        const STRIKE = 1 << 7;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
     /// `Color::Foreground` represents an unset underline color.
     pub underline_color: Color,
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub blink: bool,
-    pub inverse: bool,
-    pub hidden: bool,
-    pub strike: bool,
+    pub flags: StyleFlags,
 }
 
 impl Default for Style {
@@ -87,42 +94,46 @@ impl Default for Style {
             fg: Color::Foreground,
             bg: Color::Background,
             underline_color: Color::Foreground,
-            bold: false,
-            dim: false,
-            italic: false,
-            underline: false,
-            blink: false,
-            inverse: false,
-            hidden: false,
-            strike: false,
+            flags: StyleFlags::empty(),
         }
     }
 }
 
-const EXTRA_SCALARS: usize = 3;
+const EXTRA_SCALARS: u8 = 3;
 const EXTRA_BYTES: usize = 12;
+const EXTRA_LEN_MASK: u8 = 0x0f;
+const EXTRA_COUNT_SHIFT: u8 = 4;
 
 /// Inline storage for up to three combining scalars attached to a cell.
 ///
-/// `bytes` keeps the UTF-8 encoding and `len` is the visible length. Unused
+/// `bytes` keeps the UTF-8 encoding and `packed` stores the visible byte
+/// length in its low nibble and the scalar count in its high nibble. Unused
 /// trailing bytes are ignored by comparisons, formatting and `clear`.
 #[derive(Clone, Copy, Default)]
 pub struct Extra {
     bytes: [u8; EXTRA_BYTES],
-    len: u8,
-    count: u8,
+    packed: u8,
 }
 
 impl Extra {
+    fn byte_len(&self) -> usize {
+        usize::from(self.packed & EXTRA_LEN_MASK)
+    }
+
+    fn scalar_count(&self) -> u8 {
+        self.packed >> EXTRA_COUNT_SHIFT
+    }
+
     fn as_str(&self) -> &str {
-        if self.len == 0 {
+        let len = self.byte_len();
+        if len == 0 {
             return "";
         }
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        std::str::from_utf8(&self.bytes[..len]).unwrap_or("")
     }
 
     pub fn is_full(&self) -> bool {
-        usize::from(self.count) >= EXTRA_SCALARS
+        self.scalar_count() >= EXTRA_SCALARS
     }
 
     pub fn push(&mut self, ch: char) {
@@ -131,15 +142,16 @@ impl Extra {
         }
         let mut encoded = [0u8; 4];
         let encoded = ch.encode_utf8(&mut encoded).as_bytes();
-        let start = usize::from(self.len);
-        self.bytes[start..start + encoded.len()].copy_from_slice(encoded);
-        self.len += encoded.len() as u8;
-        self.count += 1;
+        let len = self.byte_len();
+        self.bytes[len..len + encoded.len()].copy_from_slice(encoded);
+        let len = len + encoded.len();
+        let count = self.scalar_count() + 1;
+        debug_assert!(len <= EXTRA_BYTES && count <= EXTRA_SCALARS);
+        self.packed = (len as u8) | (count << EXTRA_COUNT_SHIFT);
     }
 
     pub fn clear(&mut self) {
-        self.len = 0;
-        self.count = 0;
+        self.packed = 0;
     }
 }
 
@@ -220,10 +232,31 @@ mod tests {
         assert_eq!(style.fg, Color::Foreground);
         assert_eq!(style.bg, Color::Background);
         assert_eq!(style.underline_color, Color::Foreground);
-        assert!(!style.blink);
+        assert!(style.flags.is_empty());
         assert_ne!(style.fg, style.bg);
         assert_eq!(Cell::default().style, style);
         assert!(!Cell::default().explicit_space);
+    }
+
+    #[test]
+    fn style_flags_cover_all_eight_independent_bits() {
+        let flags = [
+            (StyleFlags::BOLD, 1 << 0),
+            (StyleFlags::DIM, 1 << 1),
+            (StyleFlags::ITALIC, 1 << 2),
+            (StyleFlags::UNDERLINE, 1 << 3),
+            (StyleFlags::BLINK, 1 << 4),
+            (StyleFlags::INVERSE, 1 << 5),
+            (StyleFlags::HIDDEN, 1 << 6),
+            (StyleFlags::STRIKE, 1 << 7),
+        ];
+        for (index, (flag, expected)) in flags.into_iter().enumerate() {
+            assert_eq!(flag.bits(), expected);
+            for (other_index, (other, _)) in flags.into_iter().enumerate() {
+                assert_eq!(index == other_index, flag.intersects(other));
+            }
+        }
+        assert_eq!(StyleFlags::all().bits(), 0xff);
     }
 
     #[test]
@@ -244,7 +277,7 @@ mod tests {
 
         assert_copy::<Extra>();
         assert_copy::<Cell>();
-        assert!(std::mem::size_of::<Cell>() <= 40);
+        assert!(std::mem::size_of::<Cell>() <= 32);
         assert!(!std::mem::needs_drop::<Extra>());
         assert!(!std::mem::needs_drop::<Cell>());
     }

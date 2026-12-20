@@ -1435,12 +1435,12 @@ impl Reflow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Color;
+    use crate::model::{Color, StyleFlags};
 
     fn colored() -> Style {
         Style {
             bg: Color::Rgb(0x34, 0x78, 0x10),
-            underline: true,
+            flags: StyleFlags::UNDERLINE,
             ..Style::default()
         }
     }

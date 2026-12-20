@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 
-use crate::model::{Color, Colors, Style};
+use crate::model::{Color, Colors, Style, StyleFlags};
 use crate::palette;
 
 /// Apply SGR parameters from a CSI `m` sequence.
@@ -25,30 +25,28 @@ pub fn sgr(style: &mut Style, params: &[u8]) {
         let colon = field.len() != digits.len();
         match value {
             0 => *style = Style::default(),
-            1 => style.bold = true,
-            2 => style.dim = true,
-            3 => style.italic = true,
+            1 => style.flags.insert(StyleFlags::BOLD),
+            2 => style.flags.insert(StyleFlags::DIM),
+            3 => style.flags.insert(StyleFlags::ITALIC),
             4 => {
-                style.underline = match sub.next() {
+                let underline = match sub.next() {
                     Some(kind) => number::<u8>(kind).is_none_or(|kind| kind != 0),
                     None => true,
                 };
+                style.flags.set(StyleFlags::UNDERLINE, underline);
             }
-            5 | 6 => style.blink = true,
-            7 => style.inverse = true,
-            8 => style.hidden = true,
-            9 => style.strike = true,
-            21 => style.underline = true,
-            22 => {
-                style.bold = false;
-                style.dim = false;
-            }
-            23 => style.italic = false,
-            24 => style.underline = false,
-            25 => style.blink = false,
-            27 => style.inverse = false,
-            28 => style.hidden = false,
-            29 => style.strike = false,
+            5 | 6 => style.flags.insert(StyleFlags::BLINK),
+            7 => style.flags.insert(StyleFlags::INVERSE),
+            8 => style.flags.insert(StyleFlags::HIDDEN),
+            9 => style.flags.insert(StyleFlags::STRIKE),
+            21 => style.flags.insert(StyleFlags::UNDERLINE),
+            22 => style.flags.remove(StyleFlags::BOLD | StyleFlags::DIM),
+            23 => style.flags.remove(StyleFlags::ITALIC),
+            24 => style.flags.remove(StyleFlags::UNDERLINE),
+            25 => style.flags.remove(StyleFlags::BLINK),
+            27 => style.flags.remove(StyleFlags::INVERSE),
+            28 => style.flags.remove(StyleFlags::HIDDEN),
+            29 => style.flags.remove(StyleFlags::STRIKE),
             30..=37 => style.fg = Color::Indexed(value - 30),
             40..=47 => style.bg = Color::Indexed(value - 40),
             90..=97 => style.fg = Color::Indexed(value - 90 + 8),
@@ -250,7 +248,7 @@ fn hex_digit(byte: u8) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::model::{Color, Colors, Style};
+    use crate::model::{Color, Colors, Style, StyleFlags};
     use crate::palette;
 
     fn defaults() -> Colors {
@@ -265,43 +263,29 @@ mod tests {
     fn sgr_attributes_ansi_and_resets() {
         let mut style = Style::default();
         sgr(&mut style, b"1;2;3;4;5;7;8;9;31;44");
-        assert!(style.bold);
-        assert!(style.dim);
-        assert!(style.italic);
-        assert!(style.underline);
-        assert!(style.blink);
-        assert!(style.inverse);
-        assert!(style.hidden);
-        assert!(style.strike);
+        assert_eq!(style.flags, StyleFlags::all());
         assert_eq!(style.fg, Color::Indexed(1));
         assert_eq!(style.bg, Color::Indexed(4));
 
         sgr(&mut style, b"22;23;24;25;27;28;29;39;49");
-        assert!(!style.bold);
-        assert!(!style.dim);
-        assert!(!style.italic);
-        assert!(!style.underline);
-        assert!(!style.blink);
-        assert!(!style.inverse);
-        assert!(!style.hidden);
-        assert!(!style.strike);
+        assert!(style.flags.is_empty());
         assert_eq!(style.fg, Color::Foreground);
         assert_eq!(style.bg, Color::Background);
 
         sgr(&mut style, b"6");
-        assert!(style.blink);
+        assert!(style.flags.contains(StyleFlags::BLINK));
         sgr(&mut style, b"25");
-        assert!(!style.blink);
+        assert!(!style.flags.contains(StyleFlags::BLINK));
 
         sgr(&mut style, b"91;104;21");
         assert_eq!(style.fg, Color::Indexed(9));
         assert_eq!(style.bg, Color::Indexed(12));
-        assert!(style.underline);
+        assert!(style.flags.contains(StyleFlags::UNDERLINE));
 
         sgr(&mut style, b"4:0");
-        assert!(!style.underline);
+        assert!(!style.flags.contains(StyleFlags::UNDERLINE));
         sgr(&mut style, b"4:3");
-        assert!(style.underline);
+        assert!(style.flags.contains(StyleFlags::UNDERLINE));
 
         sgr(&mut style, b"1;31");
         sgr(&mut style, b"");
@@ -318,8 +302,8 @@ mod tests {
         assert_eq!(style.fg, Color::Rgb(10, 20, 30));
         assert_eq!(style.bg, Color::Rgb(255, 0, 1));
         assert_eq!(style.underline_color, Color::Indexed(42));
-        assert!(style.underline);
-        assert!(style.bold);
+        assert!(style.flags.contains(StyleFlags::UNDERLINE));
+        assert!(style.flags.contains(StyleFlags::BOLD));
 
         sgr(&mut style, b"38;5;196;48:5:21");
         assert_eq!(style.fg, Color::Indexed(196));

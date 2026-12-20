@@ -16,7 +16,7 @@ use pangocairo::pango::{self, prelude::*};
 use crate::config::CursorConfig;
 use crate::cursor::{Cursor, Frame};
 use crate::graphics::Layer;
-use crate::model::{Cell, Color, Colors, CursorShape, Style, WindowSize};
+use crate::model::{Cell, Color, Colors, CursorShape, Extra, Style, StyleFlags, WindowSize};
 use crate::palette;
 use crate::terminal::Terminal;
 
@@ -26,8 +26,6 @@ mod layouts;
 const FONT_FEATURES: &str = "liga=0,clig=0,calt=0,kern=0";
 /// Kitty graphics placeholder cell.
 const PLACEHOLDER: char = '\u{10eeee}';
-/// Maximum combining-mark bytes retained in a row snapshot (three scalars).
-const EXTRA_BYTES: usize = 12;
 
 /// Grid placement inside the physical-pixel surface.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,31 +42,26 @@ struct CellSnapshot {
     width: u8,
     selected: bool,
     style: Style,
-    extra: [u8; EXTRA_BYTES],
-    extra_len: u8,
+    extra: Extra,
 }
 
 impl CellSnapshot {
     fn new(term: &Terminal, cells: &[Cell], x: usize, y: usize) -> Self {
         let cell = &cells[x];
-        let mut extra = [0u8; EXTRA_BYTES];
-        let bytes: &str = &cell.extra;
-        let bytes = bytes.as_bytes();
-        let len = bytes.len().min(EXTRA_BYTES);
-        extra[..len].copy_from_slice(&bytes[..len]);
-        debug_assert_eq!(bytes.len(), len, "combining marks exceed snapshot capacity");
         Self {
             ch: cell.ch,
             width: cell.width,
             selected: is_selected(term, cells, x, y),
             style: cell.style,
-            extra,
-            extra_len: len as u8,
+            extra: cell.extra,
         }
     }
 
     fn has_blink(self) -> bool {
-        self.width != 0 && self.ch != PLACEHOLDER && !self.style.hidden && self.style.blink
+        self.width != 0
+            && self.ch != PLACEHOLDER
+            && !self.style.flags.contains(StyleFlags::HIDDEN)
+            && self.style.flags.contains(StyleFlags::BLINK)
     }
 }
 
@@ -747,7 +740,7 @@ impl Renderer {
                     let start = x;
                     let style = cell.style;
                     let (fg, bg) = cell_colors(term, cell, selected);
-                    let run_fg = dimmed(fg, bg, style.dim);
+                    let run_fg = dimmed(fg, bg, style.flags.contains(StyleFlags::DIM));
                     self.text_buf.clear();
                     self.text_buf.push(cell.ch);
                     x += 1;
@@ -811,7 +804,11 @@ impl Renderer {
             return Ok(());
         }
         let (fg, bg) = cell_colors(term, cell, selected);
-        let fg = dimmed(fg_override.unwrap_or(fg), bg, cell.style.dim);
+        let fg = dimmed(
+            fg_override.unwrap_or(fg),
+            bg,
+            cell.style.flags.contains(StyleFlags::DIM),
+        );
 
         self.text_buf.clear();
         self.text_buf.push(cell.ch);
@@ -837,12 +834,12 @@ impl Renderer {
         style: Style,
         fg: u32,
     ) -> Result<(), Box<dyn Error>> {
-        if style.strike {
+        if style.flags.contains(StyleFlags::STRIKE) {
             set_rgb(&self.cr, fg);
             let y = top + (self.cell_height / 2.0).floor();
             self.fill_rect(left, y, width, self.line)?;
         }
-        if style.underline {
+        if style.flags.contains(StyleFlags::UNDERLINE) {
             let color = if style.underline_color == Color::Foreground {
                 fg
             } else {
@@ -1062,7 +1059,9 @@ impl Renderer {
     }
 
     fn cell_visible(&self, cell: &Cell) -> bool {
-        !cell.style.hidden && cell.ch != PLACEHOLDER && !(cell.style.blink && !self.blink_on)
+        !cell.style.flags.contains(StyleFlags::HIDDEN)
+            && cell.ch != PLACEHOLDER
+            && !(cell.style.flags.contains(StyleFlags::BLINK) && !self.blink_on)
     }
 }
 
@@ -1093,7 +1092,8 @@ fn show_layout_at(
 }
 
 fn font_variant(style: Style) -> usize {
-    usize::from(style.bold) | (usize::from(style.italic) << 1)
+    usize::from(style.flags.contains(StyleFlags::BOLD))
+        | (usize::from(style.flags.contains(StyleFlags::ITALIC)) << 1)
 }
 
 fn selection_touches_row(bounds: Option<(usize, usize, usize, usize)>, y: usize) -> bool {
@@ -1133,7 +1133,7 @@ fn cell_colors(term: &Terminal, cell: &Cell, selected: bool) -> (u32, u32) {
     }
     let mut fg = resolve_default(cell.style.fg, &term.colors, term.reverse);
     let mut bg = resolve_default(cell.style.bg, &term.colors, term.reverse);
-    if cell.style.inverse {
+    if cell.style.flags.contains(StyleFlags::INVERSE) {
         std::mem::swap(&mut fg, &mut bg);
     }
     (fg, bg)
@@ -1170,7 +1170,7 @@ fn is_ascii_cell(cell: &Cell) -> bool {
         && cell.extra.is_empty()
         && cell.ch.is_ascii()
         && !cell.ch.is_ascii_control()
-        && !cell.style.hidden
+        && !cell.style.flags.contains(StyleFlags::HIDDEN)
 }
 
 #[cfg(test)]
@@ -1178,6 +1178,12 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn cell_snapshot_stays_compact() {
+        assert!(std::mem::size_of::<CellSnapshot>() <= 32);
+        assert!(std::mem::size_of::<Cell>() <= 32);
+    }
 
     fn setup(cols: u16, rows: u16, scale: f64, input: &[u8]) -> (Renderer, Terminal, (u16, u16)) {
         let renderer = Renderer::new("Monospace 12", scale).unwrap();
