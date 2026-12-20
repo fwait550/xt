@@ -649,6 +649,13 @@ impl Terminal {
                 .unwrap_or(false)
     }
 
+    fn wrap_line(&mut self) {
+        let y = self.screen().cursor.y;
+        self.screen_mut().grid.mark_wrapped(y);
+        self.screen_mut().cursor.x = 0;
+        self.advance(1);
+    }
+
     fn print_ascii(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -673,9 +680,7 @@ impl Terminal {
             let mut y = y;
             let mut x = x;
             if wrap {
-                self.screen_mut().grid.mark_wrapped(y);
-                self.screen_mut().cursor.x = 0;
-                self.advance(1);
+                self.wrap_line();
                 y = self.screen().cursor.y;
                 x = 0;
             }
@@ -761,6 +766,12 @@ impl Terminal {
                 let count = chars.len().min(limit);
                 self.write_wide_run(&chars[..count]);
                 chars = &chars[count..];
+            } else if !self.insert
+                && self.single_shift.is_none()
+                && self.wrap
+                && self.screen().grid.cols >= 2
+            {
+                self.wrap_line();
             } else {
                 self.print_char(chars[0]);
                 chars = &chars[1..];
@@ -836,10 +847,7 @@ impl Terminal {
         let mut x = cur_x;
         if cur_wrap || x + cell_width > cols {
             if self.wrap {
-                let y = self.screen().cursor.y;
-                self.screen_mut().grid.mark_wrapped(y);
-                self.screen_mut().cursor.x = 0;
-                self.advance(1);
+                self.wrap_line();
                 x = 0;
             } else {
                 x = x.min(cols - cell_width);
@@ -3009,5 +3017,125 @@ mod tests {
             graphics.graphics().is_empty(),
             graphics_split.graphics().is_empty()
         );
+    }
+
+    #[test]
+    fn mixed_ascii_wide_wrap_matches_byte_feed() {
+        let cases: [(&[u8], u16, u16); 11] = [
+            ("abcd中文字符测试".as_bytes(), 5, 4),
+            ("abcd中文字".as_bytes(), 4, 4),
+            ("ab中文字符".as_bytes(), 2, 5),
+            ("中a文b字c，。！？\r\nx中y文\r\n".as_bytes(), 3, 5),
+            ("\x1b[?7labcd中文字符".as_bytes(), 5, 3),
+            ("\x1b[4habcd中文字\x1b[4l".as_bytes(), 5, 3),
+            ("\x1b)0\x1bNab中文cd\x1b[0m".as_bytes(), 4, 4),
+            (
+                "\x1b[31mab\x1b[0m中\x1b[1;34m文\x1b[0m字\r\n".as_bytes(),
+                5,
+                4,
+            ),
+            ("abcd中\x1b[2bX".as_bytes(), 5, 4),
+            (
+                "\x1b[2;3r\x1b[?6habcd中文字\r\n1中文\r\n\x1b[r".as_bytes(),
+                4,
+                4,
+            ),
+            ("main\x1b[?1049habcd中文字\x1b[?1049l尾".as_bytes(), 5, 3),
+        ];
+        for (stream, cols, rows) in cases {
+            let (mut whole, mut split) = (terminal(cols, rows), terminal(cols, rows));
+            whole.feed(stream);
+            for byte in stream {
+                split.feed(std::slice::from_ref(byte));
+            }
+            assert_same_terminal(&mut whole, &mut split, usize::from(rows));
+        }
+
+        let mut one_col_left = terminal(5, 3);
+        one_col_left.feed(b"abcd");
+        one_col_left.feed("中文字".as_bytes());
+        assert_eq!(line(&one_col_left, 0), "abcd");
+        assert!(one_col_left.row(0).wrapped);
+        assert_eq!(line(&one_col_left, 1), "中文");
+        assert!(one_col_left.row(1).wrapped);
+        assert_eq!(line(&one_col_left, 2), "字");
+        assert_eq!(one_col_left.cursor(), Some((2, 2)));
+
+        let mut pending = terminal(4, 3);
+        pending.feed(b"abcd");
+        pending.feed("中文字".as_bytes());
+        assert!(pending.row(0).wrapped);
+        assert_eq!(line(&pending, 1), "中文");
+        assert!(pending.row(1).wrapped);
+        assert_eq!(line(&pending, 2), "字");
+        assert_eq!(pending.cursor(), Some((2, 2)));
+
+        let mut selected = terminal(5, 3);
+        selected.feed(b"abcd");
+        selected.start_selection(0, 0);
+        selected.update_selection(1, 0);
+        selected.feed("中文字".as_bytes());
+        assert_eq!(selected.selection_bounds(), None);
+
+        let red = b"\x1b_Ga=T,f=24,i=42,s=1,v=1,C=1;/wAA\x1b\\";
+        let mut graphics = terminal(5, 2);
+        graphics.feed(red);
+        graphics.feed(b"abcd");
+        graphics.feed("中文字".as_bytes());
+        let mut graphics_split = terminal(5, 2);
+        graphics_split.feed(red);
+        graphics_split.feed(b"abcd");
+        for byte in "中文字".as_bytes() {
+            graphics_split.feed(std::slice::from_ref(byte));
+        }
+        assert_same_terminal(&mut graphics, &mut graphics_split, 2);
+        assert_eq!(
+            graphics.graphics().has_absolute(),
+            graphics_split.graphics().has_absolute()
+        );
+        assert_eq!(
+            graphics.graphics().is_empty(),
+            graphics_split.graphics().is_empty()
+        );
+    }
+
+    #[test]
+    fn long_wide_nonfirst_row_odd_cols_and_two_col_ascii_wrap() {
+        let text = "中文字符测试".repeat(20);
+        let stream = format!("ab\r\n{text}");
+        for (cols, rows, first_row, last_row, cursor) in [
+            (3u16, 121usize, "中", 120usize, (2usize, 120usize)),
+            (5, 61, "中文", 60, (4, 60)),
+            (7, 41, "中文字", 40, (6, 40)),
+        ] {
+            let (mut whole, mut split) = (terminal(cols, rows as u16), terminal(cols, rows as u16));
+            whole.feed(stream.as_bytes());
+            for byte in stream.as_bytes() {
+                split.feed(std::slice::from_ref(byte));
+            }
+            assert_same_terminal(&mut whole, &mut split, rows);
+            assert_eq!(line(&whole, 0), "ab");
+            assert_eq!(line(&whole, 1), first_row);
+            assert!(whole.row(1).wrapped);
+            assert!(whole.row(last_row - 1).wrapped);
+            assert!(!whole.row(last_row).wrapped);
+            assert_eq!(whole.cursor(), Some(cursor));
+        }
+
+        let ascii = b"ab\r\nabc\r\ndef\r\n";
+        let (mut whole, mut split) = (terminal(2, 6), terminal(2, 6));
+        whole.feed(ascii);
+        for byte in ascii {
+            split.feed(std::slice::from_ref(byte));
+        }
+        assert_same_terminal(&mut whole, &mut split, 6);
+        assert_eq!(line(&whole, 0), "ab");
+        assert_eq!(line(&whole, 1), "ab");
+        assert!(whole.row(1).wrapped);
+        assert_eq!(line(&whole, 2), "c");
+        assert_eq!(line(&whole, 3), "de");
+        assert!(whole.row(3).wrapped);
+        assert_eq!(line(&whole, 4), "f");
+        assert_eq!(whole.cursor(), Some((0, 5)));
     }
 }
