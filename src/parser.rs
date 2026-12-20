@@ -267,14 +267,22 @@ impl Parser {
             match self.state {
                 State::Ground => {
                     if b < 0x80 {
-                        let rest = &bytes[i..];
-                        let len = ascii_run(rest);
-                        if rest[len..].starts_with(b"\r\n") {
-                            emit(Event::AsciiLine(&rest[..len]));
-                            i += len + 2;
-                        } else {
-                            emit(Event::Ascii(&rest[..len]));
-                            i += len;
+                        // Consume consecutive printable ASCII lines here; a
+                        // non-CRLF tail falls back to Ascii without rescanning.
+                        loop {
+                            let rest = &bytes[i..];
+                            let len = ascii_run(rest);
+                            if rest[len..].starts_with(b"\r\n") {
+                                emit(Event::AsciiLine(&rest[..len]));
+                                i += len + 2;
+                                if i >= bytes.len() || !is_printable(bytes[i]) {
+                                    break;
+                                }
+                            } else {
+                                emit(Event::Ascii(&rest[..len]));
+                                i += len;
+                                break;
+                            }
                         }
                     } else if self.have == 0 {
                         let count = decode_wide(&bytes[i..], &mut chars);
@@ -1719,6 +1727,82 @@ mod tests {
 
         assert_chunked_consistent(
             b"ab\r\ncd\r\n\x07x\r\n\x1b[31my\r\n\xe4\xb8\xad\r\n\x1b[1\r\n;2m",
+        );
+    }
+
+    #[test]
+    fn ascii_line_blocks_emit_complete_lines_and_fallbacks() {
+        let mut step = 0;
+        Parser::default().advance(b"one\r\ntwo\r\nthree\r\nx", |event| {
+            match step {
+                0 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"one")),
+                1 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"two")),
+                2 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"three")),
+                3 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"x")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 4);
+
+        let mut step = 0;
+        Parser::default().advance(b"one\r\n\r\ntwo\r\n", |event| {
+            match step {
+                0 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"one")),
+                1 => assert!(matches!(event, Event::Control(b'\r'))),
+                2 => assert!(matches!(event, Event::Control(b'\n'))),
+                3 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"two")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 4);
+
+        let mut step = 0;
+        Parser::default().advance(b"head\r\nbody\x07tail\r\n", |event| {
+            match step {
+                0 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"head")),
+                1 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"body")),
+                2 => assert!(matches!(event, Event::Control(7))),
+                3 => assert!(matches!(event, Event::AsciiLine(bytes) if bytes == b"tail")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 4);
+    }
+
+    #[test]
+    fn ascii_line_blocks_match_chunks_and_bytewise() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"one\r\ntwo\r\nthree\r\n");
+        stream.extend_from_slice(b"\r\nafter-empty\r\n");
+        stream.extend_from_slice(b"del\x7fcontinued\r\n");
+        stream.extend_from_slice(b"before-esc\x1b[31mred\x1b[0m\r\n");
+        stream.extend_from_slice(b"before-can\x18after-sub\x1aafter-crlf\r\n");
+        stream.extend_from_slice("before-unicode\r\n中文🙂\r\n".as_bytes());
+        stream.extend_from_slice(b"tail-without-crlf");
+        assert_chunked_consistent(&stream);
+
+        let mut long_fallback = b"head\r\n".to_vec();
+        long_fallback.extend_from_slice(&[b'A'; 300]);
+        long_fallback.extend_from_slice(b"\x1b[6n");
+        assert_chunked_consistent(&long_fallback);
+
+        let chunks: [&[u8]; 5] = [
+            b"first\r\nsecond\r",
+            b"\nthird\r",
+            b"\n",
+            b"\xf0\x9f",
+            b"\x99\x82tail\r\n",
+        ];
+        let mut whole = Vec::new();
+        for chunk in chunks {
+            whole.extend_from_slice(chunk);
+        }
+        assert_eq!(
+            feed_all(&mut Parser::default(), &chunks),
+            feed(&mut Parser::default(), &whole)
         );
     }
 }
