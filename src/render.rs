@@ -129,10 +129,18 @@ impl Text {
         if text.is_empty() || target_width <= 0.0 {
             return Ok(());
         }
-        let (layout, measured, layout_baseline) =
-            self.layouts.get(&self.layout, &self.fonts, variant, text);
+        let (layout, line, measured, layout_baseline) =
+            self.layouts
+                .get_line(&self.layout, &self.fonts, variant, text);
+        let paint = match line {
+            Some(line) => LayoutPaint::Line {
+                line,
+                baseline: layout_baseline,
+            },
+            None => LayoutPaint::Layout(layout),
+        };
         let y = top + self.baseline - layout_baseline;
-        show_layout_at(cr, &layout, y, left, target_width, measured)
+        show_layout_at(cr, paint, y, left, target_width, measured)
     }
 }
 
@@ -1026,7 +1034,7 @@ impl Renderer {
         let baseline_y = top + self.text.baseline - layout_baseline;
         show_layout_at(
             &self.cr,
-            &self.text.layout,
+            LayoutPaint::Layout(&self.text.layout),
             baseline_y,
             left,
             width,
@@ -1065,9 +1073,18 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LayoutPaint<'a> {
+    Layout(&'a pango::Layout),
+    Line {
+        line: &'a pango::LayoutLine,
+        baseline: f64,
+    },
+}
+
 fn show_layout_at(
     cr: &Context,
-    layout: &pango::Layout,
+    paint: LayoutPaint<'_>,
     y: f64,
     left: f64,
     target_width: f64,
@@ -1076,17 +1093,25 @@ fn show_layout_at(
     if measured <= 0 || target_width <= 0.0 {
         return Ok(());
     }
+    let baseline = match paint {
+        LayoutPaint::Layout(_) => 0.0,
+        LayoutPaint::Line { baseline, .. } => baseline,
+    };
+    let draw = |context: &Context| match paint {
+        LayoutPaint::Layout(layout) => pangocairo::functions::show_layout(context, layout),
+        LayoutPaint::Line { line, .. } => pangocairo::functions::show_layout_line(context, line),
+    };
     let scale_x = target_width / f64::from(measured);
     if (scale_x - 1.0).abs() > 0.001 {
         cr.save()?;
         cr.translate(left, y);
         cr.scale(scale_x, 1.0);
-        cr.move_to(0.0, 0.0);
-        pangocairo::functions::show_layout(cr, layout);
+        cr.move_to(0.0, baseline);
+        draw(cr);
         cr.restore()?;
     } else {
-        cr.move_to(left, y);
-        pangocairo::functions::show_layout(cr, layout);
+        cr.move_to(left, y + baseline);
+        draw(cr);
     }
     Ok(())
 }
@@ -1263,6 +1288,74 @@ mod tests {
             .clone();
         let damage = renderer.damage().to_vec();
         (damage, image)
+    }
+
+    #[test]
+    fn direct_single_line_matches_show_layout_for_representative_text() {
+        let scale = 1.25;
+        let mut renderer = Renderer::new("Monospace 12", scale).unwrap();
+        let baseline_offset = renderer.text.baseline;
+        let width = 160;
+        let height = 64;
+        let top = 7.3;
+        let left = 12.5;
+        let origin = (3.5, 4.25);
+
+        for (text, variant, width_factor) in [
+            ("A", 0, 1.0),
+            ("中", 0, 1.0),
+            ("中文", 1, 1.0),
+            ("e\u{301}", 2, 1.0),
+            ("😀", 0, 1.0),
+            ("שלום", 0, 1.0),
+            ("abcאבג", 3, 1.0),
+            ("中A", 0, 0.5),
+            ("abc", 0, 1.5),
+        ] {
+            let (layout, line, measured, layout_baseline) = renderer.text.layouts.get_line(
+                &renderer.text.layout,
+                &renderer.text.fonts,
+                variant,
+                text,
+            );
+            let line = line.unwrap_or_else(|| panic!("{text:?} should have a cached line"));
+            let y = top + baseline_offset - layout_baseline;
+            let target_width = f64::from(measured) * width_factor;
+            let render = |draw_line: bool| {
+                let surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+                let cr = Context::new(&surface).unwrap();
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.paint().unwrap();
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                cr.translate(origin.0, origin.1);
+                let paint = if draw_line {
+                    LayoutPaint::Line {
+                        line,
+                        baseline: layout_baseline,
+                    }
+                } else {
+                    LayoutPaint::Layout(layout)
+                };
+                show_layout_at(&cr, paint, y, left, target_width, measured).unwrap();
+                drop(cr);
+                let mut bytes = Vec::new();
+                surface.with_data(|data| bytes = data.to_vec()).unwrap();
+                bytes
+            };
+            let expected = render(false);
+            let actual = render(true);
+            assert!(
+                expected == actual,
+                "text={text:?} variant={variant} width_factor={width_factor}"
+            );
+        }
+
+        let (_, broken_line, _, _) =
+            renderer
+                .text
+                .layouts
+                .get_line(&renderer.text.layout, &renderer.text.fonts, 0, "a\nb");
+        assert!(broken_line.is_none(), "line breaks must fall back");
     }
 
     #[test]

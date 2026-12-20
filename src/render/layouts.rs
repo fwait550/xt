@@ -17,12 +17,28 @@ const WAYS: usize = 2;
 const MAX_TEXT_BYTES: usize = 64;
 
 struct Slot {
+    // Dropped before `layout`: the line handle only bumps the line refcount and
+    // must never keep the owning layout alive.
+    line: Option<pango::LayoutLine>,
     variant: usize,
     text: Box<str>,
     layout: pango::Layout,
     width: i32,
     baseline: f64,
     stamp: u64,
+}
+
+fn single_line(layout: &pango::Layout, text: &str) -> Option<pango::LayoutLine> {
+    let line_break = text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    });
+    if line_break || layout.line_count() != 1 {
+        return None;
+    }
+    layout.line_readonly(0)
 }
 
 struct Set {
@@ -54,6 +70,7 @@ impl Layouts {
     /// `prototype` is copied on misses and never modified. Texts longer than
     /// [`MAX_TEXT_BYTES`] go through one reusable scratch layout and are not
     /// cached. Cache hits check the exact text and variant after hashing.
+    #[cfg(test)]
     pub(super) fn get(
         &mut self,
         prototype: &pango::Layout,
@@ -61,6 +78,23 @@ impl Layouts {
         variant: usize,
         text: &str,
     ) -> (pango::Layout, i32, f64) {
+        let (layout, _, width, baseline) = self.get_line(prototype, fonts, variant, text);
+        (layout.clone(), width, baseline)
+    }
+
+    /// Return a cached layout and, when suitable, its single-line handle.
+    ///
+    /// Long scratch layouts are mutated in place on every call, so their line
+    /// handles are never cached and they fall back to full layout drawing.
+    /// Returned references borrow from the cache; no layout or line handles
+    /// are cloned on a hit.
+    pub(super) fn get_line<'a>(
+        &'a mut self,
+        prototype: &pango::Layout,
+        fonts: &[pango::FontDescription; 4],
+        variant: usize,
+        text: &str,
+    ) -> (&'a pango::Layout, Option<&'a pango::LayoutLine>, i32, f64) {
         let variant = variant.min(fonts.len() - 1);
 
         if text.len() > MAX_TEXT_BYTES {
@@ -69,19 +103,20 @@ impl Layouts {
             scratch.set_text(text);
             let (width, _) = scratch.pixel_size();
             let baseline = f64::from(scratch.baseline()) / f64::from(pango::SCALE);
-            return (scratch.clone(), width, baseline);
+            return (&*scratch, None, width, baseline);
         }
 
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         let set = &mut self.sets[slot_index(variant, text)];
-        if let Some(slot) = set
+        if let Some(index) = set
             .slots
-            .iter_mut()
-            .find(|slot| slot.variant == variant && slot.text.as_ref() == text)
+            .iter()
+            .position(|slot| slot.variant == variant && slot.text.as_ref() == text)
         {
-            slot.stamp = stamp;
-            return (slot.layout.clone(), slot.width, slot.baseline);
+            set.slots[index].stamp = stamp;
+            let slot = &set.slots[index];
+            return (&slot.layout, slot.line.as_ref(), slot.width, slot.baseline);
         }
 
         let layout = prototype.copy();
@@ -89,8 +124,9 @@ impl Layouts {
         layout.set_text(text);
         let (width, _) = layout.pixel_size();
         let baseline = f64::from(layout.baseline()) / f64::from(pango::SCALE);
-        let handle = layout.clone();
+        let line = single_line(&layout, text);
         let slot = Slot {
+            line,
             variant,
             text: Box::from(text),
             layout,
@@ -98,11 +134,13 @@ impl Layouts {
             baseline,
             stamp,
         };
-        if set.slots.len() < WAYS {
+        let index = if set.slots.len() < WAYS {
             if set.slots.is_empty() {
                 set.slots.reserve(WAYS);
             }
+            let index = set.slots.len();
             set.slots.push(slot);
+            index
         } else {
             // Two-way LRU: replace the slot with the older timestamp.
             let victim = if set.slots[1].stamp < set.slots[0].stamp {
@@ -111,8 +149,10 @@ impl Layouts {
                 0
             };
             set.slots[victim] = slot;
-        }
-        (handle, width, baseline)
+            victim
+        };
+        let slot = &set.slots[index];
+        (&slot.layout, slot.line.as_ref(), slot.width, slot.baseline)
     }
 }
 
@@ -215,6 +255,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_line_handles_are_cached_and_line_breaks_fall_back() {
+        let prototype = configured_prototype(1.0);
+        let fonts = test_fonts();
+        let mut cache = Layouts::default();
+        let (width, baseline) = {
+            let (layout, line, width, baseline) = cache.get_line(&prototype, &fonts, 0, "中");
+            let line = line.expect("single-line handle");
+            assert_eq!(layout.line_count(), 1);
+            assert!(!line.runs().is_empty());
+            (width, baseline)
+        };
+        let set = slot_index(0, "中");
+        assert!(cache.sets[set].slots.iter().any(|slot| {
+            slot.variant == 0 && slot.text.as_ref() == "中" && slot.line.is_some()
+        }));
+
+        {
+            let (_, hit_line, hit_width, hit_baseline) =
+                cache.get_line(&prototype, &fonts, 0, "中");
+            assert!(hit_line.is_some());
+            assert_eq!((hit_width, hit_baseline), (width, baseline));
+        }
+
+        {
+            let (_, broken_line, _, _) = cache.get_line(&prototype, &fonts, 0, "a\nb");
+            assert!(broken_line.is_none());
+        }
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        {
+            let (_, long_line, _, _) = cache.get_line(&prototype, &fonts, 0, long.as_str());
+            assert!(long_line.is_none());
+        }
+
+        let (cached, cached_width, cached_baseline) = cache.get(&prototype, &fonts, 0, "中");
+        assert_eq!(cached.text().as_str(), "中");
+        assert_eq!((cached_width, cached_baseline), (width, baseline));
     }
 
     #[test]
