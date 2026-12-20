@@ -1422,8 +1422,9 @@ impl Terminal {
         if mode == 2 {
             let size = self.size;
             let screen = self.screen_mut();
-            if !screen.graphics.is_empty() {
-                screen.graphics.clear_visible(size);
+            let (grid, graphics) = (&screen.grid, &mut screen.graphics);
+            if !graphics.is_empty() {
+                graphics.clear_visible(size, Some(grid));
             }
         }
         let (cols, rows, cur_x, cur_y, bg) = {
@@ -1718,9 +1719,8 @@ impl Terminal {
             } else {
                 &mut self.normal
             };
-            screen
-                .graphics
-                .execute(apc, (cursor_x, cursor_y), size, colors, replies)
+            let (grid, graphics) = (&screen.grid, &mut screen.graphics);
+            graphics.execute(apc, (cursor_x, cursor_y), size, colors, replies, Some(grid))
         };
         if let Some((cols_moved, rows_moved)) = movement {
             let right = cursor_x.saturating_add(cols_moved);

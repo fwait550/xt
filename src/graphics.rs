@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use pangocairo::cairo::{Antialias, Context, ImageSurface};
 
+use crate::grid::Grid;
 use crate::model::{Color, Colors, Row, WindowSize};
 use crate::terminal::Terminal;
 use animation::Animation;
@@ -754,6 +755,7 @@ impl Graphics {
         cursor: (usize, usize),
         size: WindowSize,
         colors: &Colors,
+        live_grid: Option<&Grid>,
     ) -> Result<Option<(usize, usize)>, Error> {
         match command.a {
             b'T' | b't' | b'q' | b'f' => {
@@ -769,7 +771,7 @@ impl Graphics {
             return self.place(u64::from(command.i), command, cursor, size);
         }
         if command.a == b'd' && command.d != b'f' && command.d != b'F' {
-            self.delete(command, cursor, size);
+            self.delete(command, cursor, size, live_grid);
             return Ok(None);
         }
         let key = u64::from(command.i);
@@ -820,7 +822,13 @@ impl Graphics {
         Ok(None)
     }
 
-    fn delete(&mut self, command: &Command, cursor: (usize, usize), size: WindowSize) {
+    fn delete(
+        &mut self,
+        command: &Command,
+        cursor: (usize, usize),
+        size: WindowSize,
+        live_grid: Option<&Grid>,
+    ) {
         let kind = command.d.to_ascii_lowercase();
         let free = kind != command.d;
         let rows = i64::from(size.num_lines);
@@ -830,6 +838,28 @@ impl Graphics {
         let cell = CellSize::from_window(size);
         let cursor_x = i64::try_from(cursor.0).unwrap_or(i64::MAX);
         let cursor_y = i64::try_from(cursor.1).unwrap_or(i64::MAX);
+        // Relative children of virtual parents resolve against the live
+        // screen's placeholder cells for coordinate deletes. Other placement
+        // chains use their stored positions without scanning the grid.
+        let anchors: HashMap<u64, Point> = if !targeted
+            && kind != b'z'
+            && self.placements.iter().any(|placement| placement.virtual_)
+            && self
+                .placements
+                .iter()
+                .any(|placement| !placement.virtual_ && placement.parent.is_some())
+        {
+            live_grid
+                .map(|grid| {
+                    build_spans(&self.placements, 0, grid.cols, grid.rows, |y| {
+                        Some(grid.live(y))
+                    })
+                    .anchors
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let len = self.placements.len();
         for index in 0..len {
             if targeted {
@@ -849,7 +879,9 @@ impl Graphics {
             }
             let removed = {
                 let placement = &self.placements[index];
-                if let Some(position) = position_in(&self.placements, placement, &HashMap::new()) {
+                if kind == b'z' {
+                    placement.z == command.z
+                } else if let Some(position) = position_in(&self.placements, placement, &anchors) {
                     let geometry = placement.geometry(cell);
                     let left = position.x;
                     let right = position.x.saturating_add(i64::from(geometry.cols));
@@ -871,7 +903,6 @@ impl Graphics {
                         b'p' | b'q' => at_x && at_y && (kind != b'q' || placement.z == command.z),
                         b'x' => at_x,
                         b'y' => at_y,
-                        b'z' => placement.z == command.z,
                         _ => false,
                     }
                 } else {
@@ -900,9 +931,9 @@ impl Graphics {
         }
     }
 
-    pub fn clear_visible(&mut self, size: WindowSize) {
+    pub fn clear_visible(&mut self, size: WindowSize, live_grid: Option<&Grid>) {
         let command = Command::default();
-        self.delete(&command, (0, 0), size);
+        self.delete(&command, (0, 0), size, live_grid);
         self.bump_revision();
     }
 
@@ -1154,9 +1185,10 @@ impl Graphics {
         size: WindowSize,
         colors: &Colors,
         replies: &mut Vec<u8>,
+        live_grid: Option<&Grid>,
     ) -> Option<(usize, usize)> {
         self.bump_revision();
-        let result = self.execute_inner(apc, cursor, size, colors, replies);
+        let result = self.execute_inner(apc, cursor, size, colors, replies, live_grid);
         if self.pending.is_none() {
             self.cancel();
         }
@@ -1170,6 +1202,7 @@ impl Graphics {
         size: WindowSize,
         colors: &Colors,
         replies: &mut Vec<u8>,
+        live_grid: Option<&Grid>,
     ) -> Option<(usize, usize)> {
         let split = apc
             .iter()
@@ -1207,7 +1240,7 @@ impl Graphics {
                 self.cancel();
             }
         }
-        let motion = match self.dispatch(&mut command, payload, cursor, size, colors) {
+        let motion = match self.dispatch(&mut command, payload, cursor, size, colors, live_grid) {
             Ok(motion) => motion,
             Err(error) => {
                 command.reply(replies, Some(error));
@@ -1245,7 +1278,7 @@ mod tests {
         size: WindowSize,
         replies: &mut Vec<u8>,
     ) -> Option<(usize, usize)> {
-        graphics.execute(apc, cursor, size, &COLORS, replies)
+        graphics.execute(apc, cursor, size, &COLORS, replies, None)
     }
 
     fn text(replies: &[u8]) -> String {
@@ -1691,7 +1724,7 @@ mod tests {
         history.scroll(0, 2, 1, true, 1, window(10, 2));
         assert_eq!(history.placements.len(), 1);
         assert_eq!(history.placements[0].position.unwrap().y, -1);
-        history.clear_visible(window(10, 2));
+        history.clear_visible(window(10, 2), None);
         assert_eq!(history.placements.len(), 1);
         history.scroll(0, 2, 0, true, 0, window(10, 2));
         assert!(history.placements.is_empty());
@@ -1705,7 +1738,7 @@ mod tests {
             window(10, 2),
             &mut replies,
         );
-        visible.clear_visible(window(10, 2));
+        visible.clear_visible(window(10, 2), None);
         assert!(visible.placements.is_empty());
     }
 
@@ -1762,47 +1795,105 @@ mod tests {
     fn paint_draws_absolute_virtual_and_relative_images() {
         use pangocairo::cairo::Format;
 
-        fn pixel(surface: &mut ImageSurface, x: usize, y: usize) -> u32 {
-            surface.flush();
-            let stride = surface.stride() as usize;
-            let data = surface.data().unwrap();
-            let offset = y * stride + x * 4;
-            u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap())
-        }
-
         let size = window(4, 2);
         let width = i32::from(size.num_cols) * i32::from(size.cell_width);
         let height = i32::from(size.num_lines) * i32::from(size.cell_height);
+        let virtual_image = b"\x1b_Ga=T,i=42,p=6,U=1,c=2,r=1,s=1,v=1,f=24,C=1;/wAA\x1b\\";
+        let child_image = b"\x1b_Ga=T,i=7,p=1,P=42,Q=6,H=1,z=1,s=1,v=1,f=24,c=1,r=1,C=1;AP8A\x1b\\";
+        let placeholders = "\x1b[38;5;42;58;5;6m\u{10eeee}\u{305}\u{10eeee}";
 
         let mut term = Terminal::new(size);
         term.feed(b"\x1b_Ga=T,i=42,s=1,v=1,f=24,c=1,r=1,C=1;/wAA\x1b\\");
         let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
-        surface.data().unwrap().fill(0);
-        {
-            let cr = Context::new(&surface).unwrap();
-            term.graphics().paint(&cr, Layer::AboveText, &term).unwrap();
-        }
-        assert_eq!(pixel(&mut surface, 0, 0), 0xffff_0000);
-        assert_eq!(pixel(&mut surface, 7, 15), 0xffff_0000);
-        assert_eq!(pixel(&mut surface, 8, 0), 0);
+        paint_layer(&term, &mut surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut surface, 0, 0), 0xffff_0000);
+        assert_eq!(pixel_at(&mut surface, 7, 15), 0xffff_0000);
+        assert_eq!(pixel_at(&mut surface, 8, 0), 0);
 
-        let mut virtual_term = Terminal::new(size);
-        virtual_term.feed(b"\x1b_Ga=T,i=42,p=6,U=1,c=2,r=1,s=1,v=1,f=24,C=1;/wAA\x1b\\");
-        virtual_term.feed("\x1b[38;5;42;58;5;6m\u{10eeee}\u{305}\u{10eeee}".as_bytes());
-        virtual_term
-            .feed(b"\x1b_Ga=T,i=7,p=1,P=42,Q=6,H=1,z=1,s=1,v=1,f=24,c=1,r=1,C=1;AP8A\x1b\\");
         let mut virtual_surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
-        virtual_surface.data().unwrap().fill(0);
-        {
-            let cr = Context::new(&virtual_surface).unwrap();
-            virtual_term
-                .graphics()
-                .paint(&cr, Layer::AboveText, &virtual_term)
-                .unwrap();
-        }
-        assert_eq!(pixel(&mut virtual_surface, 4, 8), 0xffff_0000);
-        assert_eq!(pixel(&mut virtual_surface, 12, 8), 0xff00_ff00);
-        assert_eq!(pixel(&mut virtual_surface, 16, 0), 0);
+        let mut virtual_term = Terminal::new(size);
+        virtual_term.feed(virtual_image);
+        virtual_term.feed(placeholders.as_bytes());
+        virtual_term.feed(child_image);
+        paint_layer(&virtual_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xff00_ff00);
+        assert_eq!(pixel_at(&mut virtual_surface, 16, 0), 0);
+
+        // A coordinate delete that misses the child leaves it intact.
+        virtual_term.feed(b"\x1b_Ga=d,d=p,x=1,y=1\x1b\\");
+        paint_layer(&virtual_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xff00_ff00);
+
+        // The live placeholder anchor locates the child at column 2.
+        virtual_term.feed(b"\x1b_Ga=d,d=p,x=2,y=1\x1b\\");
+        paint_layer(&virtual_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xffff_0000);
+        assert!(virtual_term.graphics().has_placeholder_dependency());
+
+        let mut clear_term = Terminal::new(size);
+        clear_term.feed(virtual_image);
+        clear_term.feed(placeholders.as_bytes());
+        clear_term.feed(child_image);
+        // Clear screen uses the live grid and keeps the virtual template while
+        // removing its visible child.
+        clear_term.feed(b"\x1b[2J");
+        assert!(clear_term.graphics().has_placeholder_dependency());
+        clear_term.feed(b"\x1b[1;1H");
+        clear_term.feed(placeholders.as_bytes());
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xffff_0000);
+
+        // Re-place the child and verify d=a also removes it by coordinates.
+        clear_term.feed(child_image);
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xff00_ff00);
+        clear_term.feed(b"\x1b_Ga=d,d=a\x1b\\");
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0xffff_0000);
+        assert!(clear_term.graphics().has_placeholder_dependency());
+
+        // Move the placeholder cells two columns right; the child follows the
+        // new anchor and coordinate deletes must use the current position.
+        clear_term.feed(child_image);
+        clear_term.feed(b"\x1b[1;1H  ");
+        clear_term.feed(placeholders.as_bytes());
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 8), 0);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 8), 0);
+        assert_eq!(pixel_at(&mut virtual_surface, 20, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 28, 8), 0xff00_ff00);
+
+        clear_term.feed(b"\x1b_Ga=d,d=p,x=2,y=1\x1b\\");
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 20, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 28, 8), 0xff00_ff00);
+
+        clear_term.feed(b"\x1b_Ga=d,d=p,x=4,y=1\x1b\\");
+        paint_layer(&clear_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 20, 8), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 28, 8), 0xffff_0000);
+        assert!(clear_term.graphics().has_placeholder_dependency());
+
+        // Coordinate deletes use the live screen while the user views history.
+        let mut history_term = Terminal::new(size);
+        history_term.feed(b"a\r\nb\r\nc\r\n");
+        history_term.feed(b"\x1b[2;1H");
+        history_term.feed(virtual_image);
+        history_term.feed(placeholders.as_bytes());
+        history_term.feed(child_image);
+        history_term.scroll(1);
+        assert_eq!(history_term.view(), 1);
+        history_term.feed(b"\x1b_Ga=d,d=p,x=2,y=2\x1b\\");
+        history_term.scroll(-1);
+        paint_layer(&history_term, &mut virtual_surface, Layer::AboveText);
+        assert_eq!(pixel_at(&mut virtual_surface, 4, 24), 0xffff_0000);
+        assert_eq!(pixel_at(&mut virtual_surface, 12, 24), 0xffff_0000);
+        assert!(history_term.graphics().has_placeholder_dependency());
     }
 
     #[test]
@@ -1849,6 +1940,7 @@ mod tests {
             size,
             &colors,
             &mut replies,
+            None,
         );
         paint_layer(&term, &mut surface, Layer::AboveText);
         {
@@ -1900,6 +1992,7 @@ mod tests {
             size,
             &colors,
             &mut replies,
+            None,
         );
         let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
         paint_layer(&term, &mut surface, Layer::AboveText);
@@ -2066,14 +2159,21 @@ mod tests {
         let mut replies = Vec::new();
         let payload = base64::engine::general_purpose::STANDARD.encode([0u8; 4 * 4 * 3]);
         let command = format!("a=T,i=2,s=4,v=4,f=24,c=1,r=1,C=1;{payload}");
-        term.graphics_mut()
-            .execute(command.as_bytes(), (1, 0), size, &colors, &mut replies);
+        term.graphics_mut().execute(
+            command.as_bytes(),
+            (1, 0),
+            size,
+            &colors,
+            &mut replies,
+            None,
+        );
         term.graphics_mut().execute(
             b"a=p,i=2,q=1,C=1,c=1,r=1",
             (2, 0),
             size,
             &colors,
             &mut replies,
+            None,
         );
         let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
         paint_layer(&term, &mut surface, Layer::AboveText);
@@ -2150,7 +2250,7 @@ mod tests {
         graphics.recolor(&COLORS);
         let recolored = graphics.revision();
         assert_ne!(recolored, scrolled);
-        graphics.clear_visible(size);
+        graphics.clear_visible(size, None);
         let cleared = graphics.revision();
         assert_ne!(cleared, recolored);
         assert!(graphics.is_empty());
