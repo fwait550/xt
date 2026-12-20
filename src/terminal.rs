@@ -152,6 +152,9 @@ impl Point {
     }
 }
 
+/// Selection points use absolute buffer rows (oldest history is 0, visible
+/// start is `grid.view_start()`). Normal scrolling, output, resizing, and
+/// screen switches clear them before those rows can become invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Selection {
     anchor: Point,
@@ -411,7 +414,7 @@ impl Terminal {
     }
 
     pub fn start_selection(&mut self, x: usize, y: usize) {
-        let point = self.clamp_point(x, y);
+        let point = self.selection_point(x, y);
         self.selection = Some(Selection {
             anchor: point,
             end: point,
@@ -419,7 +422,7 @@ impl Terminal {
     }
 
     pub fn update_selection(&mut self, x: usize, y: usize) {
-        let point = self.clamp_point(x, y);
+        let point = self.selection_point(x, y);
         match &mut self.selection {
             Some(selection) => selection.end = point,
             None => {
@@ -437,8 +440,27 @@ impl Terminal {
 
     pub fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
         let selection = self.selection?;
+        let grid = &self.screen().grid;
+        if grid.cols == 0 || grid.rows == 0 {
+            return None;
+        }
+        let top = grid.view_start();
+        let visible_end = top.saturating_add(grid.rows);
         let (first, last) = selection.ordered();
-        Some((first.x, first.y, last.x, last.y))
+        if last.y < top || first.y >= visible_end {
+            return None;
+        }
+        let (x0, y0) = if first.y < top {
+            (0, 0)
+        } else {
+            (first.x.min(grid.cols - 1), first.y - top)
+        };
+        let (x1, y1) = if last.y >= visible_end {
+            (grid.cols - 1, grid.rows - 1)
+        } else {
+            (last.x.min(grid.cols - 1), last.y - top)
+        };
+        Some((x0, y0, x1, y1))
     }
 
     pub fn selected(&self, x: usize, y: usize) -> bool {
@@ -449,7 +471,12 @@ impl Terminal {
         if x >= grid.cols || y >= grid.rows {
             return false;
         }
-        selection.contains(Point { x, y })
+        let top = grid.view_start();
+        let point = Point {
+            x,
+            y: top.saturating_add(y),
+        };
+        selection.contains(point)
     }
 
     pub fn selection_text(&self) -> Option<String> {
@@ -458,10 +485,15 @@ impl Terminal {
         let grid = &self.screen().grid;
         let cols = grid.cols;
         let rows = grid.rows;
-        let last_y = last.y.min(rows.saturating_sub(1));
+        let total = grid.history_len().saturating_add(rows);
+        if total == 0 || first.y >= total {
+            return Some(String::new());
+        }
+        let last_y = last.y.min(total - 1);
+        let mut scratch = Row::default();
         let mut text = String::new();
         for y in first.y..=last_y {
-            let row = grid.row(y);
+            let row = grid.absolute_row(y, &mut scratch);
             let len = row.cells.len();
             let mut start = if y == first.y { first.x } else { 0 }.min(len);
             let mut end = if y == last.y {
@@ -471,18 +503,15 @@ impl Terminal {
             }
             .min(len);
             if start >= end {
-                if y < last_y {
-                    let hard = !row.wrapped || y == last.y;
-                    if hard {
-                        text.push('\n');
-                    }
+                if y < last_y && !row.wrapped {
+                    text.push('\n');
                 }
                 continue;
             }
             if row.cells[start].width == 0 && start > 0 {
                 start -= 1;
             }
-            let hard = !row.wrapped || y == last_y;
+            let hard = !row.wrapped || y == last.y;
             if hard {
                 while end > start {
                     let cell = &row.cells[end - 1];
@@ -506,11 +535,33 @@ impl Terminal {
         Some(text)
     }
 
-    fn clamp_point(&self, x: usize, y: usize) -> Point {
+    pub(crate) fn can_scroll_selection(&self, delta: i32) -> bool {
+        if delta == 0 || self.selection.is_none() || self.using_alt() {
+            return false;
+        }
         let grid = &self.screen().grid;
+        if delta > 0 {
+            grid.view() < grid.history_len()
+        } else {
+            grid.view() > 0
+        }
+    }
+
+    pub(crate) fn scroll_selection(&mut self, delta: i32, x: usize, y: usize) -> bool {
+        if !self.can_scroll_selection(delta) {
+            return false;
+        }
+        self.screen_mut().grid.scroll_view(delta);
+        self.update_selection(x, y);
+        true
+    }
+
+    fn selection_point(&self, x: usize, y: usize) -> Point {
+        let grid = &self.screen().grid;
+        let top = grid.view_start();
         Point {
             x: x.min(grid.cols.saturating_sub(1)),
-            y: y.min(grid.rows.saturating_sub(1)),
+            y: top.saturating_add(y.min(grid.rows.saturating_sub(1))),
         }
     }
 
@@ -2238,6 +2289,92 @@ mod tests {
         clearing.update_selection(0, 0);
         assert_eq!(clearing.cursor(), Some((2, 1)));
         assert!(clearing.selection_text().is_some());
+    }
+
+    #[test]
+    fn selection_scrolls_absolute_rows_and_clips() {
+        let mut term = terminal(5, 2);
+        term.feed(b"0\r\n1\r\n2\r\n3");
+        term.start_selection(0, 1);
+        assert!(term.can_scroll_selection(1));
+        assert!(!term.can_scroll_selection(-1));
+        assert!(!term.can_scroll_selection(0));
+        assert!(term.scroll_selection(1, 0, 0));
+        assert_eq!(term.selection_bounds(), Some((0, 0, 4, 1)));
+        assert!(term.selected(4, 0));
+        assert!(term.selected(0, 1));
+        assert_eq!(term.selection_text().as_deref(), Some("1\n2\n3"));
+        assert!(term.scroll_selection(1, 0, 0));
+        assert_eq!(term.selection_text().as_deref(), Some("0\n1\n2\n3"));
+        assert!(!term.can_scroll_selection(1));
+        assert!(!term.scroll_selection(1, 0, 0));
+        assert_eq!(term.selection_text().as_deref(), Some("0\n1\n2\n3"));
+        assert!(term.can_scroll_selection(-1));
+        assert!(term.scroll_selection(-1, 0, 1));
+        assert_eq!(term.selection_bounds(), Some((0, 1, 4, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("2\n3"));
+        assert!(term.scroll_selection(-1, 0, 0));
+        assert_eq!(term.selection_bounds(), Some((0, 0, 0, 1)));
+        assert!(!term.can_scroll_selection(-1));
+        assert!(!term.scroll_selection(-1, 0, 0));
+
+        let mut up = terminal(5, 2);
+        up.feed(b"0\r\n1\r\n2\r\n3");
+        up.scroll(2);
+        up.start_selection(0, 0);
+        assert!(up.scroll_selection(-1, 4, 1));
+        assert_eq!(up.selection_bounds(), Some((0, 0, 4, 1)));
+        assert_eq!(up.selection_text().as_deref(), Some("0\n1\n2"));
+        assert!(up.scroll_selection(-1, 4, 1));
+        assert_eq!(up.selection_bounds(), Some((0, 0, 4, 1)));
+        assert_eq!(up.selection_text().as_deref(), Some("0\n1\n2\n3"));
+        assert!(!up.can_scroll_selection(-1));
+    }
+
+    #[test]
+    fn selection_absolute_edges_reverse_wide_and_clear() {
+        let mut rev = terminal(4, 2);
+        rev.feed(b"abcd\r\nefgh");
+        rev.start_selection(2, 0);
+        rev.update_selection(1, 1);
+        assert_eq!(rev.selection_bounds(), Some((2, 0, 1, 1)));
+        assert_eq!(rev.selection_text().as_deref(), Some("cd\nef"));
+        rev.update_selection(0, 0);
+        assert_eq!(rev.selection_bounds(), Some((0, 0, 2, 0)));
+        assert!(rev.selected(0, 0));
+        assert!(!rev.selected(3, 0));
+        assert_eq!(rev.selection_text().as_deref(), Some("abc"));
+
+        let mut wrap = terminal(4, 2);
+        wrap.feed("ab中\u{301}D\r\nE\r\nF".as_bytes());
+        wrap.scroll(2);
+        wrap.start_selection(0, 0);
+        assert!(wrap.scroll_selection(-1, 1, 1));
+        assert_eq!(wrap.selection_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(wrap.selection_text().as_deref(), Some("ab中\u{301}D\nE"));
+
+        let mut limits = terminal(5, 2);
+        limits.feed(b"0\r\n1\r\n2\r\n3");
+        assert!(!limits.can_scroll_selection(1));
+        limits.start_selection(0, 0);
+        assert!(limits.can_scroll_selection(1));
+        assert!(limits.scroll_selection(i32::MAX, 4, 1));
+        assert!(!limits.can_scroll_selection(1));
+        assert!(!limits.scroll_selection(1, 0, 0));
+        assert!(limits.can_scroll_selection(-1));
+        assert!(limits.scroll_selection(i32::MIN, 0, 0));
+        assert!(!limits.can_scroll_selection(-1));
+        assert!(limits.scroll_selection(1, 0, 0));
+        assert!(limits.selection_text().is_some());
+        limits.scroll(1);
+        assert_eq!(limits.selection_text(), None);
+        assert!(!limits.can_scroll_selection(-1));
+
+        let mut alt = terminal(5, 2);
+        alt.feed(b"\x1b[?1049h");
+        alt.start_selection(0, 0);
+        assert!(!alt.can_scroll_selection(1));
+        assert!(!alt.scroll_selection(1, 0, 0));
     }
 
     #[test]

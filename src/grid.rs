@@ -1136,10 +1136,30 @@ impl Grid {
         self.history.len()
     }
 
+    /// Absolute index where the viewport starts in all history and live rows.
+    pub(crate) fn view_start(&self) -> usize {
+        self.history.len() - self.view
+    }
+
     /// Row relative to the live screen, ignoring scrollback.
     pub fn live(&self, y: usize) -> &Row {
         assert!(y < self.rows, "row index out of bounds");
         self.visible_row(y)
+    }
+
+    /// Row at an absolute index: oldest history is 0, live rows start at
+    /// `history_len()`. Cached viewport history is borrowed directly;
+    /// off-screen history is decoded into the reusable `scratch` row.
+    pub(crate) fn absolute_row<'a>(&'a self, index: usize, scratch: &'a mut Row) -> &'a Row {
+        if index >= self.history.len() {
+            return self.live(index - self.history.len());
+        }
+        let start = self.view_start();
+        if index >= start && index - start < self.cache.len() {
+            return &self.cache[index - start];
+        }
+        self.history[index].decode_into(scratch, self.cols);
+        scratch
     }
 
     /// Return the glyph immediately before `end_exclusive` on live row `y` as
@@ -1328,7 +1348,7 @@ impl Grid {
             return;
         }
         let cols = self.cols;
-        let start = self.history.len() - self.view;
+        let start = self.view_start();
         let count = self.view.min(self.rows);
         self.cache.truncate(count);
         for i in 0..count {
@@ -2217,6 +2237,51 @@ mod tests {
         assert_eq!(g.history.len(), 0);
         g.scroll_view(1);
         assert_eq!(g.view(), 0);
+    }
+
+    #[test]
+    fn absolute_row_covers_cache_offscreen_live_and_wide_rows() {
+        let mut g = Grid::new(8, 2, 8);
+        g.write_ascii(0, 0, b"0000", Style::default());
+        g.mark_wrapped(0);
+        g.scroll(0, 2, 1, Style::default());
+        g.write_ascii(0, 0, b"1111", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        g.write_ascii(0, 0, b"AB", Style::default());
+        g.put(0, 2, '中', 2, Style::default());
+        g.mark_wrapped(0);
+        g.scroll(0, 2, 1, Style::default());
+        g.write_ascii(0, 0, b"3333", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        g.write_ascii(0, 0, b"LIVE", Style::default());
+        g.write_ascii(1, 0, b"TAIL", Style::default());
+        g.scroll_view(3);
+        let (view, cache_ptr) = (g.view(), g.cache.as_ptr());
+        let live0 = g.live(0) as *const Row;
+        let mut scratch = Row::default();
+        for (i, text, wrapped, cached) in [
+            (0, "0000", true, false),
+            (1, "1111", false, true),
+            (2, "AB", true, true),
+            (3, "3333", false, false),
+            (4, "LIVE", false, false),
+            (5, "TAIL", false, false),
+        ] {
+            let row = g.absolute_row(i, &mut scratch);
+            expect_prefix(row, text);
+            assert_eq!(row.wrapped, wrapped, "row {i}");
+            if cached {
+                assert!(std::ptr::eq(row, &g.cache[i - 1]));
+            }
+            if i == 2 {
+                assert_eq!((row.cells[2].ch, row.cells[2].width), ('中', 2));
+                assert_eq!(row.cells[3].width, 0);
+            }
+        }
+        assert!(std::ptr::eq(g.absolute_row(4, &mut scratch), live0));
+        assert_eq!((g.view(), g.cache.len()), (view, 2));
+        assert!(std::ptr::eq(g.cache.as_ptr(), cache_ptr));
+        assert_eq!(g.cache[1].cells[2].ch, '中');
     }
 
     #[test]

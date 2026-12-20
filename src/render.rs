@@ -1933,6 +1933,60 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_selection_clips_bounds_and_matches_fresh() {
+        let scale = 1.1;
+        let input = concat!(
+            "\x1b[?12l\x1b[?25l",
+            "abcdefgh\r\nabcdefgh\r\nabcdefgh\r\nabcdefgh\r\n",
+            "abcdefgh\r\nabcdefgh\r\nabcdefgh\r\nabcdefgh\r\nabcdefgh",
+        );
+        let (mut renderer, mut term, cell) = setup(8, 4, scale, input.as_bytes());
+        let width = u32::from(cell.0) * 8;
+        let height = u32::from(cell.1) * 4;
+        let row_height = u32::from(cell.1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.start_selection(2, 3);
+        term.update_selection(3, 3);
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(!damage.is_empty());
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(scale, &term, width, height, (0, 0), false, "")
+        );
+
+        assert!(term.scroll_selection(1, 1, 0));
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_bounds(), Some((1, 0, 7, 3)));
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(!damage.is_empty());
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(scale, &term, width, height, (0, 0), false, "")
+        );
+
+        assert!(term.scroll_selection(-1, 2, 3));
+        assert_eq!(term.view(), 0);
+        assert_eq!(term.selection_bounds(), Some((2, 3, 2, 3)));
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(!damage.is_empty());
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(scale, &term, width, height, (0, 0), false, "")
+        );
+
+        term.clear_selection();
+        assert_eq!(term.selection_bounds(), None);
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![3 * row_height..height]);
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(scale, &term, width, height, (0, 0), false, "")
+        );
+    }
+
+    #[test]
     fn styled_combining_wide_incremental_matches_full() {
         let scale = 1.25;
         let (mut incremental, mut incremental_term, cell) =

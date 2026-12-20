@@ -154,6 +154,7 @@ impl App {
         }
         self.terminal.resize(size);
         self.terminal.clear_selection();
+        self.mouse.cancel_drag();
         if let Some(session) = &self.session {
             session.resize(size)?;
         }
@@ -578,6 +579,7 @@ impl ApplicationHandler for App {
         if matches!(
             &event,
             WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
                 | WindowEvent::Focused(false)
@@ -612,6 +614,14 @@ impl ApplicationHandler for App {
         if graphics_changed {
             self.request_redraw();
         }
+        let view_geometry = self.view.as_ref().map(|view| (view.size, view.origin));
+        let (mouse_changed, mouse_next) = match view_geometry {
+            Some((size, origin)) => self.mouse.tick(now, &mut self.terminal, size, origin),
+            None => (false, None),
+        };
+        if mouse_changed {
+            self.request_redraw();
+        }
         if let Some(due) = self.paste_due
             && due <= now
         {
@@ -634,6 +644,7 @@ impl ApplicationHandler for App {
             [
                 view_frame,
                 graphics_next,
+                mouse_next,
                 self.paste.expires_at(),
                 self.paste_due,
             ],
