@@ -110,16 +110,18 @@ impl Screen {
     }
 
     fn resize(&mut self, cols: usize, rows: usize, size: WindowSize, changed: bool) {
+        let has_graphics = !self.graphics.is_empty();
         let shift = if changed {
             let cursor = (self.cursor.x, self.cursor.y);
-            let (x, y, shift) = if self.graphics.has_absolute() {
+            let (x, y, shift) = if has_graphics && self.graphics.has_absolute() {
                 let ((x, y), shift) = self.grid.resize_fixed(cols, rows, cursor);
                 (x, y, shift)
             } else {
-                let old_history = self.grid.history_len();
+                let old_history = has_graphics.then(|| self.grid.history_len());
                 let (x, y) = self.grid.resize(cols, rows, cursor);
-                let new_history = self.grid.history_len();
-                let shift = i32::try_from(new_history as i64 - old_history as i64).unwrap_or(0);
+                let shift = old_history.map_or(0, |old| {
+                    i32::try_from(self.grid.history_len() as i64 - old as i64).unwrap_or(0)
+                });
                 (x, y, shift)
             };
             self.cursor.x = x;
@@ -131,8 +133,10 @@ impl Screen {
         } else {
             0
         };
-        let history = self.grid.history_len();
-        self.graphics.scroll(0, rows, shift, true, history, size);
+        if has_graphics {
+            let history = self.grid.history_len();
+            self.graphics.scroll(0, rows, shift, true, history, size);
+        }
     }
 }
 
@@ -520,11 +524,13 @@ impl Terminal {
         {
             let screen = self.screen_mut();
             screen.grid.scroll(top, bottom, signed, style);
-            let history = screen.grid.history_len();
-            let full = top == 0 && bottom == rows && signed > 0;
-            screen
-                .graphics
-                .scroll(top, bottom, signed, full, history, size);
+            if !screen.graphics.is_empty() {
+                let history = screen.grid.history_len();
+                let full = top == 0 && bottom == rows && signed > 0;
+                screen
+                    .graphics
+                    .scroll(top, bottom, signed, full, history, size);
+            }
         }
         self.clear_selection();
     }
@@ -1234,8 +1240,10 @@ impl Terminal {
             let size = self.size;
             let screen = self.screen_mut();
             screen.grid.clear_history();
-            let rows = screen.grid.rows;
-            screen.graphics.scroll(0, rows, 0, true, 0, size);
+            if !screen.graphics.is_empty() {
+                let rows = screen.grid.rows;
+                screen.graphics.scroll(0, rows, 0, true, 0, size);
+            }
             self.clear_selection();
             return;
         }
@@ -1244,7 +1252,10 @@ impl Terminal {
         }
         if mode == 2 {
             let size = self.size;
-            self.screen_mut().graphics.clear_visible(size);
+            let screen = self.screen_mut();
+            if !screen.graphics.is_empty() {
+                screen.graphics.clear_visible(size);
+            }
         }
         let (cols, rows, cur_x, cur_y, bg) = {
             let screen = self.screen();
