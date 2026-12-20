@@ -22,6 +22,16 @@ const ANSI_LINE: &[u8] = b"\x1b[32mINFO\x1b[0m GET \x1b[1;34m/api/test\x1b[0m 20
 const ANSI_TEXT: &str = "INFO GET /api/test 200 128 bytes";
 const UNICODE_LINE: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。\r\n";
 const UNICODE_TEXT: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。";
+const MIXED_LINE: &str = "2026-01-01 12:00:01 INFO 中文日志 mixed 42 items\r\n";
+const MIXED_TEXT: &str = "2026-01-01 12:00:01 INFO 中文日志 mixed 42 items";
+const EMOJI_LINE: &str = "组合 e\u{301} a\u{308}\u{323} 表情 🙂👍🏽👩‍💻 混合\r\n";
+const EMOJI_TEXT: &str = "组合 e\u{301} a\u{308}\u{323} 表情 🙂👍🏽👩‍💻 混合";
+const WRAP_TEXT: &str = concat!(
+    "WIDE-LINE ",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    " 中文混合超宽行 abc def ghi 1234567890 ",
+    "中文宽字符中文宽字符中文宽字符中文宽字符中文宽字符中文宽字符中文宽字符中文宽字符",
+);
 const CJK_LINE: &str = "终端输出测试，快速滚动中英文混合日志和宽字符。e\u{301}。";
 const FIXED_LINE: &str = "xt bench row 00 0123456789 abcdefghijklmnopqrstuvwxyz";
 
@@ -95,6 +105,47 @@ fn check_history(term: &mut Terminal, expected: &str) {
     assert_eq!(term.view(), 0);
 }
 
+fn check_wrapped_log(term: &mut Terminal, expected: &str) {
+    assert_eq!(row_text(term.row(BOTTOM)), "");
+    let mut start = BOTTOM - 1;
+    while start > 0 && term.row(start - 1).wrapped {
+        start -= 1;
+    }
+    assert!(start < BOTTOM - 1, "expected soft wrap");
+    assert!(term.row(start).wrapped);
+    assert!(!term.row(BOTTOM - 1).wrapped);
+    let mut text = String::new();
+    for y in start..=BOTTOM - 1 {
+        text.push_str(&row_text(term.row(y)));
+    }
+    assert_eq!(text, expected);
+    term.scroll(5000);
+    assert_eq!(term.view(), 5000);
+    let oldest = row_text(term.row(0));
+    assert!(!oldest.is_empty());
+    assert!(expected.contains(&oldest));
+    let mut y = 0;
+    while term.row(y).wrapped {
+        y += 1;
+        assert!(y < usize::from(ROWS));
+    }
+    y += 1;
+    assert!(y < usize::from(ROWS));
+    let mut line = String::new();
+    loop {
+        let row = term.row(y);
+        line.push_str(&row_text(row));
+        if !row.wrapped {
+            break;
+        }
+        y += 1;
+        assert!(y < usize::from(ROWS));
+    }
+    assert_eq!(line, expected);
+    term.scroll(-5000);
+    assert_eq!(term.view(), 0);
+}
+
 fn run_log(name: &str, line: &[u8], expected: &str) {
     // Each op feeds 256 steady-state log lines after history is full.
     let mut term = Terminal::new(window(COLS, ROWS, CELL));
@@ -103,11 +154,15 @@ fn run_log(name: &str, line: &[u8], expected: &str) {
     let ns = measure(1, || term.feed(black_box(payload.as_slice())));
     assert!(term.take_replies().is_empty());
     assert_eq!(term.cursor(), BOTTOM_CURSOR);
-    assert_eq!(row_text(term.row(BOTTOM - 1)), expected);
-    if name == "log_ansi_256" {
-        assert_eq!(term.row(BOTTOM - 1).cells[0].style.fg, Color::Indexed(2));
+    if name == "log_wrap_256" {
+        check_wrapped_log(&mut term, expected);
+    } else {
+        assert_eq!(row_text(term.row(BOTTOM - 1)), expected);
+        if name == "log_ansi_256" {
+            assert_eq!(term.row(BOTTOM - 1).cells[0].style.fg, Color::Indexed(2));
+        }
+        check_history(&mut term, expected);
     }
-    check_history(&mut term, expected);
     report(name, ns, terminal_checksum(&term));
 }
 
@@ -269,6 +324,10 @@ fn benchmark() {
     run_log("log_ascii_256", ASCII_LINE, ASCII_TEXT);
     run_log("log_ansi_256", ANSI_LINE, ANSI_TEXT);
     run_log("log_unicode_256", UNICODE_LINE.as_bytes(), UNICODE_TEXT);
+    run_log("log_mixed_256", MIXED_LINE.as_bytes(), MIXED_TEXT);
+    run_log("log_emoji_256", EMOJI_LINE.as_bytes(), EMOJI_TEXT);
+    let wrap_line = format!("{WRAP_TEXT}\r\n");
+    run_log("log_wrap_256", wrap_line.as_bytes(), WRAP_TEXT);
     run_resize();
     run_render_static();
     run_render_edit();
