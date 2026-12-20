@@ -5,6 +5,7 @@ pub mod graphics;
 pub mod grid;
 pub mod input;
 pub mod model;
+pub mod mouse;
 pub mod palette;
 pub mod parser;
 pub mod paste;

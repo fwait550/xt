@@ -1,0 +1,666 @@
+//! Terminal mouse handling: local selection and clipboard actions, history
+//! scrolling, and TUI mouse reporting.
+
+use crate::model::{TermMode, WindowSize};
+use crate::terminal::Terminal;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::ModifiersState;
+
+const LEFT: u8 = 0;
+const MIDDLE: u8 = 1;
+const RIGHT: u8 = 2;
+
+/// Effect requested from the event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Redraw,
+    CopyPrimary(String),
+    PastePrimary,
+    Write(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    anchor: (usize, usize),
+    active: bool,
+    last: (usize, usize),
+}
+
+/// Mouse state. Coordinates and sizes passed to [`Mouse::handle`] are physical
+/// pixels, while selection coordinates are viewport cells.
+#[derive(Default)]
+pub struct Mouse {
+    position: (f64, f64),
+    buttons: u8,
+    reported: u8,
+    drag: Option<Drag>,
+    last_motion: Option<(usize, usize)>,
+    wheel: f64,
+}
+
+impl Mouse {
+    pub fn handle(
+        &mut self,
+        event: &WindowEvent,
+        mods: ModifiersState,
+        term: &mut Terminal,
+        size: WindowSize,
+        origin: (u32, u32),
+    ) -> Action {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.position = (position.x, position.y);
+                self.moved(self.cell(size, origin), mods, term)
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(index) = button_index(*button) else {
+                    return Action::None;
+                };
+                self.button(*state, index, mods, term, size, origin)
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(*delta, mods, term, size, origin),
+            WindowEvent::Focused(false) => {
+                self.buttons = 0;
+                self.reported = 0;
+                self.drag = None;
+                self.last_motion = None;
+                self.wheel = 0.0;
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn cell(&self, size: WindowSize, origin: (u32, u32)) -> (usize, usize) {
+        (
+            cell_coord(self.position.0, origin.0, size.cell_width, size.num_cols),
+            cell_coord(self.position.1, origin.1, size.cell_height, size.num_lines),
+        )
+    }
+
+    fn moved(&mut self, cell: (usize, usize), mods: ModifiersState, term: &mut Terminal) -> Action {
+        let mode = term.mode;
+        if let Some(drag) = self.drag.as_mut() {
+            if !drag.active {
+                if cell == drag.anchor {
+                    return Action::None;
+                }
+                term.start_selection(drag.anchor.0, drag.anchor.1);
+                term.update_selection(cell.0, cell.1);
+                drag.active = true;
+                drag.last = cell;
+                return Action::Redraw;
+            }
+            if drag.last != cell {
+                term.update_selection(cell.0, cell.1);
+                drag.last = cell;
+                return Action::Redraw;
+            }
+            return Action::None;
+        }
+
+        if self.reported != 0 && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+            let button = 32 + self.reported.trailing_zeros() as u8;
+            return self
+                .report(button, false, cell, mods, mode)
+                .map_or(Action::None, Action::Write);
+        }
+
+        if self.buttons == 0 && !mods.shift_key() && mode.contains(TermMode::MOUSE_MOTION) {
+            return self
+                .report(35, false, cell, mods, mode)
+                .map_or(Action::None, Action::Write);
+        }
+
+        Action::None
+    }
+
+    fn button(
+        &mut self,
+        state: ElementState,
+        index: u8,
+        mods: ModifiersState,
+        term: &mut Terminal,
+        size: WindowSize,
+        origin: (u32, u32),
+    ) -> Action {
+        let mask = 1 << index;
+        let cell = self.cell(size, origin);
+        match state {
+            ElementState::Released => {
+                if self.buttons & mask == 0 {
+                    return Action::None;
+                }
+                self.buttons &= !mask;
+                if self.reported & mask != 0 {
+                    self.reported &= !mask;
+                    return self
+                        .report(index, true, cell, mods, term.mode)
+                        .map_or(Action::None, Action::Write);
+                }
+                if index == LEFT && self.drag.take().is_some_and(|drag| drag.active) {
+                    return term
+                        .selection_text()
+                        .filter(|text| !text.is_empty())
+                        .map_or(Action::None, Action::CopyPrimary);
+                }
+                Action::None
+            }
+            ElementState::Pressed => {
+                self.buttons |= mask;
+                if !mods.shift_key()
+                    && term.mode.intersects(TermMode::MOUSE_MODE)
+                    && self.drag.is_none()
+                {
+                    return match self.report(index, false, cell, mods, term.mode) {
+                        Some(bytes) => {
+                            self.reported |= mask;
+                            Action::Write(bytes)
+                        }
+                        None => Action::None,
+                    };
+                }
+                if index == MIDDLE {
+                    return Action::PastePrimary;
+                }
+                if index == LEFT {
+                    term.clear_selection();
+                    self.drag = Some(Drag {
+                        anchor: cell,
+                        active: false,
+                        last: cell,
+                    });
+                    return Action::Redraw;
+                }
+                Action::None
+            }
+        }
+    }
+
+    fn wheel(
+        &mut self,
+        delta: MouseScrollDelta,
+        mods: ModifiersState,
+        term: &mut Terminal,
+        size: WindowSize,
+        origin: (u32, u32),
+    ) -> Action {
+        let dy = match delta {
+            MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+            MouseScrollDelta::PixelDelta(position) => {
+                if size.cell_height == 0 {
+                    return Action::None;
+                }
+                position.y / f64::from(size.cell_height)
+            }
+        };
+        if !dy.is_finite() || dy == 0.0 {
+            return Action::None;
+        }
+        let total = self.wheel + dy;
+        if !total.is_finite() {
+            self.wheel = 0.0;
+            return Action::None;
+        }
+        self.wheel = total;
+        let count = self.wheel.abs().min(32.0).floor() as usize;
+        if count == 0 {
+            return Action::None;
+        }
+        let up = self.wheel > 0.0;
+        self.wheel %= 1.0;
+        let cell = self.cell(size, origin);
+        let mode = term.mode;
+
+        if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift_key() {
+            let button = if up { 64 } else { 65 };
+            let mut bytes = Vec::new();
+            for _ in 0..count {
+                if let Some(report) = self.report(button, false, cell, mods, mode) {
+                    bytes.extend(report);
+                }
+            }
+            return if bytes.is_empty() {
+                Action::None
+            } else {
+                Action::Write(bytes)
+            };
+        }
+
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let arrow: &[u8] = match (up, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (false, true) => b"\x1bOB",
+                (true, false) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+            };
+            let mut bytes = Vec::with_capacity(arrow.len() * count * 3);
+            for _ in 0..count * 3 {
+                bytes.extend_from_slice(arrow);
+            }
+            return Action::Write(bytes);
+        }
+
+        let lines = (count * 3) as i32;
+        term.scroll(if up { lines } else { -lines });
+        Action::Redraw
+    }
+
+    fn report(
+        &mut self,
+        button: u8,
+        release: bool,
+        cell: (usize, usize),
+        mods: ModifiersState,
+        mode: TermMode,
+    ) -> Option<Vec<u8>> {
+        if (32..64).contains(&button) && self.last_motion == Some(cell) {
+            return None;
+        }
+        self.last_motion = Some(cell);
+        encode_mouse(button, release, cell, mods, mode)
+    }
+}
+
+fn cell_coord(position: f64, origin: u32, cell: u16, count: u16) -> usize {
+    if cell == 0 || count == 0 {
+        return 0;
+    }
+    let offset = (position - f64::from(origin)).max(0.0);
+    let index = (offset / f64::from(cell)).floor();
+    index.min(f64::from(count - 1)) as usize
+}
+
+fn button_index(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(LEFT),
+        MouseButton::Middle => Some(MIDDLE),
+        MouseButton::Right => Some(RIGHT),
+        _ => None,
+    }
+}
+
+fn encode_mouse(
+    button: u8,
+    release: bool,
+    (x, y): (usize, usize),
+    mods: ModifiersState,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+    let flags = (u8::from(mods.shift_key()) * 4)
+        | (u8::from(mods.alt_key()) * 8)
+        | (u8::from(mods.control_key()) * 16);
+    let code = button + flags;
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let final_byte = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{};{}{final_byte}", x + 1, y + 1).into_bytes());
+    }
+
+    let legacy = 32 + if release { 3 + flags } else { code };
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        let mut bytes = vec![0x1b, b'[', b'M', legacy];
+        for value in [x + 33, y + 33] {
+            let ch = char::from_u32(value as u32)?;
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        return Some(bytes);
+    }
+
+    if x >= 223 || y >= 223 {
+        return None;
+    }
+    Some(vec![
+        0x1b,
+        b'[',
+        b'M',
+        legacy,
+        (x + 33) as u8,
+        (y + 33) as u8,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Terminal;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase};
+
+    const ORIGIN: (u32, u32) = (12, 8);
+
+    struct Harness {
+        mouse: Mouse,
+        term: Terminal,
+        size: WindowSize,
+    }
+
+    impl Harness {
+        fn new(cols: u16, lines: u16) -> Self {
+            let size = WindowSize {
+                num_cols: cols,
+                num_lines: lines,
+                cell_width: 10,
+                cell_height: 20,
+            };
+            Self {
+                mouse: Mouse::default(),
+                term: Terminal::new(size),
+                size,
+            }
+        }
+
+        fn act(&mut self, event: &WindowEvent, mods: ModifiersState) -> Action {
+            self.mouse
+                .handle(event, mods, &mut self.term, self.size, ORIGIN)
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            self.term.feed(bytes);
+        }
+
+        fn move_to(&mut self, col: usize, row: usize, mods: ModifiersState) -> Action {
+            let event = at(col, row, self.size);
+            self.act(&event, mods)
+        }
+
+        fn move_px(&mut self, x: f64, y: f64, mods: ModifiersState) -> Action {
+            self.act(&cursor_event(x, y), mods)
+        }
+
+        fn press(&mut self, button: MouseButton, mods: ModifiersState) -> Action {
+            self.act(&button_event(button, true), mods)
+        }
+
+        fn release(&mut self, button: MouseButton, mods: ModifiersState) -> Action {
+            self.act(&button_event(button, false), mods)
+        }
+
+        fn wheel(&mut self, y: f32, mods: ModifiersState) -> Action {
+            self.act(&wheel_event(y), mods)
+        }
+
+        fn pixel_wheel(&mut self, y: f64, mods: ModifiersState) -> Action {
+            self.act(&pixel_wheel_event(y), mods)
+        }
+    }
+
+    fn at(col: usize, row: usize, size: WindowSize) -> WindowEvent {
+        let x = f64::from(ORIGIN.0) + (col as f64 + 0.5) * f64::from(size.cell_width);
+        let y = f64::from(ORIGIN.1) + (row as f64 + 0.5) * f64::from(size.cell_height);
+        cursor_event(x, y)
+    }
+
+    fn cursor_event(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, y),
+        }
+    }
+
+    fn button_event(button: MouseButton, pressed: bool) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            button,
+        }
+    }
+
+    fn wheel_event(y: f32) -> WindowEvent {
+        WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, y),
+            phase: TouchPhase::Moved,
+        }
+    }
+
+    fn pixel_wheel_event(y: f64) -> WindowEvent {
+        WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y)),
+            phase: TouchPhase::Moved,
+        }
+    }
+
+    #[test]
+    fn selection_requires_motion_and_extracts_both_directions() {
+        let mut h = Harness::new(6, 1);
+        h.feed(b"hello");
+        let n = ModifiersState::empty();
+
+        assert_eq!(h.move_to(0, 0, n), Action::None);
+        assert_eq!(h.press(MouseButton::Left, n), Action::Redraw);
+        assert_eq!(h.move_to(0, 0, n), Action::None);
+        assert_eq!(h.release(MouseButton::Left, n), Action::None);
+        assert_eq!(h.term.selection_text(), None);
+
+        h.move_to(0, 0, n);
+        assert_eq!(h.press(MouseButton::Left, n), Action::Redraw);
+        assert_eq!(h.move_to(4, 0, n), Action::Redraw);
+        assert_eq!(h.move_to(4, 0, n), Action::None);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("hello".into())
+        );
+
+        h.move_to(4, 0, n);
+        assert_eq!(h.press(MouseButton::Left, n), Action::Redraw);
+        assert_eq!(h.move_to(0, 0, n), Action::Redraw);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("hello".into())
+        );
+    }
+
+    #[test]
+    fn selection_uses_origin_cell_geometry_and_clamps_to_viewport() {
+        let mut h = Harness::new(4, 2);
+        h.feed(b"abcd\r\nefgh");
+        let n = ModifiersState::empty();
+        let left = f64::from(ORIGIN.0) + 10.0;
+        let top = f64::from(ORIGIN.1);
+
+        assert_eq!(h.move_px(left, top, n), Action::None);
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.move_px(left + 1000.0, top + 1000.0, n), Action::Redraw);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("bcd\nefgh".into())
+        );
+
+        assert_eq!(h.move_px(0.0, 0.0, n), Action::None);
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.move_to(1, 0, n), Action::Redraw);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("ab".into())
+        );
+    }
+
+    #[test]
+    fn shift_route_survives_shift_changes_in_both_directions() {
+        let mut h = Harness::new(8, 2);
+        h.feed(b"abc\x1b[?1002h\x1b[?1006h");
+        let n = ModifiersState::empty();
+        let s = ModifiersState::SHIFT;
+
+        h.move_to(0, 0, n);
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(h.move_to(1, 0, s), Action::Write(b"\x1b[<36;2;1M".to_vec()));
+        assert_eq!(h.move_to(1, 0, s), Action::None);
+        assert_eq!(
+            h.release(MouseButton::Left, s),
+            Action::Write(b"\x1b[<4;2;1m".to_vec())
+        );
+
+        h.move_to(2, 0, s);
+        assert_eq!(h.press(MouseButton::Left, s), Action::Redraw);
+        assert_eq!(h.move_to(0, 0, n), Action::Redraw);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("abc".into())
+        );
+
+        assert_eq!(h.press(MouseButton::Right, s), Action::None);
+        assert_eq!(h.release(MouseButton::Right, n), Action::None);
+    }
+
+    #[test]
+    fn middle_button_pastes_or_reports_according_to_shift() {
+        let mut h = Harness::new(4, 1);
+        let n = ModifiersState::empty();
+        assert_eq!(h.press(MouseButton::Middle, n), Action::PastePrimary);
+        assert_eq!(h.release(MouseButton::Middle, n), Action::None);
+
+        h.feed(b"\x1b[?1000h\x1b[?1006h");
+        h.move_to(1, 0, n);
+        assert_eq!(
+            h.press(MouseButton::Middle, n),
+            Action::Write(b"\x1b[<1;2;1M".to_vec())
+        );
+        assert_eq!(
+            h.release(MouseButton::Middle, n),
+            Action::Write(b"\x1b[<1;2;1m".to_vec())
+        );
+        assert_eq!(
+            h.press(MouseButton::Middle, ModifiersState::SHIFT),
+            Action::PastePrimary
+        );
+        assert_eq!(
+            h.release(MouseButton::Middle, ModifiersState::SHIFT),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn sgr_priority_hover_and_legacy_boundaries() {
+        let mut h = Harness::new(4, 1);
+        h.feed(b"\x1b[?1000h");
+        let n = ModifiersState::empty();
+        h.move_to(0, 0, n);
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[M !!".to_vec())
+        );
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::Write(b"\x1b[M#!!".to_vec())
+        );
+
+        h.feed(b"\x1b[?1006h");
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;1;1m".to_vec())
+        );
+
+        h.feed(b"\x1b[?1003h");
+        assert_eq!(h.move_to(3, 0, n), Action::Write(b"\x1b[<35;4;1M".to_vec()));
+        assert_eq!(h.move_to(3, 0, n), Action::None);
+        assert_eq!(h.move_to(2, 0, ModifiersState::SHIFT), Action::None);
+
+        let mut wide = Harness::new(300, 1);
+        wide.feed(b"\x1b[?1000h");
+        wide.move_px(
+            f64::from(ORIGIN.0) + 250.0 * f64::from(wide.size.cell_width),
+            f64::from(ORIGIN.1),
+            n,
+        );
+        assert_eq!(wide.press(MouseButton::Left, n), Action::None);
+        wide.feed(b"\x1b[?1006h");
+        assert_eq!(wide.release(MouseButton::Left, n), Action::None);
+    }
+
+    #[test]
+    fn wheel_scrolls_alt_screen_or_reports_to_mouse_mode() {
+        let mut h = Harness::new(6, 2);
+        let n = ModifiersState::empty();
+        h.feed(b"\x1b[?1049h");
+        assert_eq!(h.wheel(1.0, n), Action::Write(b"\x1b[A".repeat(3)));
+        assert_eq!(h.wheel(-2.0, n), Action::Write(b"\x1b[B".repeat(6)));
+        h.feed(b"\x1b[?1h");
+        assert_eq!(h.wheel(1.0, n), Action::Write(b"\x1bOA".repeat(3)));
+
+        h.feed(b"\x1b[?1000h\x1b[?1006h");
+        h.move_to(2, 1, n);
+        assert_eq!(h.wheel(1.0, n), Action::Write(b"\x1b[<64;3;2M".to_vec()));
+        assert_eq!(
+            h.wheel(-2.0, ModifiersState::CONTROL),
+            Action::Write(b"\x1b[<81;3;2M\x1b[<81;3;2M".to_vec())
+        );
+        assert_eq!(
+            h.wheel(1.0, ModifiersState::SHIFT),
+            Action::Write(b"\x1bOA".repeat(3))
+        );
+    }
+
+    #[test]
+    fn history_wheel_scrolls_three_lines() {
+        let mut h = Harness::new(4, 2);
+        h.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        let n = ModifiersState::empty();
+
+        assert_eq!(h.wheel(1.0, n), Action::Redraw);
+        h.move_to(0, 0, n);
+        h.press(MouseButton::Left, n);
+        h.move_to(1, 0, n);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("3".into())
+        );
+    }
+
+    #[test]
+    fn wheel_accumulates_fractional_and_pixel_deltas() {
+        let mut h = Harness::new(4, 2);
+        let n = ModifiersState::empty();
+        assert_eq!(h.wheel(0.5, n), Action::None);
+        assert_eq!(h.wheel(0.5, n), Action::Redraw);
+        assert_eq!(h.wheel(-0.25, n), Action::None);
+        assert_eq!(h.pixel_wheel(5.0, n), Action::None);
+        assert_eq!(h.pixel_wheel(25.0, n), Action::Redraw);
+        assert_eq!(h.wheel(0.0, n), Action::None);
+    }
+
+    #[test]
+    fn focus_loss_resets_transient_state() {
+        let mut h = Harness::new(4, 1);
+        h.feed(b"abcd");
+        let n = ModifiersState::empty();
+        let lost = WindowEvent::Focused(false);
+
+        h.move_to(0, 0, n);
+        h.press(MouseButton::Left, n);
+        h.move_to(2, 0, n);
+        assert_eq!(h.act(&lost, n), Action::None);
+        assert_eq!(h.move_to(3, 0, n), Action::None);
+        assert_eq!(h.release(MouseButton::Left, n), Action::None);
+
+        h.feed(b"\x1b[?1002h\x1b[?1006h");
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.act(&lost, n), Action::None);
+        assert_eq!(h.release(MouseButton::Left, n), Action::None);
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;4;1M".to_vec())
+        );
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;4;1m".to_vec())
+        );
+    }
+}
