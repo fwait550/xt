@@ -77,20 +77,10 @@ impl CellSnapshot {
 struct RowSnapshot {
     cells: Vec<CellSnapshot>,
     has_blink: bool,
+    stamp: Option<u64>,
 }
 
 impl RowSnapshot {
-    fn rebuild(&mut self, term: &Terminal, cells: &[Cell], cols: usize, y: usize) {
-        self.cells.clear();
-        let mut has_blink = false;
-        for x in 0..cols {
-            let snapshot = CellSnapshot::new(term, cells, x, y);
-            has_blink |= snapshot.has_blink();
-            self.cells.push(snapshot);
-        }
-        self.has_blink = has_blink;
-    }
-
     /// Update in place and return `(same, old_has_blink, new_has_blink)`.
     fn update(
         &mut self,
@@ -197,6 +187,7 @@ pub struct Renderer {
 
     last_origin: Option<(u32, u32)>,
     last_term_size: Option<WindowSize>,
+    last_selection_bounds: Option<(usize, usize, usize, usize)>,
     last_colors: Colors,
     last_reverse: bool,
     last_accent: u32,
@@ -297,6 +288,7 @@ impl Renderer {
             force_full: true,
             last_origin: None,
             last_term_size: None,
+            last_selection_bounds: None,
             last_colors: [None; 259],
             last_reverse: false,
             last_accent: 0,
@@ -365,6 +357,9 @@ impl Renderer {
         );
         self.blink_on = frame.blink_on;
 
+        let selection_bounds = term.selection_bounds();
+        let selection_changed = selection_bounds != self.last_selection_bounds;
+
         let mut full = self.force_full || resized;
         if self.last_origin != Some(origin)
             || self.last_term_size != Some(term.size)
@@ -402,28 +397,38 @@ impl Renderer {
             self.last_preedit.as_str() != preedit || self.last_preedit_anchor != new_preedit_anchor;
 
         self.dirty_rows.clear();
-        let any_blink = if full {
+        if self.row_snapshots.len() != view.rows {
             self.row_snapshots
                 .resize_with(view.rows, RowSnapshot::default);
-            let mut any_blink = false;
-            for (y, snapshot) in self.row_snapshots.iter_mut().enumerate() {
-                let row = term.row(y);
-                let cols = view.cols.min(row.cells.len());
-                snapshot.rebuild(term, &row.cells, cols, y);
+        }
+        let old_selection = self.last_selection_bounds;
+        let mut any_blink = false;
+        for (y, snapshot) in self.row_snapshots.iter_mut().enumerate() {
+            let stamp = term.row_stamp(y);
+            let selection_row_changed = selection_changed
+                && (selection_touches_row(old_selection, y)
+                    || selection_touches_row(selection_bounds, y));
+            let fast = !selection_row_changed
+                && snapshot.cells.len() == view.cols
+                && stamp.is_some()
+                && snapshot.stamp == stamp;
+            if fast {
                 any_blink |= snapshot.has_blink;
-            }
-            any_blink
-        } else {
-            let mut any_blink = false;
-            for (y, snapshot) in self.row_snapshots.iter_mut().enumerate() {
-                let row = term.row(y);
-                let cols = view.cols.min(row.cells.len());
-                let (same, old_blink, new_blink) = snapshot.update(term, &row.cells, cols, y);
-                any_blink |= new_blink;
-                if !same || (blink_changed && (old_blink || new_blink)) {
+                if !full && blink_changed && snapshot.has_blink {
                     self.dirty_rows.push(y);
                 }
+                continue;
             }
+            let row = term.row(y);
+            let cols = view.cols.min(row.cells.len());
+            let (same, old_blink, new_blink) = snapshot.update(term, &row.cells, cols, y);
+            snapshot.stamp = stamp;
+            any_blink |= new_blink;
+            if !full && (!same || (blink_changed && (old_blink || new_blink))) {
+                self.dirty_rows.push(y);
+            }
+        }
+        if !full {
             if cursor_changed {
                 if let Some((_, _, y)) = self.last_cursor {
                     self.dirty_rows.push(y);
@@ -442,8 +447,7 @@ impl Renderer {
             }
             self.dirty_rows.sort_unstable();
             self.dirty_rows.dedup();
-            any_blink
-        };
+        }
         self.has_blink = any_blink;
 
         self.last_cursor = new_cursor;
@@ -452,6 +456,7 @@ impl Renderer {
         self.had_trail = trail_active;
         self.last_origin = Some(origin);
         self.last_term_size = Some(term.size);
+        self.last_selection_bounds = selection_bounds;
         self.last_colors = term.colors;
         self.last_reverse = term.reverse;
         self.last_accent = term.accent;
@@ -1091,6 +1096,13 @@ fn font_variant(style: Style) -> usize {
     usize::from(style.bold) | (usize::from(style.italic) << 1)
 }
 
+fn selection_touches_row(bounds: Option<(usize, usize, usize, usize)>, y: usize) -> bool {
+    let Some((_, y0, _, y1)) = bounds else {
+        return false;
+    };
+    y >= y0.min(y1) && y <= y0.max(y1)
+}
+
 fn clamp_u16(value: f64) -> u16 {
     u16::try_from(value.round().max(1.0) as u32).unwrap_or(u16::MAX)
 }
@@ -1665,5 +1677,126 @@ mod tests {
 
         let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
         assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn history_rows_compare_without_stamps_and_skip_unchanged() {
+        let (mut renderer, mut term, cell) = setup(5, 3, 1.0, b"\x1b[?12l\x1b[?25l");
+        term.feed(b"0\r\n1\r\n2\r\n3");
+        let width = u32::from(cell.0) * 5;
+        let height = u32::from(cell.1) * 3;
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.scroll(1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(!damage.is_empty(), "scrolling should redraw changed rows");
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(
+            damage.is_empty(),
+            "unchanged history view damaged: {damage:?}"
+        );
+
+        term.scroll(-1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(!damage.is_empty());
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn selection_bounds_invalidate_only_changed_rows() {
+        let (mut renderer, mut term, cell) =
+            setup(5, 3, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\r\nCCCC");
+        let width = u32::from(cell.0) * 5;
+        let height = u32::from(cell.1) * 3;
+        let row_height = u32::from(cell.1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.start_selection(0, 0);
+        term.update_selection(4, 1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..2 * row_height]);
+
+        // Reversing drag endpoints selects the same cells: no damage.
+        term.start_selection(4, 1);
+        term.update_selection(0, 0);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(damage.is_empty(), "unchanged selection damaged: {damage:?}");
+
+        // Shrinking to the first row only repaints the deselected row.
+        term.start_selection(0, 0);
+        term.update_selection(4, 0);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![row_height..2 * row_height]);
+
+        term.clear_selection();
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..row_height]);
+    }
+
+    #[test]
+    fn styled_combining_wide_incremental_matches_full() {
+        let scale = 1.25;
+        let (mut incremental, mut incremental_term, cell) =
+            setup(6, 2, scale, b"\x1b[?12l\x1b[?25lseed");
+        let (mut full, mut full_term, _) = setup(6, 2, scale, b"\x1b[?12l\x1b[?25l");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 2;
+        let (damage, _) = draw_frame(
+            &mut incremental,
+            &incremental_term,
+            width,
+            height,
+            (0, 0),
+            false,
+            "",
+        );
+        assert_eq!(damage, vec![0..height]);
+
+        let final_text =
+            "\x1b[1;3;4;58:2::255:128:64mA\x1b[0me\u{301}\x1b[48;2;20;30;40m\x1b[4m中\x1b[0mZ";
+        incremental_term.feed(b"\x1b[2K\x1b[1;1H");
+        incremental_term.feed(final_text.as_bytes());
+        full_term.feed(final_text.as_bytes());
+        incremental_term.start_selection(1, 0);
+        incremental_term.update_selection(3, 0);
+        full_term.start_selection(1, 0);
+        full_term.update_selection(3, 0);
+
+        let (damage, incremental_image) = draw_frame(
+            &mut incremental,
+            &incremental_term,
+            width,
+            height,
+            (0, 0),
+            false,
+            "",
+        );
+        assert_eq!(damage, vec![0..u32::from(cell.1)]);
+        let (_, full_image) = draw_frame(&mut full, &full_term, width, height, (0, 0), false, "");
+        assert_eq!(
+            surface_bytes(&incremental_image),
+            surface_bytes(&full_image)
+        );
+    }
+
+    #[test]
+    fn renderer_does_not_reuse_rows_across_terminals() {
+        let (mut renderer, term_a, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA");
+        let (_, term_b, _) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lBBBB");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let (damage, _) = draw_frame(&mut renderer, &term_a, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        let (damage, image) = draw_frame(&mut renderer, &term_b, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..u32::from(cell.1)]);
+
+        let (mut fresh, fresh_term, _) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lBBBB");
+        let (_, fresh_image) =
+            draw_frame(&mut fresh, &fresh_term, width, height, (0, 0), false, "");
+        assert_eq!(surface_bytes(&image), surface_bytes(&fresh_image));
     }
 }

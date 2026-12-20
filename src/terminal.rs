@@ -379,6 +379,10 @@ impl Terminal {
         self.screen().grid.row(y)
     }
 
+    pub fn row_stamp(&self, y: usize) -> Option<u64> {
+        self.screen().grid.row_stamp(y)
+    }
+
     pub fn cursor(&self) -> Option<(usize, usize)> {
         let screen = self.screen();
         if !screen.cursor_visible {
@@ -426,6 +430,12 @@ impl Terminal {
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
+    }
+
+    pub fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let selection = self.selection?;
+        let (first, last) = selection.ordered();
+        Some((first.x, first.y, last.x, last.y))
     }
 
     pub fn selected(&self, x: usize, y: usize) -> bool {
@@ -2062,6 +2072,7 @@ mod tests {
         term.feed("ab中\u{301}D\r\nE".as_bytes());
         term.start_selection(1, 2);
         term.update_selection(3, 0);
+        assert_eq!(term.selection_bounds(), Some((3, 0, 1, 2)));
         assert!(term.selected(3, 0));
         assert!(!term.selected(2, 0));
         assert!(term.selected(0, 1));
@@ -2071,8 +2082,10 @@ mod tests {
 
         term.start_selection(3, 0);
         term.update_selection(1, 2);
+        assert_eq!(term.selection_bounds(), Some((3, 0, 1, 2)));
         assert_eq!(term.selection_text().as_deref(), Some("中\u{301}D\nE"));
         term.clear_selection();
+        assert_eq!(term.selection_bounds(), None);
         assert_eq!(term.selection_text(), None);
         assert!(!term.selected(0, 0));
 
@@ -2080,6 +2093,7 @@ mod tests {
         wide.feed("a中b".as_bytes());
         wide.start_selection(2, 0);
         wide.update_selection(2, 0);
+        assert_eq!(wide.selection_bounds(), Some((2, 0, 2, 0)));
         assert_eq!(wide.selection_text().as_deref(), Some("中"));
         wide.start_selection(1, 0);
         wide.update_selection(1, 0);

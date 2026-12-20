@@ -4,15 +4,18 @@
 //! deferred bytes and only expand to a `Row` on demand. Full-screen upward
 //! scrolls move rows through a bounded compact history ring; viewport-relative
 //! reads (`row`) decode only the visible history window into a small cache,
-//! while editing methods always target the live screen.
+//! while editing methods always target the live screen. Each live row carries
+//! a lazily allocated globally unique stamp for renderers.
 
-use std::cell::OnceCell;
+use std::cell::{Cell as StampCell, OnceCell};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_width::UnicodeWidthChar;
 
 use crate::model::{Cell, Row, Style};
 
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 const HOLE: u8 = 0x80;
 
 pub struct Grid {
@@ -102,12 +105,14 @@ enum LiveRow {
         bytes: Vec<u8>,
         wrapped: bool,
         expanded: OnceCell<Row>,
+        stamp: StampCell<Option<u64>>,
     },
     Rich {
         row: Row,
         /// Conservative upper bound on non-default-blank content; trailing
         /// cells at and beyond this index are guaranteed blank.
         dirty_end: usize,
+        stamp: StampCell<Option<u64>>,
     },
 }
 
@@ -117,7 +122,23 @@ impl LiveRow {
             bytes: Vec::new(),
             wrapped: false,
             expanded: OnceCell::new(),
+            stamp: StampCell::new(None),
         }
+    }
+
+    fn stamp_cell(&self) -> &StampCell<Option<u64>> {
+        match self {
+            LiveRow::Ascii { stamp, .. } | LiveRow::Rich { stamp, .. } => stamp,
+        }
+    }
+
+    fn stamp(&self) -> Option<u64> {
+        if let Some(stamp) = self.stamp_cell().get() {
+            return Some(stamp);
+        }
+        let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+        self.stamp_cell().set(Some(stamp));
+        Some(stamp)
     }
 
     fn wrapped(&self) -> bool {
@@ -174,11 +195,20 @@ impl LiveRow {
             let row = expanded
                 .into_inner()
                 .unwrap_or_else(|| expand_ascii(&bytes, wrapped, cols));
-            *self = LiveRow::Rich { row, dirty_end };
+            *self = LiveRow::Rich {
+                row,
+                dirty_end,
+                stamp: StampCell::new(None),
+            };
         }
         match self {
-            LiveRow::Rich { row, dirty_end } => {
+            LiveRow::Rich {
+                row,
+                dirty_end,
+                stamp,
+            } => {
                 *dirty_end = (*dirty_end).max(end).min(cols);
+                stamp.set(None);
                 row
             }
             LiveRow::Ascii { .. } => unreachable!(),
@@ -188,7 +218,10 @@ impl LiveRow {
     fn fit(&mut self, cols: usize) {
         match self {
             LiveRow::Ascii {
-                bytes, expanded, ..
+                bytes,
+                expanded,
+                stamp,
+                ..
             } => {
                 if bytes.len() > cols {
                     bytes.truncate(cols);
@@ -197,10 +230,16 @@ impl LiveRow {
                 if let Some(row) = expanded.get_mut() {
                     fit_row(row, cols);
                 }
+                stamp.set(None);
             }
-            LiveRow::Rich { row, dirty_end } => {
+            LiveRow::Rich {
+                row,
+                dirty_end,
+                stamp,
+            } => {
                 fit_row(row, cols);
                 *dirty_end = cols;
+                stamp.set(None);
             }
         }
     }
@@ -210,15 +249,18 @@ impl LiveRow {
             LiveRow::Ascii {
                 wrapped: w,
                 expanded,
+                stamp,
                 ..
             } => {
                 *w = wrapped;
                 if let Some(row) = expanded.get_mut() {
                     row.wrapped = wrapped;
                 }
+                stamp.set(None);
             }
-            LiveRow::Rich { row, .. } => {
+            LiveRow::Rich { row, stamp, .. } => {
                 row.wrapped = wrapped;
+                stamp.set(None);
             }
         }
     }
@@ -239,6 +281,7 @@ impl LiveRow {
                         bytes,
                         wrapped: false,
                         expanded: OnceCell::new(),
+                        stamp: StampCell::new(None),
                     };
                 } else {
                     let mut row = expanded.into_inner().unwrap_or_default();
@@ -248,12 +291,18 @@ impl LiveRow {
                     *self = LiveRow::Rich {
                         row,
                         dirty_end: cols,
+                        stamp: StampCell::new(None),
                     };
                 }
             }
             return;
         }
-        if let LiveRow::Rich { row, dirty_end } = self {
+        if let LiveRow::Rich {
+            row,
+            dirty_end,
+            stamp,
+        } = self
+        {
             if default {
                 if row.cells.len() == cols {
                     let end = (*dirty_end).min(cols);
@@ -274,6 +323,7 @@ impl LiveRow {
                 *dirty_end = cols;
             }
             row.wrapped = false;
+            stamp.set(None);
         }
     }
 }
@@ -319,7 +369,13 @@ impl Saved {
     /// leaving the live row's full-width buffer available for reuse.
     fn store_live(&mut self, live: &mut LiveRow, cols: usize) {
         match live {
-            LiveRow::Ascii { bytes, wrapped, .. } => {
+            LiveRow::Ascii {
+                bytes,
+                wrapped,
+                stamp,
+                ..
+            } => {
+                stamp.set(None);
                 if bytes.len() > cols {
                     bytes.truncate(cols);
                     trim_ascii_holes(bytes);
@@ -339,7 +395,12 @@ impl Saved {
                     };
                 }
             }
-            LiveRow::Rich { row, dirty_end } => {
+            LiveRow::Rich {
+                row,
+                dirty_end,
+                stamp,
+            } => {
+                stamp.set(None);
                 clip_rich_cells(&mut row.cells, cols);
                 *dirty_end = (*dirty_end).min(row.cells.len());
                 let width = used_to(row, *dirty_end);
@@ -372,6 +433,7 @@ impl Saved {
                     bytes,
                     wrapped,
                     expanded: OnceCell::new(),
+                    stamp: StampCell::new(None),
                 }
             }
             Saved::Rich { mut cells, wrapped } => {
@@ -384,6 +446,7 @@ impl Saved {
                 LiveRow::Rich {
                     row: Row { cells, wrapped },
                     dirty_end: cols,
+                    stamp: StampCell::new(None),
                 }
             }
         }
@@ -571,6 +634,17 @@ impl Grid {
         self.visible[y].row_mut(cols)
     }
 
+    /// Globally unique reusable stamp for a live row; history rows return
+    /// `None` so callers fall back to comparing contents.
+    pub fn row_stamp(&self, y: usize) -> Option<u64> {
+        assert!(y < self.rows, "row index out of bounds");
+        if y < self.view {
+            None
+        } else {
+            self.visible[y - self.view].stamp()
+        }
+    }
+
     /// Mark a live row as soft-wrapped without expanding a deferred row.
     pub fn mark_wrapped(&mut self, y: usize) {
         assert!(y < self.rows, "row index out of bounds");
@@ -711,9 +785,13 @@ impl Grid {
         }
         if style == Style::default()
             && let LiveRow::Ascii {
-                bytes, expanded, ..
+                bytes,
+                expanded,
+                stamp,
+                ..
             } = &mut self.visible[y]
         {
+            stamp.set(None);
             let clear_end = end.min(bytes.len());
             if start < clear_end {
                 bytes[start..clear_end].fill(HOLE);
@@ -806,7 +884,10 @@ impl Grid {
             && style == Style::default()
             && ch.is_ascii()
             && let LiveRow::Ascii {
-                bytes, expanded, ..
+                bytes,
+                expanded,
+                stamp,
+                ..
             } = &mut self.visible[y]
         {
             if x >= bytes.len() {
@@ -825,6 +906,7 @@ impl Grid {
                 cell.style = Style::default();
                 cell.explicit_space = ch == ' ';
             }
+            stamp.set(None);
             return;
         }
         let end = x + width as usize;
@@ -880,6 +962,7 @@ impl Grid {
             if let LiveRow::Ascii {
                 bytes: dst,
                 expanded,
+                stamp,
                 ..
             } = &mut self.visible[y]
             {
@@ -907,6 +990,7 @@ impl Grid {
                         cell.explicit_space = ch == ' ';
                     }
                 }
+                stamp.set(None);
                 return;
             }
             let convert = matches!(
@@ -939,6 +1023,7 @@ impl Grid {
                         bytes: input.to_vec(),
                         wrapped,
                         expanded: OnceCell::from(row),
+                        stamp: StampCell::new(None),
                     };
                 }
                 return;
@@ -2677,6 +2762,79 @@ mod tests {
         g.write_ascii(0, 0, b"hi", Style::default());
         assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes == b"hi"));
         expect_prefix(g.live(0), "hi");
+    }
+
+    #[test]
+    fn row_stamps_are_unique_lazy_and_invalidated_by_writes() {
+        let mut a = Grid::new(4, 3, 2);
+        let b = Grid::new(4, 3, 2);
+        assert!(a.visible[0].stamp_cell().get().is_none());
+        let s0 = a.row_stamp(0).unwrap();
+        let s1 = a.row_stamp(1).unwrap();
+        let s2 = a.row_stamp(2).unwrap();
+        assert_eq!(a.visible[0].stamp_cell().get(), Some(s0));
+        assert_eq!(a.row_stamp(0), Some(s0));
+        assert_ne!(s0, s1);
+        assert_ne!(s1, s2);
+        assert_ne!(s0, b.row_stamp(0).unwrap());
+
+        let check_invalidates = |g: &mut Grid, y: usize, op: &mut dyn FnMut(&mut Grid)| {
+            let before = g.row_stamp(y).unwrap();
+            op(g);
+            assert!(g.visible[y].stamp_cell().get().is_none());
+            let after = g.row_stamp(y).unwrap();
+            assert_ne!(before, after);
+        };
+        check_invalidates(&mut a, 0, &mut |g| g.put(0, 0, 'x', 1, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| {
+            g.write_ascii(0, 1, b"ab", Style::default())
+        });
+        check_invalidates(&mut a, 0, &mut |g| g.put(0, 0, '界', 2, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| g.erase(0, 0, 1, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| g.insert(0, 0, 1, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| g.delete(0, 0, 1, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| g.mark_wrapped(0));
+        check_invalidates(&mut a, 0, &mut |g| {
+            g.live_mut(0).cells[0].ch = 'q';
+        });
+
+        let mut m = Grid::new(4, 2, 1);
+        let before = m.row_stamp(0).unwrap();
+        m.mark_wrapped(0);
+        assert!(matches!(
+            &m.visible[0],
+            LiveRow::Ascii { bytes, wrapped: true, expanded, .. }
+                if bytes.is_empty() && expanded.get().is_none()
+        ));
+        assert_ne!(m.row_stamp(0).unwrap(), before);
+        assert!(m.live(0).wrapped);
+
+        let mut g = Grid::new(4, 3, 2);
+        let old: Vec<u64> = (0..3).map(|y| g.row_stamp(y).unwrap()).collect();
+        g.scroll(0, 3, 1, Style::default());
+        assert_eq!(g.row_stamp(0), Some(old[1]));
+        assert_eq!(g.row_stamp(1), Some(old[2]));
+        let blank_stamp = g.row_stamp(2).unwrap();
+        assert!(!old.contains(&blank_stamp));
+        g.scroll_view(1);
+        assert_eq!(g.row_stamp(0), None);
+        assert_eq!(g.row_stamp(1), Some(old[1]));
+        assert_eq!(g.row_stamp(2), Some(old[2]));
+        g.scroll_view(-1);
+
+        let mut r = Grid::new(4, 3, 4);
+        let old: Vec<u64> = (0..3).map(|y| r.row_stamp(y).unwrap()).collect();
+        let _ = r.resize(5, 3, (0, 0));
+        for y in 0..3 {
+            let new = r.row_stamp(y).unwrap();
+            assert!(!old.contains(&new), "resize must not reuse stamps");
+        }
+        let old2: Vec<u64> = (0..3).map(|y| r.row_stamp(y).unwrap()).collect();
+        let _ = r.resize_fixed(3, 4, (0, 0));
+        for y in 0..4 {
+            let new = r.row_stamp(y).unwrap();
+            assert!(!old2.contains(&new));
+        }
     }
 
     #[test]
