@@ -71,8 +71,11 @@ impl View {
 
         // Measure the font at scale 1 to obtain the logical cell size used for
         // the initial window dimensions: grid + 8 logical px on each side.
-        let logical_cell =
-            Renderer::new(&font_description(&base_font, base_font_size), 1.0)?.cell_size();
+        // Keep the fully configured renderer so it can be reused when the
+        // window reports scale 1.0 after creation.
+        let scale_one_renderer =
+            build_renderer(&base_font, base_font_size, 1.0, options.config.cursor)?;
+        let logical_cell = scale_one_renderer.cell_size();
         let logical_size = LogicalSize::new(
             f64::from(cols) * f64::from(logical_cell.0) + 2.0 * MARGIN_LOGICAL,
             f64::from(rows) * f64::from(logical_cell.1) + 2.0 * MARGIN_LOGICAL,
@@ -89,7 +92,11 @@ impl View {
         let window = Arc::new(event_loop.create_window(attributes)?);
 
         let scale = window.scale_factor();
-        let renderer = build_renderer(&base_font, base_font_size, scale, options.config.cursor)?;
+        let renderer = if scale == 1.0 {
+            scale_one_renderer
+        } else {
+            build_renderer(&base_font, base_font_size, scale, options.config.cursor)?
+        };
         let cell = renderer.cell_size();
         if !options.maximized && !options.fullscreen {
             // Logical sizes can round down to slightly fewer physical pixels
