@@ -1,14 +1,25 @@
 //! Kitty graphics store, one per terminal screen. The only data retained
 //! between APCs of a transfer is the first command and decoded payload.
 
-pub mod animation;
-pub mod command;
-pub mod pixels;
-pub mod placeholder;
-pub mod placement;
+mod animation;
+mod command;
+mod pixels;
+mod placeholder;
+mod placement;
 
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::model::{Color, Colors, Row, WindowSize};
+use animation::Animation;
 use command::Command;
-pub use placement::Layer;
+use placement::{CellSize, Placement, Point};
+
+const ANONYMOUS: u64 = 1 << 32;
+const MAX_IMAGES: usize = 4096;
+const MAX_PLACEMENTS: usize = 8192;
+const QUOTA: usize = 320 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
@@ -36,5 +47,1422 @@ impl Error {
             Error::Malformed => "EINVAL:Invalid graphics command or data",
             Error::Image(message) => message,
         }
+    }
+}
+
+struct Image {
+    number: u32,
+    sequence: u64,
+    animation: Animation,
+    refs: usize,
+    transient: bool,
+}
+
+#[derive(Default)]
+pub struct Graphics {
+    images: HashMap<u64, Image>,
+    placements: Vec<Placement>,
+    pending: Option<Command>,
+    transfer: Vec<u8>,
+    used: usize,
+    sequence: u64,
+    next_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    x: usize,
+    y: usize,
+    column: u32,
+    row: u32,
+    count: usize,
+}
+
+struct VirtualLayout {
+    spans: HashMap<usize, Vec<Span>>,
+    anchors: HashMap<u64, Point>,
+}
+
+fn marks(extra: &str) -> [u32; 3] {
+    let mut result = [0u32; 3];
+    for (slot, ch) in extra.chars().take(3).enumerate() {
+        result[slot] = ch as u32;
+    }
+    result
+}
+
+fn color_id(color: Color) -> u32 {
+    match color {
+        Color::Foreground | Color::Background | Color::Cursor => 0,
+        Color::Indexed(index) => u32::from(index),
+        Color::Rgb(red, green, blue) => {
+            (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
+        }
+    }
+}
+
+fn position_in(
+    placements: &[Placement],
+    placement: &Placement,
+    anchors: &HashMap<u64, Point>,
+) -> Option<Point> {
+    let mut position = placement.position?;
+    let mut ancestor = placement.parent;
+    let mut depth = 0usize;
+    while let Some(uid) = ancestor {
+        depth += 1;
+        if depth > placements.len() {
+            return None;
+        }
+        let (parent_position, parent_ancestor) = {
+            let parent = placements.iter().find(|item| item.uid == uid)?;
+            (parent.position, parent.parent)
+        };
+        let anchor = anchors.get(&uid).copied().or(parent_position)?;
+        position.x = position.x.saturating_add(anchor.x);
+        position.y = position.y.saturating_add(anchor.y);
+        ancestor = parent_ancestor;
+    }
+    Some(position)
+}
+
+fn build_spans<'a>(
+    placements: &[Placement],
+    view: usize,
+    cols: usize,
+    rows: usize,
+    row_at: impl Fn(usize) -> Option<&'a Row>,
+) -> VirtualLayout {
+    let mut templates: HashMap<u64, usize> = HashMap::new();
+    // Walk backwards so a wildcard placement id selects the first matching
+    // template in paint order. Anonymous image ids cannot appear in a cell.
+    for (index, placement) in placements.iter().enumerate().rev() {
+        if !placement.virtual_ {
+            continue;
+        }
+        if placement.image >= ANONYMOUS {
+            continue;
+        }
+        templates.insert(placement.image << 32, index);
+        if placement.id != 0 {
+            templates.insert((placement.image << 32) | u64::from(placement.id), index);
+        }
+    }
+    let mut layout = VirtualLayout {
+        spans: HashMap::new(),
+        anchors: HashMap::new(),
+    };
+    if templates.is_empty() {
+        return layout;
+    }
+    let view = i64::try_from(view).unwrap_or(i64::MAX);
+    for y in 0..rows {
+        let Some(row) = row_at(y) else {
+            continue;
+        };
+        let live = i64::try_from(y).unwrap_or(i64::MAX).saturating_sub(view);
+        let mut previous = None;
+        for (x, cell) in row.cells.iter().enumerate() {
+            if x >= cols {
+                break;
+            }
+            if cell.ch != placeholder::CHARACTER {
+                previous = None;
+                continue;
+            }
+            let extra: &str = &cell.extra;
+            let tile = placeholder::Tile::decode(
+                color_id(cell.style.fg),
+                color_id(cell.style.underline_color),
+                marks(extra),
+                previous,
+            );
+            previous = Some(tile);
+            let key = (u64::from(tile.id) << 32) | u64::from(tile.placement);
+            let Some(&index) = templates.get(&key) else {
+                continue;
+            };
+            let column = i64::try_from(x).unwrap_or(i64::MAX);
+            let anchor = layout
+                .anchors
+                .entry(placements[index].uid)
+                .or_insert(Point { x: column, y: live });
+            anchor.x = anchor.x.min(column);
+            anchor.y = anchor.y.min(live);
+            let spans = layout.spans.entry(index).or_default();
+            if let Some(span) = spans.last_mut()
+                && span.y == y
+                && span.x.saturating_add(span.count) == x
+                && span.row == tile.row
+                && span
+                    .column
+                    .saturating_add(u32::try_from(span.count).unwrap_or(u32::MAX))
+                    == tile.column
+            {
+                span.count = span.count.saturating_add(1);
+                continue;
+            }
+            spans.push(Span {
+                x,
+                y,
+                column: tile.column,
+                row: tile.row,
+                count: 1,
+            });
+        }
+    }
+    layout
+}
+
+fn decoded_bound(length: usize, padded: bool) -> Option<usize> {
+    if padded {
+        if !length.is_multiple_of(4) {
+            return None;
+        }
+        Some(length / 4 * 3)
+    } else {
+        match length % 4 {
+            0 => Some(length / 4 * 3),
+            1 => None,
+            2 => Some(length / 4 * 3 + 1),
+            3 => Some(length / 4 * 3 + 2),
+            _ => None,
+        }
+    }
+}
+
+impl Graphics {
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        if self.transfer.capacity() > 65536 {
+            self.transfer = Vec::new();
+        } else {
+            self.transfer.clear();
+        }
+    }
+
+    pub fn has_absolute(&self) -> bool {
+        self.placements
+            .iter()
+            .any(|placement| !placement.virtual_ && placement.parent.is_none())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.placements.is_empty()
+    }
+
+    pub fn recolor(&mut self, colors: &Colors) {
+        for image in self.images.values_mut() {
+            image.animation.raster_mut().recolor(colors);
+        }
+    }
+
+    fn sequence_id(&mut self) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence
+    }
+
+    fn assign_id(&mut self) -> u32 {
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 && !self.images.contains_key(&u64::from(self.next_id)) {
+                return self.next_id;
+            }
+        }
+    }
+
+    fn newest(&self, number: u32) -> u32 {
+        let mut found = 0u32;
+        let mut sequence = 0u64;
+        for (&key, image) in &self.images {
+            if image.number == number && image.sequence > sequence {
+                found = u32::try_from(key).unwrap_or(0);
+                sequence = image.sequence;
+            }
+        }
+        found
+    }
+
+    fn remove_data(&mut self, key: u64) {
+        if let Some(image) = self.images.remove(&key) {
+            self.used = self.used.saturating_sub(image.animation.bytes());
+        }
+    }
+
+    fn lookup(&self, image: u64, id: u32) -> Option<usize> {
+        self.placements
+            .iter()
+            .position(|placement| placement.image == image && (id == 0 || id == placement.id))
+    }
+
+    // Cascading removals are resolved before compacting the sorted placement
+    // array. Stable uids let a parent move without detaching its descendants.
+    fn sweep(&mut self, free_data: bool) {
+        let len = self.placements.len();
+        for index in 0..len {
+            if self.placements[index].removed {
+                continue;
+            }
+            let mut parent = self.placements[index].parent;
+            let mut depth = 0usize;
+            while let Some(uid) = parent {
+                depth += 1;
+                if depth > len {
+                    break;
+                }
+                let (removed, next) = match self.placements.iter().find(|item| item.uid == uid) {
+                    Some(ancestor) => (ancestor.removed, ancestor.parent),
+                    None => break,
+                };
+                if removed {
+                    self.placements[index].removed = true;
+                    break;
+                }
+                parent = next;
+            }
+        }
+        let old = std::mem::take(&mut self.placements);
+        let mut kept = Vec::with_capacity(old.len());
+        for placement in old {
+            if !placement.removed {
+                kept.push(placement);
+                continue;
+            }
+            let mut remove = false;
+            if let Some(image) = self.images.get_mut(&placement.image) {
+                image.refs = image.refs.saturating_sub(1);
+                remove = image.refs == 0
+                    && (placement.image >= ANONYMOUS || free_data || placement.parent.is_some());
+            }
+            if remove {
+                self.remove_data(placement.image);
+            }
+        }
+        self.placements = kept;
+    }
+
+    fn remove_image(&mut self, key: u64) {
+        let Some(image) = self.images.get(&key) else {
+            return;
+        };
+        if image.refs != 0 {
+            for placement in &mut self.placements {
+                if placement.image == key {
+                    placement.removed = true;
+                }
+            }
+            self.sweep(true);
+        } else {
+            self.remove_data(key);
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
+        if bytes > QUOTA {
+            return Err(Error::NoSpace);
+        }
+        while self.images.len() >= MAX_IMAGES
+            || self.used.checked_add(bytes).is_none_or(|used| used > QUOTA)
+        {
+            let mut oldest = None;
+            let mut priority = 255u8;
+            let mut sequence = u64::MAX;
+            for (&key, image) in &self.images {
+                let rank = u8::from(image.refs != 0) * 2 + u8::from(!image.transient);
+                if rank < priority || (rank == priority && image.sequence < sequence) {
+                    oldest = Some(key);
+                    priority = rank;
+                    sequence = image.sequence;
+                }
+            }
+            let Some(oldest) = oldest else {
+                return Err(Error::NoSpace);
+            };
+            self.remove_image(oldest);
+        }
+        Ok(())
+    }
+
+    fn place(
+        &mut self,
+        key: u64,
+        command: &Command,
+        cursor: (usize, usize),
+        size: WindowSize,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        if !self.images.contains_key(&key) {
+            return Err(Error::NoImage);
+        }
+        let old = if command.p != 0 && key < ANONYMOUS {
+            self.lookup(key, command.p)
+        } else {
+            None
+        };
+        let uid = match old {
+            Some(index) => self.placements[index].uid,
+            None => self.sequence_id(),
+        };
+        let cell = CellSize::from_window(size);
+        let cursor_point = Point {
+            x: i64::try_from(cursor.0).unwrap_or(i64::MAX),
+            y: i64::try_from(cursor.1).unwrap_or(i64::MAX),
+        };
+        let mut placement = {
+            let image = self.images.get(&key).ok_or(Error::NoImage)?;
+            Placement::init(
+                uid,
+                key,
+                command,
+                image.animation.raster(),
+                cursor_point,
+                cell,
+            )?
+        };
+        if command.parent != 0 {
+            let parent_index = self
+                .lookup(u64::from(command.parent), command.parent_id)
+                .ok_or(Error::NoParent)?;
+            let parent_uid = self.placements[parent_index].uid;
+            placement.parent = Some(parent_uid);
+            let mut current = parent_index;
+            let mut depth = 0usize;
+            loop {
+                if self.placements[current].uid == uid {
+                    return Err(Error::Cycle);
+                }
+                depth += 1;
+                if depth > 32 {
+                    return Err(Error::TooDeep);
+                }
+                let Some(next_uid) = self.placements[current].parent else {
+                    break;
+                };
+                let Some(next) = self.placements.iter().position(|item| item.uid == next_uid)
+                else {
+                    return Err(Error::NoParent);
+                };
+                current = next;
+            }
+        }
+        if let Some(index) = old {
+            self.placements.remove(index);
+        } else {
+            if self.placements.len() >= MAX_PLACEMENTS {
+                return Err(Error::NoSpace);
+            }
+            let image = self.images.get_mut(&key).ok_or(Error::NoImage)?;
+            image.refs = image.refs.saturating_add(1);
+        }
+        let motion = if command.c_flag != 0 || placement.parent.is_some() || placement.virtual_ {
+            None
+        } else {
+            let geometry = placement.geometry(cell);
+            Some((geometry.cols as usize, geometry.rows as usize))
+        };
+        let mut index = self.placements.len();
+        while index > 0 && placement.less_than(&self.placements[index - 1]) {
+            index -= 1;
+        }
+        self.placements.insert(index, placement);
+        Ok(motion)
+    }
+
+    fn transmit(
+        &mut self,
+        command: &mut Command,
+        payload: &[u8],
+        cursor: (usize, usize),
+        size: WindowSize,
+        colors: &Colors,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        use base64::Engine as _;
+        if command.o != 0 && command.o != b'z' {
+            return Err(Error::Unsupported);
+        }
+        if command.m != 0 && (!payload.len().is_multiple_of(4) || command.t != b'd') {
+            return Err(Error::Malformed);
+        }
+        let padded = payload.len().is_multiple_of(4);
+        let bound = decoded_bound(payload.len(), padded).ok_or(Error::Malformed)?;
+        if self
+            .transfer
+            .len()
+            .checked_add(bound)
+            .is_none_or(|length| length > MAX_IMAGE_BYTES)
+        {
+            return Err(Error::TooLarge);
+        }
+        let decoded = if padded {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|_| Error::Malformed)?
+        } else {
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(payload)
+                .map_err(|_| Error::Malformed)?
+        };
+        if self
+            .transfer
+            .len()
+            .checked_add(decoded.len())
+            .is_none_or(|length| length > MAX_IMAGE_BYTES)
+        {
+            return Err(Error::TooLarge);
+        }
+        self.transfer.extend_from_slice(&decoded);
+        if command.m != 0 {
+            self.pending = Some(command.clone());
+            return Ok(None);
+        }
+        let raster =
+            pixels::decode(command.source(), &self.transfer, colors).map_err(Error::Image)?;
+        if raster.bytes() > MAX_IMAGE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if command.a == b'q' {
+            return Ok(None);
+        }
+        if command.a == b'f' {
+            if command.i_cap != 0 {
+                command.i = self.newest(command.i_cap);
+            }
+            let key = u64::from(command.i);
+            let used = self.used;
+            let extra = {
+                let Some(image) = self.images.get_mut(&key) else {
+                    return Err(Error::NoImage);
+                };
+                if command.r as usize > image.animation.frames.len() {
+                    command.r = 0;
+                }
+                let extra = if command.r == 0 {
+                    image.animation.raster().bytes()
+                } else {
+                    0
+                };
+                if used.checked_add(extra).is_none_or(|total| total > QUOTA) {
+                    return Err(Error::NoSpace);
+                }
+                image.animation.add(command, &raster)?;
+                if command.r == 0 {
+                    command.r = u32::try_from(image.animation.frames.len()).unwrap_or(0);
+                }
+                extra
+            };
+            self.used = self.used.saturating_add(extra);
+            return Ok(None);
+        }
+        if command.i_cap != 0 {
+            command.i = self.assign_id();
+        }
+        if command.a == b't' && command.i == 0 {
+            return Ok(None);
+        }
+        let sequence = self.sequence_id();
+        let key = if command.i == 0 {
+            ANONYMOUS.saturating_add(sequence)
+        } else {
+            u64::from(command.i)
+        };
+        let cost = raster.bytes();
+        self.remove_image(key);
+        self.reserve(cost)?;
+        self.images.insert(
+            key,
+            Image {
+                number: command.i_cap,
+                sequence,
+                animation: Animation::new(raster),
+                refs: 0,
+                transient: command.n_flag & 1 != 0,
+            },
+        );
+        self.used = self.used.saturating_add(cost);
+        if command.a == b'T' {
+            match self.place(key, command, cursor, size) {
+                Ok(motion) => return Ok(motion),
+                Err(error) => {
+                    self.remove_image(key);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn dispatch(
+        &mut self,
+        command: &mut Command,
+        payload: &[u8],
+        cursor: (usize, usize),
+        size: WindowSize,
+        colors: &Colors,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        match command.a {
+            b'T' | b't' | b'q' | b'f' => {
+                return self.transmit(command, payload, cursor, size, colors);
+            }
+            b'p' | b'd' | b'a' | b'c' => {}
+            _ => return Err(Error::Malformed),
+        }
+        if command.i_cap != 0 {
+            command.i = self.newest(command.i_cap);
+        }
+        if command.a == b'p' {
+            return self.place(u64::from(command.i), command, cursor, size);
+        }
+        if command.a == b'd' && command.d != b'f' && command.d != b'F' {
+            self.delete(command, cursor, size);
+            return Ok(None);
+        }
+        let key = u64::from(command.i);
+        match command.a {
+            b'a' => {
+                let Some(image) = self.images.get_mut(&key) else {
+                    return Err(Error::NoImage);
+                };
+                image.animation.control(command)?;
+            }
+            b'c' => {
+                let Some(image) = self.images.get_mut(&key) else {
+                    return Err(Error::NoImage);
+                };
+                image.animation.compose(command)?;
+            }
+            b'd' => {
+                let length = {
+                    let Some(image) = self.images.get(&key) else {
+                        return Err(Error::NoImage);
+                    };
+                    image.animation.frames.len()
+                };
+                if length == 1 {
+                    if command.r > 1 {
+                        return Err(Error::NoImage);
+                    }
+                    if command.d == b'F' {
+                        self.remove_image(key);
+                    }
+                } else {
+                    let number = command.r.max(1);
+                    let bytes = {
+                        let Some(image) = self.images.get_mut(&key) else {
+                            return Err(Error::NoImage);
+                        };
+                        image.animation.remove(number)?;
+                        image.animation.raster().bytes()
+                    };
+                    self.used = self.used.saturating_sub(bytes);
+                }
+            }
+            _ => return Err(Error::Malformed),
+        }
+        Ok(None)
+    }
+
+    fn delete(&mut self, command: &Command, cursor: (usize, usize), size: WindowSize) {
+        let kind = command.d.to_ascii_lowercase();
+        let free = kind != command.d;
+        let rows = i64::from(size.num_lines);
+        let x = i64::from(command.x) - 1;
+        let y = i64::from(command.y) - 1;
+        let targeted = matches!(kind, b'i' | b'n' | b'r');
+        let cell = CellSize::from_window(size);
+        let cursor_x = i64::try_from(cursor.0).unwrap_or(i64::MAX);
+        let cursor_y = i64::try_from(cursor.1).unwrap_or(i64::MAX);
+        let len = self.placements.len();
+        for index in 0..len {
+            if targeted {
+                let removed = if kind == b'r' {
+                    let image = self.placements[index].image;
+                    image >= u64::from(command.x) && image <= u64::from(command.y)
+                } else {
+                    let placement = &self.placements[index];
+                    placement.image == u64::from(command.i)
+                        && (command.p == 0 || command.p == placement.id)
+                };
+                self.placements[index].removed = removed;
+                continue;
+            }
+            if self.placements[index].virtual_ {
+                continue;
+            }
+            let removed = {
+                let placement = &self.placements[index];
+                if let Some(position) = position_in(&self.placements, placement, &HashMap::new()) {
+                    let geometry = placement.geometry(cell);
+                    let left = position.x;
+                    let right = position.x.saturating_add(i64::from(geometry.cols));
+                    let top = position.y.saturating_add(i64::from(placement.clip_top));
+                    let bottom = position
+                        .y
+                        .saturating_add(i64::from(geometry.rows))
+                        .saturating_sub(i64::from(placement.clip_bottom));
+                    let at_x = left <= x && x < right;
+                    let at_y = top <= y && y < bottom;
+                    match kind {
+                        b'a' => top < rows && bottom > 0,
+                        b'c' => {
+                            left <= cursor_x
+                                && cursor_x < right
+                                && top <= cursor_y
+                                && cursor_y < bottom
+                        }
+                        b'p' | b'q' => at_x && at_y && (kind != b'q' || placement.z == command.z),
+                        b'x' => at_x,
+                        b'y' => at_y,
+                        b'z' => placement.z == command.z,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            };
+            self.placements[index].removed = removed;
+        }
+        self.sweep(free);
+        if free && targeted && command.p == 0 {
+            let keys: Vec<u64> = self
+                .images
+                .iter()
+                .filter_map(|(&key, image)| {
+                    let matches = if kind == b'r' {
+                        key >= u64::from(command.x) && key <= u64::from(command.y)
+                    } else {
+                        key == u64::from(command.i)
+                    };
+                    (matches && image.refs == 0).then_some(key)
+                })
+                .collect();
+            for key in keys {
+                self.remove_data(key);
+            }
+        }
+    }
+
+    pub fn clear_visible(&mut self, size: WindowSize) {
+        let command = Command::default();
+        self.delete(&command, (0, 0), size);
+    }
+
+    /// Only fully enclosed graphics participate in a margin scroll. Clipping is
+    /// recorded in source-relative cell rows, so a reverse scroll cannot reveal
+    /// pixels which were previously scrolled out of the region.
+    pub fn scroll(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        delta: i32,
+        full: bool,
+        history: usize,
+        size: WindowSize,
+    ) {
+        let top_i = i64::try_from(top).unwrap_or(i64::MAX);
+        let bottom_i = i64::try_from(bottom).unwrap_or(i64::MAX);
+        let history_i = i64::try_from(history.min(i64::MAX as usize)).unwrap_or(i64::MAX);
+        let first = if full { -history_i } else { top_i };
+        let cell = CellSize::from_window(size);
+        let mut removed = false;
+        for placement in &mut self.placements {
+            if placement.virtual_ || placement.parent.is_some() {
+                continue;
+            }
+            let Some(mut position) = placement.position else {
+                continue;
+            };
+            let height = i64::from(placement.geometry(cell).rows);
+            let clip_top = i64::from(placement.clip_top);
+            let clip_bottom = i64::from(placement.clip_bottom);
+            let end = position.y.saturating_add(height);
+            if !full
+                && (position.y.saturating_add(clip_top) < top_i
+                    || end.saturating_sub(clip_bottom) > bottom_i)
+            {
+                continue;
+            }
+            position.y = position.y.saturating_sub(i64::from(delta));
+            let end = position.y.saturating_add(height);
+            placement.position = Some(position);
+            if end <= first || position.y >= bottom_i {
+                placement.removed = true;
+                removed = true;
+                continue;
+            }
+            let needed_top = first.saturating_sub(position.y);
+            if needed_top > 0 {
+                let needed = u32::try_from(needed_top).unwrap_or(u32::MAX);
+                placement.clip_top = placement.clip_top.max(needed);
+            }
+            if !full {
+                let needed_bottom = end.saturating_sub(bottom_i);
+                if needed_bottom > 0 {
+                    let needed = u32::try_from(needed_bottom).unwrap_or(u32::MAX);
+                    placement.clip_bottom = placement.clip_bottom.max(needed);
+                }
+            }
+            if i64::from(placement.clip_top).saturating_add(i64::from(placement.clip_bottom))
+                >= height
+            {
+                placement.removed = true;
+                removed = true;
+            }
+        }
+        if removed {
+            self.sweep(false);
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let mut dirty = false;
+        let mut next = None;
+        for image in self.images.values_mut() {
+            if image.refs == 0 {
+                continue;
+            }
+            let previous = image.animation.current_frame();
+            if let Some(deadline) = image.animation.tick(now) {
+                next = Some(match next {
+                    Some(existing) if existing <= deadline => existing,
+                    _ => deadline,
+                });
+            }
+            if previous != image.animation.current_frame() {
+                dirty = true;
+            }
+        }
+        (dirty, next)
+    }
+
+    pub fn execute(
+        &mut self,
+        apc: &[u8],
+        cursor: (usize, usize),
+        size: WindowSize,
+        colors: &Colors,
+        replies: &mut Vec<u8>,
+    ) -> Option<(usize, usize)> {
+        let result = self.execute_inner(apc, cursor, size, colors, replies);
+        if self.pending.is_none() {
+            self.cancel();
+        }
+        result
+    }
+
+    fn execute_inner(
+        &mut self,
+        apc: &[u8],
+        cursor: (usize, usize),
+        size: WindowSize,
+        colors: &Colors,
+        replies: &mut Vec<u8>,
+    ) -> Option<(usize, usize)> {
+        let split = apc
+            .iter()
+            .position(|&byte| byte == b';')
+            .unwrap_or(apc.len());
+        let control = &apc[..split];
+        let payload = if split == apc.len() {
+            &[][..]
+        } else {
+            &apc[split + 1..]
+        };
+        let mut command = Command::default();
+        if let Err(error) = command.parse(control) {
+            if let Some(original) = self.pending.take() {
+                command = original;
+            }
+            self.cancel();
+            command.reply(replies, Some(error));
+            return None;
+        }
+        if command.e != 0 {
+            command.reply(replies, None);
+            return None;
+        }
+        if let Some(original) = self.pending.take() {
+            if Command::is_continuation(control, original.a == b'f') {
+                let more = command.m;
+                let quiet = command.q;
+                command = original;
+                command.m = more;
+                if quiet != 0 {
+                    command.q = quiet;
+                }
+            } else {
+                self.cancel();
+            }
+        }
+        let motion = match self.dispatch(&mut command, payload, cursor, size, colors) {
+            Ok(motion) => motion,
+            Err(error) => {
+                command.reply(replies, Some(error));
+                return None;
+            }
+        };
+        if self.pending.is_none() && command.a != b'd' && command.a != b'a' {
+            command.reply(replies, None);
+        }
+        motion
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const COLORS: Colors = [None; 259];
+    const RED: &[u8] = b"a=T,f=24,i=42,s=1,v=1,C=1;/wAA";
+
+    fn window(cols: u16, rows: u16) -> WindowSize {
+        WindowSize {
+            num_cols: cols,
+            num_lines: rows,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+
+    fn run(
+        graphics: &mut Graphics,
+        apc: &[u8],
+        cursor: (usize, usize),
+        size: WindowSize,
+        replies: &mut Vec<u8>,
+    ) -> Option<(usize, usize)> {
+        graphics.execute(apc, cursor, size, &COLORS, replies)
+    }
+
+    fn text(replies: &[u8]) -> String {
+        String::from_utf8_lossy(replies).into_owned()
+    }
+
+    #[test]
+    fn query_precedes_storage_and_does_not_replace() {
+        let size = window(10, 5);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        assert_eq!(run(&mut graphics, RED, (0, 0), size, &mut replies), None);
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"i=42,s=1,v=1,a=q,t=d,f=24;AAAA",
+                (0, 0),
+                size,
+                &mut replies,
+            ),
+            None
+        );
+        assert_eq!(replies, b"\x1b_Gi=42;OK\x1b\\\x1b_Gi=42;OK\x1b\\");
+        assert_eq!(graphics.images.len(), 1);
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(
+            graphics.images.get(&42).unwrap().animation.raster().pixels[0],
+            0xffff_0000
+        );
+    }
+
+    #[test]
+    fn chunks_commit_at_final_cursor_and_queries_do_not_interrupt() {
+        let size = window(12, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"a=T,i=1,m=1,s=2,v=1,f=24,p=3;/wAA",
+                (0, 0),
+                size,
+                &mut replies,
+            ),
+            None
+        );
+        assert!(graphics.images.is_empty());
+        assert!(graphics.placements.is_empty());
+        assert!(replies.is_empty());
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"a=q,i=31,e=T,C=1,U=1",
+                (0, 0),
+                size,
+                &mut replies,
+            ),
+            None
+        );
+        assert_eq!(
+            run(&mut graphics, b"m=0;AAAA", (4, 2), size, &mut replies),
+            Some((1, 1))
+        );
+        assert_eq!(
+            text(&replies),
+            "\x1b_Gi=31,e=T,C=1,U=1;OK\x1b\\\x1b_Gi=1,p=3;OK\x1b\\"
+        );
+        assert_eq!(graphics.placements.len(), 1);
+        let placement = &graphics.placements[0];
+        assert_eq!(placement.position, Some(Point { x: 4, y: 2 }));
+        assert_eq!(placement.image, 1);
+        assert_eq!(placement.id, 3);
+        assert!(graphics.pending.is_none());
+        assert!(graphics.transfer.is_empty());
+    }
+
+    #[test]
+    fn delete_aborts_pending_transfer_and_clears_visible() {
+        let size = window(12, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(
+            &mut graphics,
+            b"a=T,i=5,s=1,v=1,f=24,C=1;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert_eq!(graphics.placements.len(), 1);
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=t,i=3,s=2,v=1,f=24,m=1;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(graphics.pending.is_some());
+        assert_eq!(graphics.transfer.len(), 3);
+        run(&mut graphics, b"a=d", (0, 0), size, &mut replies);
+        assert!(graphics.pending.is_none());
+        assert!(graphics.transfer.is_empty());
+        assert!(graphics.placements.is_empty());
+        assert!(graphics.images.contains_key(&5));
+        run(&mut graphics, b"m=0;AAAA", (0, 0), size, &mut replies);
+        assert!(!graphics.images.contains_key(&3));
+        assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn image_numbers_replacement_soft_hard_delete_and_quiet_errors() {
+        let size = window(12, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(
+            &mut graphics,
+            b"I=5,s=1,v=1,f=24;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        run(
+            &mut graphics,
+            b"I=5,s=1,v=1,f=24;/wAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert_eq!(
+            text(&replies),
+            "\x1b_Gi=1,I=5;OK\x1b\\\x1b_Gi=2,I=5;OK\x1b\\"
+        );
+        assert_eq!(graphics.newest(5), 2);
+        replies.clear();
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"a=p,I=5,p=4,q=1",
+                (0, 0),
+                size,
+                &mut replies
+            ),
+            Some((1, 1))
+        );
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(graphics.placements[0].image, 2);
+        assert_eq!(graphics.placements[0].id, 4);
+        assert!(replies.is_empty());
+        let motion = run(
+            &mut graphics,
+            b"a=p,i=2,p=4,q=1,c=2",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(motion.is_some());
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(graphics.placements[0].image, 2);
+        assert_eq!(graphics.placements[0].cols, 2);
+        assert_eq!(graphics.placements[0].position, Some(Point { x: 0, y: 0 }));
+        run(&mut graphics, b"a=d,d=n,I=5", (0, 0), size, &mut replies);
+        assert!(graphics.placements.is_empty());
+        assert_eq!(graphics.images.len(), 2);
+        run(&mut graphics, b"a=p,i=2,q=1", (0, 0), size, &mut replies);
+        assert_eq!(graphics.placements.len(), 1);
+        run(&mut graphics, b"a=d,d=I,i=2", (0, 0), size, &mut replies);
+        assert!(graphics.placements.is_empty());
+        assert_eq!(graphics.images.len(), 1);
+        assert!(graphics.images.contains_key(&1));
+        replies.clear();
+        run(&mut graphics, b"a=p,i=2,q=2", (0, 0), size, &mut replies);
+        assert!(replies.is_empty());
+        run(&mut graphics, b"a=p,i=2,q=1", (0, 0), size, &mut replies);
+        assert_eq!(
+            text(&replies),
+            "\x1b_Gi=2;ENOENT:Image or frame not found\x1b\\"
+        );
+        replies.clear();
+        run(&mut graphics, RED, (0, 0), size, &mut replies);
+        run(
+            &mut graphics,
+            b"i=42,s=1,v=1,f=24;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(graphics.placements.is_empty());
+        assert_eq!(
+            graphics.images.get(&42).unwrap().animation.raster().pixels[0],
+            0xff00_0000
+        );
+    }
+
+    #[test]
+    fn invalid_payloads_and_conflicting_identifiers_do_not_corrupt() {
+        let size = window(10, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(&mut graphics, RED, (0, 0), size, &mut replies);
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=t,i=42,s=1,v=1;====",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        run(&mut graphics, b"i=42,I=9;AAAA", (0, 0), size, &mut replies);
+        assert_eq!(text(&replies).matches("EINVAL:").count(), 2);
+        assert_eq!(
+            graphics.images.get(&42).unwrap().animation.raster().pixels[0],
+            0xffff_0000
+        );
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=q,i=4294967295,f=32,s=4294967295,v=4294967295;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(text(&replies).contains("i=4294967295;E"));
+    }
+
+    #[test]
+    fn virtual_spans_inherit_columns_and_relative_placements_follow_parent() {
+        let size = window(10, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(
+            &mut graphics,
+            b"a=T,i=42,p=6,U=1,c=2,r=1,s=1,v=1,f=24;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        run(
+            &mut graphics,
+            b"a=T,i=7,p=1,P=42,Q=6,H=1,s=1,v=1,f=24;/wAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert_eq!(graphics.images.len(), 2);
+        assert_eq!(graphics.placements.len(), 2);
+        assert!(!graphics.has_absolute());
+        assert!(!graphics.is_empty());
+        let mut row = Row::new(10);
+        for cell in &mut row.cells[..2] {
+            cell.ch = '\u{10eeee}';
+            cell.style.fg = Color::Indexed(42);
+            cell.style.underline_color = Color::Indexed(6);
+        }
+        row.cells[0].extra.push('\u{305}');
+        let layout = build_spans(&graphics.placements, 0, 10, 1, |y| (y == 0).then_some(&row));
+        let virtual_index = graphics
+            .placements
+            .iter()
+            .position(|placement| placement.virtual_)
+            .unwrap();
+        let spans = layout.spans.get(&virtual_index).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].count, 2);
+        assert_eq!(spans[0].column, 0);
+        assert_eq!(
+            layout.anchors.get(&graphics.placements[virtual_index].uid),
+            Some(&Point { x: 0, y: 0 })
+        );
+        let relative_index = graphics
+            .placements
+            .iter()
+            .position(|placement| !placement.virtual_)
+            .unwrap();
+        assert_eq!(
+            position_in(
+                &graphics.placements,
+                &graphics.placements[relative_index],
+                &layout.anchors,
+            ),
+            Some(Point { x: 1, y: 0 })
+        );
+        assert_eq!(
+            position_in(
+                &graphics.placements,
+                &graphics.placements[relative_index],
+                &HashMap::new(),
+            ),
+            None
+        );
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=p,i=42,p=6,P=7,Q=1",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(text(&replies).contains("ECYCLE:"));
+        run(&mut graphics, b"a=d,d=I,i=42", (0, 0), size, &mut replies);
+        assert!(graphics.images.is_empty());
+        assert!(graphics.placements.is_empty());
+    }
+
+    #[test]
+    fn right_edge_c_1_and_motion() {
+        let size = window(10, 5);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        assert_eq!(run(&mut graphics, RED, (0, 0), size, &mut replies), None);
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"a=p,i=42,q=2,c=7,r=2",
+                (3, 1),
+                size,
+                &mut replies,
+            ),
+            Some((7, 2))
+        );
+        assert_eq!(
+            run(
+                &mut graphics,
+                b"a=p,i=42,q=2,C=1,c=10,r=5",
+                (3, 1),
+                size,
+                &mut replies,
+            ),
+            None
+        );
+        let mut absolute = Graphics::default();
+        run(
+            &mut absolute,
+            b"a=T,i=1,s=1,v=1,f=24,C=1;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(absolute.has_absolute());
+    }
+
+    #[test]
+    fn frame_acknowledgements_and_playback_do_not_echo_transport_keys() {
+        let size = window(10, 5);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(&mut graphics, RED, (0, 0), size, &mut replies);
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=f,i=42,s=1,v=1,f=24;AP8A",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert_eq!(text(&replies), "\x1b_Gi=42,r=2;OK\x1b\\");
+        replies.clear();
+        run(&mut graphics, b"a=a,i=42,c=2", (0, 0), size, &mut replies);
+        assert!(replies.is_empty());
+        assert_eq!(
+            graphics.images.get(&42).unwrap().animation.raster().pixels[0],
+            0xff00_ff00
+        );
+    }
+
+    #[test]
+    fn tick_reports_frame_changes_and_next_deadline() {
+        let size = window(10, 5);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(&mut graphics, RED, (0, 0), size, &mut replies);
+        run(
+            &mut graphics,
+            b"a=f,i=42,s=1,v=1,f=24;AP8A",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        run(
+            &mut graphics,
+            b"a=a,i=42,r=2,c=1,s=3,v=2,z=10",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        let start = Instant::now();
+        let (dirty, next) = graphics.tick(start);
+        assert!(dirty);
+        assert_eq!(next, Some(start + Duration::from_millis(10)));
+        let (dirty, next) = graphics.tick(start + Duration::from_millis(10));
+        assert!(!dirty);
+        assert_eq!(next, None);
+        let (dirty, next) = graphics.tick(start + Duration::from_millis(50));
+        assert!(!dirty);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn scroll_clipping_and_clear_visible() {
+        let size = window(10, 5);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(
+            &mut graphics,
+            b"a=T,i=7,q=1,s=1,v=1,f=24,c=1,r=2;AAAA",
+            (0, 2),
+            size,
+            &mut replies,
+        );
+        assert_eq!(graphics.placements.len(), 1);
+        graphics.scroll(2, 4, 1, false, 0, size);
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(graphics.placements[0].position.unwrap().y, 1);
+        assert_eq!(graphics.placements[0].clip_top, 1);
+        graphics.scroll(2, 4, -1, false, 0, size);
+        assert_eq!(graphics.placements.len(), 1);
+        assert_eq!(graphics.placements[0].position.unwrap().y, 2);
+        assert_eq!(graphics.placements[0].clip_top, 1);
+        graphics.scroll(2, 4, 2, false, 0, size);
+        assert!(graphics.placements.is_empty());
+
+        let mut history = Graphics::default();
+        run(
+            &mut history,
+            b"a=T,i=42,q=1,s=1,v=1,f=24,C=1;/wAA",
+            (0, 0),
+            window(10, 2),
+            &mut replies,
+        );
+        history.scroll(0, 2, 1, true, 1, window(10, 2));
+        assert_eq!(history.placements.len(), 1);
+        assert_eq!(history.placements[0].position.unwrap().y, -1);
+        history.clear_visible(window(10, 2));
+        assert_eq!(history.placements.len(), 1);
+        history.scroll(0, 2, 0, true, 0, window(10, 2));
+        assert!(history.placements.is_empty());
+        assert!(history.images.contains_key(&42));
+
+        let mut visible = Graphics::default();
+        run(
+            &mut visible,
+            b"a=T,i=42,q=1,s=1,v=1,f=24,C=1;/wAA",
+            (0, 0),
+            window(10, 2),
+            &mut replies,
+        );
+        visible.clear_visible(window(10, 2));
+        assert!(visible.placements.is_empty());
+    }
+
+    #[test]
+    fn failed_chunks_and_failed_placements_release_resources() {
+        let size = window(10, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        run(
+            &mut graphics,
+            b"a=T,i=5,m=1,s=2,v=1,f=24;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(graphics.pending.is_some());
+        assert_eq!(graphics.transfer.len(), 3);
+        run(&mut graphics, b"bad", (0, 0), size, &mut replies);
+        assert!(graphics.pending.is_none());
+        assert!(graphics.transfer.is_empty());
+        assert_eq!(
+            text(&replies),
+            "\x1b_Gi=5;EINVAL:Invalid graphics command or data\x1b\\"
+        );
+        assert!(graphics.images.is_empty());
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=T,i=6,m=1,s=1,v=1,f=24;/wAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        run(&mut graphics, b"m=0;AAAA", (0, 0), size, &mut replies);
+        assert!(text(&replies).contains("ENODATA:"));
+        assert!(graphics.pending.is_none());
+        assert!(graphics.transfer.is_empty());
+        assert!(graphics.images.is_empty());
+        replies.clear();
+        run(
+            &mut graphics,
+            b"a=T,i=9,s=1,v=1,f=24,p=3,x=5;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        assert!(text(&replies).contains("i=9,p=3;EINVAL:"));
+        assert!(graphics.images.is_empty());
+        assert!(graphics.placements.is_empty());
+        assert_eq!(graphics.used, 0);
+    }
+
+    #[test]
+    fn resource_limits_for_images_and_placements() {
+        let size = window(10, 4);
+        let mut graphics = Graphics::default();
+        let mut replies = Vec::new();
+        for number in 1..=MAX_IMAGES + 1 {
+            let command = format!("a=t,i={number},q=1,s=1,v=1,f=24;AAAA");
+            run(
+                &mut graphics,
+                command.as_bytes(),
+                (0, 0),
+                size,
+                &mut replies,
+            );
+        }
+        assert_eq!(graphics.images.len(), MAX_IMAGES);
+        assert!(!graphics.images.contains_key(&1));
+        assert!(graphics.images.contains_key(&(MAX_IMAGES as u64 + 1)));
+
+        let mut placements = Graphics::default();
+        run(
+            &mut placements,
+            b"a=t,i=1,q=1,s=1,v=1,f=24;AAAA",
+            (0, 0),
+            size,
+            &mut replies,
+        );
+        for _ in 0..MAX_PLACEMENTS {
+            run(&mut placements, b"a=p,i=1,q=1", (0, 0), size, &mut replies);
+        }
+        assert_eq!(placements.placements.len(), MAX_PLACEMENTS);
+        replies.clear();
+        run(&mut placements, b"a=p,i=1,q=1", (0, 0), size, &mut replies);
+        assert!(text(&replies).contains("ENOSPC:"));
+        assert_eq!(placements.placements.len(), MAX_PLACEMENTS);
     }
 }
