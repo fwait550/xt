@@ -102,48 +102,44 @@ impl Default for Style {
 const EXTRA_SCALARS: usize = 3;
 const EXTRA_BYTES: usize = 12;
 
-#[derive(Clone)]
-struct ExtraBuffer {
-    len: u8,
-    bytes: [u8; EXTRA_BYTES],
-}
-
-/// Sparse storage for up to three combining scalars attached to a cell.
+/// Inline storage for up to three combining scalars attached to a cell.
 ///
-/// Empty cells store no allocation; non-empty marks share one boxed buffer.
-#[derive(Clone, Default)]
-pub struct Extra(Option<Box<ExtraBuffer>>);
+/// `bytes` keeps the UTF-8 encoding and `len` is the visible length. Unused
+/// trailing bytes are ignored by comparisons, formatting and `clear`.
+#[derive(Clone, Copy, Default)]
+pub struct Extra {
+    bytes: [u8; EXTRA_BYTES],
+    len: u8,
+    count: u8,
+}
 
 impl Extra {
     fn as_str(&self) -> &str {
-        match &self.0 {
-            Some(buffer) => {
-                let len = usize::from(buffer.len);
-                std::str::from_utf8(&buffer.bytes[..len]).unwrap_or("")
-            }
-            None => "",
+        if self.len == 0 {
+            return "";
         }
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+
+    pub fn is_full(&self) -> bool {
+        usize::from(self.count) >= EXTRA_SCALARS
     }
 
     pub fn push(&mut self, ch: char) {
-        if self.as_str().chars().count() >= EXTRA_SCALARS {
+        if self.is_full() {
             return;
         }
         let mut encoded = [0u8; 4];
         let encoded = ch.encode_utf8(&mut encoded).as_bytes();
-        let buffer = self.0.get_or_insert_with(|| {
-            Box::new(ExtraBuffer {
-                len: 0,
-                bytes: [0; EXTRA_BYTES],
-            })
-        });
-        let start = usize::from(buffer.len);
-        buffer.bytes[start..start + encoded.len()].copy_from_slice(encoded);
-        buffer.len += encoded.len() as u8;
+        let start = usize::from(self.len);
+        self.bytes[start..start + encoded.len()].copy_from_slice(encoded);
+        self.len += encoded.len() as u8;
+        self.count += 1;
     }
 
     pub fn clear(&mut self) {
-        self.0 = None;
+        self.len = 0;
+        self.count = 0;
     }
 }
 
@@ -175,7 +171,7 @@ impl PartialEq<&str> for Extra {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
     pub extra: Extra,
@@ -243,39 +239,84 @@ mod tests {
     }
 
     #[test]
-    fn extra_is_sparse_and_behaves_like_a_string() {
-        assert_eq!(std::mem::size_of::<Extra>(), std::mem::size_of::<usize>());
+    fn extra_is_inline_copy_without_drop() {
+        fn assert_copy<T: Copy>() {}
 
+        assert_copy::<Extra>();
+        assert_copy::<Cell>();
+        assert!(std::mem::size_of::<Cell>() <= 40);
+        assert!(!std::mem::needs_drop::<Extra>());
+        assert!(!std::mem::needs_drop::<Cell>());
+    }
+
+    #[test]
+    fn extra_keeps_string_semantics_and_reuses_after_clear() {
         let mut extra = Extra::default();
         assert!(extra.is_empty());
+        assert!(!extra.is_full());
         assert_eq!(extra.chars().count(), 0);
         assert!(!extra.ends_with('\u{200d}'));
         assert_eq!(extra, "");
         assert_eq!(&*extra, "");
+        assert_eq!(format!("{extra:?}"), format!("{:?}", ""));
 
-        extra.push('\u{301}');
-        assert!(!extra.is_empty());
-        assert_eq!(extra, "\u{301}");
-        assert_eq!(extra.chars().count(), 1);
-        extra.push('\u{200d}');
-        assert!(extra.ends_with('\u{200d}'));
-        assert_eq!(&*extra, "\u{301}\u{200d}");
-        let mut out = String::new();
-        out.push_str(&extra);
-        assert_eq!(out, "\u{301}\u{200d}");
+        extra.push('\u{1f600}');
+        extra.push('\u{1f680}');
+        assert!(!extra.is_full());
+        extra.push('\u{1f4bb}');
+        assert!(extra.is_full());
+        assert_eq!(extra, "\u{1f600}\u{1f680}\u{1f4bb}");
+        assert_eq!(extra.len(), EXTRA_BYTES);
+        assert_eq!(extra.chars().count(), 3);
+        assert_eq!(
+            format!("{extra:?}"),
+            format!("{:?}", "\u{1f600}\u{1f680}\u{1f4bb}")
+        );
+        extra.push('x');
+        assert_eq!(extra, "\u{1f600}\u{1f680}\u{1f4bb}");
 
         extra.clear();
         assert!(extra.is_empty());
+        assert!(!extra.is_full());
         assert_eq!(extra, "");
         assert_eq!(&*extra, "");
 
-        extra.push('👍');
-        extra.push('🏽');
-        extra.push('💻');
-        assert_eq!(extra, "👍🏽💻");
+        extra.push('\u{301}');
+        assert_eq!(extra, "\u{301}");
+        extra.push('\u{200d}');
+        assert!(extra.ends_with('\u{200d}'));
+        extra.push('\u{1f4bb}');
+        assert!(extra.is_full());
+        assert_eq!(extra, "\u{301}\u{200d}\u{1f4bb}");
         assert_eq!(extra.chars().count(), 3);
         extra.push('x');
-        assert_eq!(extra, "👍🏽💻");
+        assert_eq!(extra, "\u{301}\u{200d}\u{1f4bb}");
+        let mut out = String::new();
+        out.push_str(&extra);
+        assert_eq!(out, "\u{301}\u{200d}\u{1f4bb}");
+    }
+
+    #[test]
+    fn extra_equality_ignores_tail_and_matches_same_text() {
+        let mut reused = Extra::default();
+        reused.push('\u{1f600}');
+        reused.push('\u{1f680}');
+        reused.push('\u{1f4bb}');
+        reused.clear();
+        reused.push('\u{301}');
+
+        let mut fresh = Extra::default();
+        fresh.push('\u{301}');
+        assert_eq!(reused, fresh);
+        assert_eq!(format!("{reused:?}"), format!("{fresh:?}"));
+        assert_eq!(&*reused, "\u{301}");
+
+        let mut other = Extra::default();
+        other.push('\u{301}');
+        assert_eq!(reused, other);
+        other.clear();
+        assert_eq!(other, Extra::default());
+        assert_ne!(reused, other);
 
         let cell = Cell::default();
         assert!(cell.extra.is_empty());

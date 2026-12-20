@@ -778,7 +778,6 @@ impl Terminal {
                         x = x.saturating_sub(1);
                     }
                     if let Some(prev) = row.cells.get(x) {
-                        let marks = prev.extra.chars().count();
                         let joined = prev.extra.ends_with('\u{200d}');
                         let cp = ch as u32;
                         let skin_tone = (0x1f3fb..=0x1f3ff).contains(&cp);
@@ -787,7 +786,7 @@ impl Terminal {
                             && (0x1f1e6..=0x1f1ff).contains(&prev_cp)
                             && prev.extra.is_empty();
                         if width == 0 || joined || skin_tone || flag {
-                            if marks < 3 {
+                            if !prev.extra.is_full() {
                                 if let Some(cell) =
                                     self.screen_mut().grid.live_mut(cur_y).cells.get_mut(x)
                                 {

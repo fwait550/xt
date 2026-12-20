@@ -318,7 +318,7 @@ impl LiveRow {
                     row.cells.fill(template);
                 } else {
                     row.cells.clear();
-                    row.cells.resize_with(cols, || template.clone());
+                    row.cells.resize(cols, template);
                 }
                 *dirty_end = cols;
             }
@@ -797,10 +797,7 @@ impl Grid {
                 bytes[start..clear_end].fill(HOLE);
                 trim_ascii_holes(bytes);
                 if let Some(row) = expanded.get_mut() {
-                    let template = Cell::default();
-                    for cell in &mut row.cells[start..clear_end] {
-                        *cell = template.clone();
-                    }
+                    row.cells[start..clear_end].fill(Cell::default());
                 }
             }
             return;
@@ -1375,7 +1372,7 @@ impl Reflow<'_> {
                     written: 1,
                 }
             } else if cols == 1 && wide {
-                let mut cell = first.clone();
+                let mut cell = *first;
                 cell.width = 1;
                 dest.cells[0] = cell;
                 Chunk {
@@ -1383,7 +1380,7 @@ impl Reflow<'_> {
                     written: 1,
                 }
             } else if restore_wide {
-                dest.cells[col] = first.clone();
+                dest.cells[col] = *first;
                 dest.cells[col].width = 2;
                 dest.cells[col + 1] = Cell {
                     width: 0,
@@ -1402,7 +1399,7 @@ impl Reflow<'_> {
                 }
                 if count == 0 {
                     if wide && avail >= 2 {
-                        dest.cells[col] = first.clone();
+                        dest.cells[col] = *first;
                         dest.cells[col + 1] = Cell {
                             width: 0,
                             style: first.style,
@@ -1413,7 +1410,7 @@ impl Reflow<'_> {
                             written: 2,
                         }
                     } else {
-                        let mut cell = first.clone();
+                        let mut cell = *first;
                         cell.width = 1;
                         dest.cells[col] = cell;
                         Chunk {
