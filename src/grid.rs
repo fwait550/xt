@@ -535,15 +535,12 @@ impl Saved {
 
     /// Store `live` into this history slot, reusing compact buffers while
     /// leaving the live row's full-width buffer available for reuse.
+    ///
+    /// The caller must reset or drop `live` afterwards; this leaves the row's
+    /// stamp and reusable buffers for that reset step.
     fn store_live(&mut self, live: &mut LiveRow, cols: usize) {
         match live {
-            LiveRow::Ascii {
-                bytes,
-                wrapped,
-                stamp,
-                ..
-            } => {
-                stamp.set(None);
+            LiveRow::Ascii { bytes, wrapped, .. } => {
                 if bytes.len() > cols {
                     bytes.truncate(cols);
                     trim_ascii_holes(bytes);
@@ -555,7 +552,6 @@ impl Saved {
                 {
                     std::mem::swap(dst, bytes);
                     *dst_wrapped = *wrapped;
-                    bytes.clear();
                 } else {
                     *self = Saved::Ascii {
                         bytes: std::mem::take(bytes),
@@ -563,13 +559,7 @@ impl Saved {
                     };
                 }
             }
-            LiveRow::Wide {
-                chars,
-                wrapped,
-                stamp,
-                ..
-            } => {
-                stamp.set(None);
+            LiveRow::Wide { chars, wrapped, .. } => {
                 let count = cols / 2;
                 if chars.len() > count {
                     chars.truncate(count);
@@ -581,7 +571,6 @@ impl Saved {
                 {
                     std::mem::swap(dst, chars);
                     *dst_wrapped = *wrapped;
-                    chars.clear();
                 } else {
                     *self = Saved::Wide {
                         chars: std::mem::take(chars),
@@ -589,12 +578,7 @@ impl Saved {
                     };
                 }
             }
-            LiveRow::Rich {
-                row,
-                dirty_end,
-                stamp,
-            } => {
-                stamp.set(None);
+            LiveRow::Rich { row, dirty_end, .. } => {
                 clip_rich_cells(&mut row.cells, cols);
                 *dirty_end = (*dirty_end).min(row.cells.len());
                 let width = used_to(row, *dirty_end);
@@ -800,11 +784,15 @@ fn split_at(row: &mut Row, x: usize, style: Style) {
 impl Grid {
     pub fn new(cols: usize, rows: usize, history_limit: usize) -> Self {
         assert!(cols > 0 && rows > 0, "grid dimensions must be nonzero");
+        let mut visible = VecDeque::with_capacity(rows);
+        for _ in 0..rows {
+            visible.push_back(LiveRow::blank());
+        }
         Self {
             cols,
             rows,
             view: 0,
-            visible: (0..rows).map(|_| LiveRow::blank()).collect(),
+            visible,
             history: VecDeque::new(),
             history_limit,
             cache: Vec::new(),
@@ -941,18 +929,18 @@ impl Grid {
         let cols = self.cols;
         let old_view = self.view;
         for _ in 0..count {
-            let mut live = self.visible.pop_front().expect("visible rows nonempty");
+            self.visible.rotate_left(1);
+            let live = self.visible.back_mut().expect("visible rows nonempty");
             if self.history_limit > 0 {
                 if self.history.len() == self.history_limit {
-                    let mut slot = self.history.pop_front().expect("history limit is nonzero");
-                    slot.store_live(&mut live, cols);
-                    self.history.push_back(slot);
+                    self.history.rotate_left(1);
+                    let slot = self.history.back_mut().expect("history limit is nonzero");
+                    slot.store_live(live, cols);
                 } else {
-                    self.history.push_back(Saved::from_live(&mut live, cols));
+                    self.history.push_back(Saved::from_live(live, cols));
                 }
             }
             live.reset_blank(cols, style);
-            self.visible.push_back(live);
         }
         if old_view == 0 {
             return;
@@ -1781,6 +1769,29 @@ mod tests {
         expect_text(g.row(0), "B ");
         expect_text(g.row(1), "C ");
         expect_text(g.row(2), "  ");
+    }
+
+    #[test]
+    fn scroll_full_up_rotates_visible_and_full_history_in_order() {
+        let mut g = Grid::new(2, 4, 2);
+        put_text(&mut g, 0, "A ");
+        put_text(&mut g, 1, "B ");
+        g.scroll(0, 4, 2, Style::default());
+        assert_eq!(g.history_len(), 2);
+        put_text(&mut g, 0, "C ");
+        put_text(&mut g, 1, "D ");
+        put_text(&mut g, 2, "E ");
+        put_text(&mut g, 3, "F ");
+        g.scroll(0, 4, 2, Style::default());
+        assert_eq!(g.history_len(), 2);
+        expect_text(g.live(0), "E ");
+        expect_text(g.live(1), "F ");
+        expect_text(g.live(2), "  ");
+        expect_text(g.live(3), "  ");
+        g.scroll_view(2);
+        expect_text(g.row(0), "C ");
+        expect_text(g.row(1), "D ");
+        g.scroll_view(-2);
     }
 
     #[test]
