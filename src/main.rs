@@ -2,6 +2,7 @@ pub mod attributes;
 pub mod cli;
 pub mod config;
 pub mod grid;
+pub mod input;
 pub mod model;
 pub mod palette;
 pub mod parser;
