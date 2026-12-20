@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 bitflags = "2.13.2"
 unicode-width = "0.2.3"
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }

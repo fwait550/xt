@@ -1,5 +1,7 @@
+pub mod config;
 pub mod grid;
 pub mod model;
+pub mod palette;
 pub mod parser;
 
 fn main() {
