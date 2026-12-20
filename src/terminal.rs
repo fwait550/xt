@@ -659,7 +659,7 @@ impl Terminal {
             }
             9 => self.tabulate(true, 1),
             10..=12 => {
-                self.advance(1);
+                self.hard_line_break();
                 if self.mode.contains(TermMode::LINE_FEED_NEW_LINE) {
                     self.screen_mut().cursor.x = 0;
                 }
@@ -704,6 +704,13 @@ impl Terminal {
         let y = self.screen().cursor.y;
         self.screen_mut().grid.mark_wrapped(y);
         self.screen_mut().cursor.x = 0;
+        self.advance(1);
+    }
+
+    #[inline]
+    fn hard_line_break(&mut self) {
+        let screen = self.screen_mut();
+        screen.grid.clear_wrapped(screen.cursor.y);
         self.advance(1);
     }
 
@@ -783,7 +790,7 @@ impl Terminal {
             self.print_ascii(bytes);
         }
         self.screen_mut().cursor.x = 0;
-        self.advance(1);
+        self.hard_line_break();
     }
 
     fn wide_batch_capacity(&self) -> usize {
@@ -998,7 +1005,7 @@ impl Terminal {
             b'8' => self.screen_mut().restore(),
             b'c' => self.reset(true, handler),
             b'D' | b'E' => {
-                self.advance(1);
+                self.hard_line_break();
                 if final_byte == b'E' {
                     self.screen_mut().cursor.x = 0;
                 }
@@ -2375,6 +2382,74 @@ mod tests {
         alt.start_selection(0, 0);
         assert!(!alt.can_scroll_selection(1));
         assert!(!alt.scroll_selection(1, 0, 0));
+    }
+
+    #[test]
+    fn hard_line_breaks_clear_stale_wrap() {
+        let mut term = terminal(20, 2);
+        term.feed(b"aaaaaaaaaaaaaaaaaaaaa");
+        assert!(term.row(0).wrapped);
+        term.feed(b"\x1b[1;1H12345678901234567890\r\nq\x1b[1;1H");
+        assert!(!term.row(0).wrapped);
+        assert_eq!(line(&term, 0), "12345678901234567890");
+        assert_eq!(line(&term, 1), "q");
+        term.start_selection(0, 0);
+        term.update_selection(0, 1);
+        assert_eq!(
+            term.selection_text().as_deref(),
+            Some("12345678901234567890\nq")
+        );
+        term.resize(window(24, 2));
+        assert_eq!(line(&term, 0), "12345678901234567890");
+        assert_eq!(line(&term, 1), "q");
+        term.feed(b"\x1b[2;1H\r\nz");
+        term.scroll(1);
+        term.start_selection(0, 0);
+        term.update_selection(0, 1);
+        assert_eq!(
+            term.selection_text().as_deref(),
+            Some("12345678901234567890\nq")
+        );
+
+        let mut split = terminal(20, 2);
+        split.feed(b"aaaaaaaaaaaaaaaaaaaaa");
+        split.feed(b"\x1b[1;1H12345678901234567890\r");
+        split.feed(b"\nq\x1b[1;1H");
+        assert!(!split.row(0).wrapped);
+        split.start_selection(0, 0);
+        split.update_selection(0, 1);
+        assert_eq!(
+            split.selection_text().as_deref(),
+            Some("12345678901234567890\nq")
+        );
+
+        let mut wide = terminal(10, 2);
+        wide.feed("aaaaaaaaaaa".as_bytes());
+        assert!(wide.row(0).wrapped);
+        wide.feed("\x1b[1;1H中文中文中\r\nq".as_bytes());
+        assert!(!wide.row(0).wrapped);
+        wide.start_selection(0, 0);
+        wide.update_selection(0, 1);
+        assert_eq!(wide.selection_text().as_deref(), Some("中文中文中\nq"));
+
+        let cases: [&[u8]; 5] = [b"\n", b"\x0b", b"\x0c", b"\x1bE", b"\x1bD"];
+        for seq in cases {
+            let mut control = terminal(5, 2);
+            control.feed(b"aaaaaa");
+            assert!(control.row(0).wrapped);
+            control.feed(b"\x1b[1;1Habcde");
+            control.feed(seq);
+            assert!(!control.row(0).wrapped, "sequence {seq:?}");
+        }
+
+        let mut soft = terminal(20, 2);
+        soft.feed(b"aaaaaaaaaaaaaaaaaaaaa");
+        soft.feed(b"\r");
+        assert!(soft.row(0).wrapped);
+        soft.start_selection(0, 0);
+        soft.update_selection(0, 1);
+        let expected = "a".repeat(21);
+        assert_eq!(soft.selection_text().as_deref(), Some(expected.as_str()));
     }
 
     #[test]

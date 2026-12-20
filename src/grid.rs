@@ -1234,6 +1234,15 @@ impl Grid {
         self.visible[y].set_wrapped(true);
     }
 
+    /// Clear soft-wrap state on a live row without expanding a deferred row.
+    #[inline]
+    pub(crate) fn clear_wrapped(&mut self, y: usize) {
+        assert!(y < self.rows, "row index out of bounds");
+        if self.visible[y].wrapped() {
+            self.visible[y].set_wrapped(false);
+        }
+    }
+
     /// Scroll the viewport; positive values scroll up into history.
     pub fn scroll_view(&mut self, delta: i32) {
         let target = self.view as i64 + delta as i64;
@@ -3765,6 +3774,35 @@ mod tests {
             let new = r.row_stamp(y).unwrap();
             assert!(!old2.contains(&new));
         }
+    }
+
+    #[test]
+    fn clear_wrapped_updates_cached_row_only_when_wrapped() {
+        let mut g = Grid::new(4, 2, 4);
+        g.write_ascii(0, 0, b"ab", Style::default());
+        g.mark_wrapped(0);
+        assert!(g.live_is_deferred(0));
+        let before = g.row_stamp(0).unwrap();
+        g.clear_wrapped(0);
+        assert!(!g.visible[0].wrapped());
+        assert!(g.live_is_deferred(0));
+        let after = g.row_stamp(0).unwrap();
+        assert_ne!(before, after);
+        g.clear_wrapped(0);
+        assert_eq!(g.row_stamp(0), Some(after));
+
+        let expanded = g.live(0) as *const Row;
+        g.mark_wrapped(0);
+        assert!(g.live(0).wrapped);
+        g.clear_wrapped(0);
+        assert!(!g.live(0).wrapped);
+        assert!(std::ptr::eq(g.live(0), expanded));
+
+        let mut rich = Grid::new(4, 1, 4);
+        rich.put(0, 0, 'X', 1, colored());
+        let stamp = rich.row_stamp(0).unwrap();
+        rich.clear_wrapped(0);
+        assert_eq!(rich.row_stamp(0), Some(stamp));
     }
 
     #[test]
