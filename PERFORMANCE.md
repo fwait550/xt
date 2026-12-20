@@ -1,5 +1,7 @@
 # 性能记录
 
+[跳转到第四阶段最新数据](#第四阶段独立快照)
+
 2026-12-20 时间快照，以下结果只代表该时间点的代码与构建。Linux，Intel Core i7-12700H，1920×1080 私有 Sway headless + Pixman。
 xt 为 Rust stable 1.100.1 release，zoot 为 Zig 0.17.1、提交 98dcfdc 的 ReleaseFast 构建。初版 xt 为本轮改动前另存的快照，两版 xt 均未提交。
 
@@ -86,3 +88,59 @@ cargo test --release --locked --bin xt bench:: -- --ignored --nocapture
 | 中文 | 43932 | 43700 |
 
 三组 RSS 差异都很小，包含共享页面与字体，不等同于堆占用或峰值内存。上述吞吐与无窗口数字不是显示延迟，不主张 xt 已与 zoot 全部对齐。
+
+## 第四阶段独立快照
+
+2026-12-20 第四阶段独立时间快照。Linux，Intel Core i7-12700H，同一私有 Sway 1.12 headless Pixman，1920×1080 scale 1。
+xt 优化前 736f813（初始保存的二进制源码和该提交相同），优化后 9feb1f9，均为 Rust 1.100.1 release。zoot 为 98dcfdc 的 Zig 0.17.1 ReleaseFast。
+两版 xt 均以 `cargo build --release --locked` 构建，使用当前 `scripts/bench-pty.py --extended` 测三个程序，示例命令如下。
+
+```sh
+taskset -c 2 python3 scripts/bench-pty.py --extended "$OLD_XT" target/release/xt ../zoot/zig-out/bin/zoot
+```
+
+9 轮轮换顺序，每轮 1 次预热、9 次采样，先取每轮中位数再取 9 轮中位数。三者均报告 120×36 与像素 1200×828，每组约 1 MiB。
+
+下表吞吐量单位为 MiB/s。计时从写入开始，到收到光标位置查询回复为止，不包含等待屏幕显示的时间。
+
+| 场景 | 旧 xt | 新 xt | zoot | xt 提升 |
+| --- | ---: | ---: | ---: | ---: |
+| `ascii` 普通日志 | 322.901 | 351.943 | 408.928 | 9.0% |
+| `ansi` 彩色日志 | 101.508 | 161.811 | 134.427 | 59.4% |
+| `unicode` 整行中文 | 107.811 | 280.173 | 204.917 | 159.9% |
+| `short` 多条短行 | 75.834 | 116.729 | 122.710 | 53.9% |
+| `mixed` 中英数字混排 | 79.435 | 129.972 | 181.242 | 63.6% |
+| `emoji` 表情和组合符 | 48.912 | 69.813 | 105.237 | 42.7% |
+| `rich` 多样式与真彩混排 | 93.148 | 156.242 | 126.924 | 67.7% |
+| `wrap` 超宽长行换行 | 83.957 | 121.016 | 221.714 | 44.1% |
+
+8 组真实 PTY 新版均提升，`ansi`、`unicode` 与 `rich` 三组超过 zoot，`wrap` 长行换行仍最落后。
+
+### 无窗口基准
+
+使用 `cargo test --release --locked --bin xt bench:: -- --ignored --nocapture` 在 `taskset` CPU 2 上轮换 9 轮，每项 2 次预热、7 次采样，8 项 checksum 一致，单位为 ns/op。
+
+| 场景 | 旧 xt | 新 xt |
+| --- | ---: | ---: |
+| log_ascii_256 | 15303 | 9769 |
+| log_ansi_256 | 98074 | 53444 |
+| log_unicode_256 | 103957 | 24250 |
+| resize_5000_short | 3277 | 485 |
+| render_static_120x36 | 299 | 298 |
+| render_edit_single_cell | 9110 | 8855 |
+| render_unicode_repeat | 1583810 | 1586474 |
+| render_image_256x256 | 124335 | 118357 |
+
+`resize_5000_short` 为连续调宽、历史未变，初次或变更后仍需扫描，含重排另计。log 与 resize 改善明显，render_static 与 render_unicode_repeat 基本持平，render_edit 与 render_image 小幅改善。
+
+### 第四阶段 RSS 样本
+
+独立样本使用常用字体环境、完整浮动窗口 976×808、tty raw Python 输出 10000 行。启动 0.27s 确认标题 `ready` 后执行 `ps -o rss=`，每个程序 5 次取中位数，单位为 KiB。
+
+| 数据 | 旧 xt | 新 xt | Zig zoot |
+| --- | ---: | ---: | ---: |
+| 短行 12345 | 30404 | 30300 | 25588 |
+| 同脚本 ansi | 38996 | 37748 | 27248 |
+| 同脚本 unicode | 43832 | 35300 | 30316 |
+
+新版 RSS 均低于旧版，unicode 降幅更明显，但仍高于 zoot。RSS 包含共享页面和字体，无法单独反映堆占用或峰值内存。
