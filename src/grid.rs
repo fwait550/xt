@@ -29,6 +29,9 @@ pub struct Grid {
     view: usize,
     visible: VecDeque<LiveRow>,
     history: VecDeque<Saved>,
+    /// Minimum width proven to fit every history row for the width-only resize
+    /// fast path; cleared whenever history can change.
+    history_fit_width: Option<usize>,
     history_limit: usize,
     /// Decoded history rows for the current viewport window (at most `rows`).
     cache: Vec<Row>,
@@ -672,13 +675,15 @@ impl Saved {
         }
     }
 
-    fn fits(&self, cols: usize) -> bool {
-        !self.wrapped()
-            && self.width() <= cols
+    /// Width needed by the width-only resize fast path, or `None` when this
+    /// row always requires reflow (wrapped or a rich row ending in a wide lead).
+    fn fit_width(&self) -> Option<usize> {
+        (!self.wrapped()
             && match self {
                 Saved::Ascii { .. } | Saved::Wide { .. } => true,
                 Saved::Rich { cells, .. } => !cells.last().is_some_and(|cell| cell.width == 2),
-            }
+            })
+        .then(|| self.width())
     }
 
     fn clip(&mut self, cols: usize) {
@@ -794,6 +799,7 @@ impl Grid {
             view: 0,
             visible,
             history: VecDeque::new(),
+            history_fit_width: None,
             history_limit,
             cache: Vec::new(),
             blank: Row::new(cols),
@@ -884,6 +890,7 @@ impl Grid {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.history_fit_width = None;
         self.cache.clear();
         self.view = 0;
     }
@@ -928,6 +935,7 @@ impl Grid {
     fn scroll_full_up(&mut self, count: usize, style: Style) {
         let cols = self.cols;
         let old_view = self.view;
+        self.history_fit_width = None;
         for _ in 0..count {
             self.visible.rotate_left(1);
             let live = self.visible.back_mut().expect("visible rows nonempty");
@@ -1382,16 +1390,32 @@ impl Grid {
 
     /// Whether every row fits `cols` without wrapping, so width changes need
     /// no reflow. One-column grids always reflow to restore narrowed glyphs.
-    fn fits(&self, cols: usize) -> bool {
+    fn fits(&mut self, cols: usize) -> bool {
         if self.cols == 1 {
             return false;
         }
-        if !self.history.iter().all(|saved| saved.fits(cols)) {
-            return false;
-        }
-        self.visible
+        if !self
+            .visible
             .iter()
             .all(|row| !row.wrapped() && row.used() <= cols)
+        {
+            return false;
+        }
+        if let Some(width) = self.history_fit_width {
+            return cols >= width;
+        }
+        let mut max_width = 0;
+        for saved in &self.history {
+            let Some(width) = saved.fit_width() else {
+                return false;
+            };
+            if width > cols {
+                return false;
+            }
+            max_width = max_width.max(width);
+        }
+        self.history_fit_width = Some(max_width);
+        true
     }
 
     /// Fast width-only resize when every row already fits: resize visible
@@ -1417,6 +1441,7 @@ impl Grid {
     ) -> ((usize, usize), i32) {
         let old_cols = self.cols;
         let old_rows = self.rows;
+        self.history_fit_width = None;
         let history_len = self.history.len();
         let keep = if self.history_limit == 0 {
             old_rows.min(rows)
@@ -2526,6 +2551,96 @@ mod tests {
             g.scroll_view(-1);
             assert_eq!(g.view(), 0);
         }
+    }
+
+    #[test]
+    fn history_fit_width_cache_hits_and_invalidates() {
+        let mut g = Grid::new(8, 2, 4);
+        put_text(&mut g, 0, "12345");
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_fit_width, None);
+
+        let (x, y) = g.resize(7, 2, (0, 0));
+        assert_eq!((x, y), (0, 0));
+        assert_eq!(g.cols, 7);
+        assert_eq!(g.history_fit_width, Some(5));
+        let _ = g.resize(12, 2, (0, 0));
+        assert_eq!(g.history_fit_width, Some(5));
+        let _ = g.resize(5, 2, (0, 0));
+        assert_eq!(g.cols, 5);
+        assert_eq!(g.history_fit_width, Some(5));
+
+        // Viewport scrolling does not invalidate the history width cache.
+        g.scroll_view(1);
+        assert_eq!(g.history_fit_width, Some(5));
+        g.scroll_view(-1);
+
+        // Cache hits still validate all live rows.
+        g.mark_wrapped(0);
+        assert!(!g.fits(10));
+        g.live_mut(0).wrapped = false;
+        assert!(g.fits(10));
+
+        // Scrolling changes history and forces a rescan of its maximum width.
+        let _ = g.resize(10, 2, (0, 0));
+        assert_eq!(g.history_fit_width, Some(5));
+        g.write_ascii(0, 0, b"0123456789", Style::default());
+        g.scroll(0, 2, 1, Style::default());
+        assert_eq!(g.history_fit_width, None);
+        assert!(!g.fits(9));
+        assert_eq!(g.history_fit_width, None);
+        assert!(g.fits(10));
+        assert_eq!(g.history_fit_width, Some(10));
+
+        // Clearing history resets the proven width.
+        g.clear_history();
+        assert_eq!(g.history_fit_width, None);
+        assert!(g.fits(9));
+        assert_eq!(g.history_fit_width, Some(0));
+    }
+
+    #[test]
+    fn history_fit_width_cache_handles_wrap_wide_and_clipping() {
+        // Wrapped history never takes the fast path and is not cached.
+        let mut g = Grid::new(4, 2, 4);
+        put_text(&mut g, 0, "AB");
+        g.mark_wrapped(0);
+        g.scroll(0, 2, 1, Style::default());
+        assert!(!g.fits(10));
+        assert_eq!(g.history_fit_width, None);
+        let _ = g.resize(5, 2, (0, 0));
+        assert_eq!(g.history_fit_width, None);
+
+        // A wide row fits at its exact width; shrinking via resize_fixed clips
+        // history, clears the cache, and the next check rescans.
+        let mut g = Grid::new(16, 1, 4);
+        let chars = ['中', '文', '日', '本', '語', '漢', '字', '東'];
+        g.write_wide(0, 0, &chars, Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        assert!(g.fits(16));
+        assert_eq!(g.history_fit_width, Some(16));
+        assert!(!g.fits(15));
+        let ((_, _), _) = g.resize_fixed(15, 1, (0, 0));
+        assert_eq!(g.history_fit_width, None);
+        assert!(g.fits(15));
+        assert_eq!(g.history_fit_width, Some(14));
+        let ((_, _), _) = g.resize_fixed(15, 2, (0, 0));
+        assert_eq!(g.history_fit_width, None);
+        assert!(g.fits(15));
+        assert_eq!(g.history_fit_width, Some(0));
+
+        // A rich history row ending in a wide lead stays ineligible.
+        let mut g = Grid::new(4, 1, 4);
+        g.history.push_back(Saved::Rich {
+            cells: vec![Cell {
+                ch: '界',
+                width: 2,
+                ..Cell::default()
+            }],
+            wrapped: false,
+        });
+        assert!(!g.fits(8));
+        assert_eq!(g.history_fit_width, None);
     }
 
     #[test]
