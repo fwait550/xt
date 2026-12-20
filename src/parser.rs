@@ -1,8 +1,8 @@
 //! VT byte stream parser.
 //!
 //! The parser is independent of any terminal implementation and can be fed
-//! arbitrary PTY read chunks. Events borrow parser or input storage only for
-//! the duration of the `emit` call.
+//! arbitrary PTY read chunks. Events borrow parser, input, or call-local
+//! storage only for the duration of the `emit` call.
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -15,12 +15,14 @@ const APC_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_LIMIT: usize = 32;
 const BUFFER_RETAIN_LIMIT: usize = 64 * 1024;
 const TEXT_LIMIT: usize = 4 * 64;
+pub(crate) const WIDE_BATCH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
     Print(char),
     Ascii(&'a [u8]),
     Text(&'a str),
+    Wide(&'a [char]),
     Control(u8),
     Escape { intermediate: u8, final_byte: u8 },
     Csi { params: &'a [u8], final_byte: u8 },
@@ -57,6 +59,7 @@ enum State {
 impl Parser {
     pub fn advance(&mut self, bytes: &[u8], mut emit: impl FnMut(Event<'_>)) {
         let mut i = 0;
+        let mut wide = ['\0'; WIDE_BATCH];
         while i < bytes.len() {
             let b = bytes[i];
 
@@ -269,7 +272,11 @@ impl Parser {
                         emit(Event::Ascii(&rest[..len]));
                         i += len;
                     } else if self.have == 0 {
-                        if let Some(text) = text_run(&bytes[i..]) {
+                        let count = decode_wide(&bytes[i..], &mut wide);
+                        if count > 0 {
+                            emit(Event::Wide(&wide[..count]));
+                            i += count * 3;
+                        } else if let Some(text) = text_run(&bytes[i..]) {
                             emit(Event::Text(text));
                             i += text.len();
                         } else {
@@ -409,6 +416,57 @@ fn utf8_len(first: u8) -> Option<u8> {
     }
 }
 
+/// Common width-2 characters (CJK, kana, Hangul, fullwidth/CJK punctuation).
+///
+/// These ranges match `unicode_width::UnicodeWidthChar::width() == Some(2)`
+/// for the pinned unicode-width version; the exhaustive test in terminal.rs
+/// guards it.
+#[inline]
+pub(crate) fn wide_two(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3000..=0x3002
+            | 0x3008..=0x3011
+            | 0x3014..=0x301B
+            | 0x3041..=0x3096
+            | 0x30A1..=0x30FA
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xFF01..=0xFF60
+    )
+}
+
+fn decode_wide(bytes: &[u8], out: &mut [char; WIDE_BATCH]) -> usize {
+    let mut len = 0;
+    let mut i = 0;
+    // Every current `wide_two` range is in U+3000..=U+FF60, so a canonical
+    // encoding starts with 0xE3..=0xEF and is exactly three bytes. The lead
+    // range rejects overlong encodings; continuation bits plus `wide_two`
+    // prove the decoded scalar is valid.
+    while len < WIDE_BATCH && i + 3 <= bytes.len() {
+        let b0 = bytes[i];
+        if !(0xe3..=0xef).contains(&b0) {
+            break;
+        }
+        let (b1, b2) = (bytes[i + 1], bytes[i + 2]);
+        if b1 & 0xc0 != 0x80 || b2 & 0xc0 != 0x80 {
+            break;
+        }
+        let cp = (u32::from(b0 & 0x0f) << 12) | (u32::from(b1 & 0x3f) << 6) | u32::from(b2 & 0x3f);
+        if !wide_two(cp) {
+            break;
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            break;
+        };
+        out[len] = ch;
+        len += 1;
+        i += 3;
+    }
+    len
+}
+
 fn is_printable(byte: u8) -> bool {
     (0x20..=0x7e).contains(&byte)
 }
@@ -493,6 +551,9 @@ mod tests {
             }
             Event::Text(text) => {
                 events.extend(text.chars().map(OwnedEvent::Print));
+            }
+            Event::Wide(chars) => {
+                events.extend(chars.iter().map(|&ch| OwnedEvent::Print(ch)));
             }
             Event::Control(byte) => events.push(OwnedEvent::Control(byte)),
             Event::Escape {
@@ -954,7 +1015,7 @@ mod tests {
                     0 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"a b~")),
                     1 => assert!(matches!(event, Event::Control(7))),
                     2 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"cd")),
-                    3 => assert!(matches!(event, Event::Text(text) if text == "中")),
+                    3 => assert!(matches!(event, Event::Wide(chars) if chars == ['中'])),
                     4 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"!ef")),
                     5 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"gh")),
                     6 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"ij")),
@@ -1220,21 +1281,22 @@ mod tests {
         Parser::default().advance("ab中文🙂cd".as_bytes(), |event| {
             match step {
                 0 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"ab")),
-                1 => assert!(matches!(event, Event::Text(text) if text == "中文🙂")),
-                2 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"cd")),
+                1 => assert!(matches!(event, Event::Wide(chars) if chars == ['中', '文'])),
+                2 => assert!(matches!(event, Event::Text(text) if text == "🙂")),
+                3 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"cd")),
                 _ => panic!("unexpected event {event:?}"),
             }
             step += 1;
         });
-        assert_eq!(step, 3);
+        assert_eq!(step, 4);
 
         let mut step = 0;
         Parser::default().advance("中文\x07🙂\x7f文".as_bytes(), |event| {
             match step {
-                0 => assert!(matches!(event, Event::Text(text) if text == "中文")),
+                0 => assert!(matches!(event, Event::Wide(chars) if chars == ['中', '文'])),
                 1 => assert!(matches!(event, Event::Control(7))),
                 2 => assert!(matches!(event, Event::Text(text) if text == "🙂")),
-                3 => assert!(matches!(event, Event::Text(text) if text == "文")),
+                3 => assert!(matches!(event, Event::Wide(chars) if chars == ['文'])),
                 _ => panic!("unexpected event {event:?}"),
             }
             step += 1;
@@ -1260,7 +1322,7 @@ mod tests {
 
     #[test]
     fn text_limit_preserves_chunks_and_character_boundaries() {
-        let text = "中🙂".repeat(120);
+        let text = "🙂🚀".repeat(120);
         let mut parser = Parser::default();
         let mut rebuilt = String::new();
         let mut events = 0;
@@ -1298,17 +1360,17 @@ mod tests {
 
         let input = b"\xe4\xb8\xad\xff".repeat(50_000);
         let mut parser = Parser::default();
-        let mut texts = 0usize;
+        let mut wide = 0usize;
         let mut errors = 0usize;
         parser.advance(&input, |event| match event {
-            Event::Text(text) => {
-                assert_eq!(text, "中");
-                texts += 1;
+            Event::Wide(chars) => {
+                assert_eq!(chars, ['中']);
+                wide += 1;
             }
             Event::Print('\u{fffd}') => errors += 1,
             other => panic!("unexpected event {other:?}"),
         });
-        assert_eq!(texts, 50_000);
+        assert_eq!(wide, 50_000);
         assert_eq!(errors, 50_000);
 
         let mut input = "中".repeat(50_000).into_bytes();
@@ -1317,7 +1379,7 @@ mod tests {
         let mut chars = 0usize;
         let mut errors = 0usize;
         parser.advance(&input, |event| match event {
-            Event::Text(text) => chars += text.chars().count(),
+            Event::Wide(wide) => chars += wide.len(),
             Event::Print('\u{fffd}') => errors += 1,
             other => panic!("unexpected event {other:?}"),
         });
@@ -1326,12 +1388,12 @@ mod tests {
 
         let input = "中a".repeat(50_000);
         let mut parser = Parser::default();
-        let mut texts = 0usize;
+        let mut wides = 0usize;
         let mut asciis = 0usize;
         parser.advance(input.as_bytes(), |event| match event {
-            Event::Text(text) => {
-                assert_eq!(text, "中");
-                texts += 1;
+            Event::Wide(chars) => {
+                assert_eq!(chars, ['中']);
+                wides += 1;
             }
             Event::Ascii(bytes) => {
                 assert_eq!(bytes, b"a");
@@ -1339,7 +1401,80 @@ mod tests {
             }
             other => panic!("unexpected event {other:?}"),
         });
-        assert_eq!(texts, 50_000);
+        assert_eq!(wides, 50_000);
         assert_eq!(asciis, 50_000);
+    }
+
+    #[test]
+    fn wide_fast_path_batches_three_byte_wide_text() {
+        let sample = "中文，。！？「」【】あア한Ａ";
+        let mut chars = Vec::new();
+        let mut events = 0;
+        Parser::default().advance(sample.as_bytes(), |event| {
+            let Event::Wide(wide) = event else {
+                panic!("unexpected event {event:?}");
+            };
+            chars.extend_from_slice(wide);
+            events += 1;
+        });
+        assert_eq!(events, 1);
+        assert_eq!(chars, sample.chars().collect::<Vec<_>>());
+
+        let long = "中".repeat(WIDE_BATCH + 8);
+        let mut lengths = Vec::new();
+        Parser::default().advance(long.as_bytes(), |event| {
+            let Event::Wide(wide) = event else {
+                panic!("unexpected event {event:?}");
+            };
+            lengths.push(wide.len());
+        });
+        assert_eq!(lengths, [WIDE_BATCH, 8]);
+
+        let mut step = 0;
+        Parser::default().advance("a中b文c😀d".as_bytes(), |event| {
+            match step {
+                0 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"a")),
+                1 => assert!(matches!(event, Event::Wide(chars) if chars == ['中'])),
+                2 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"b")),
+                3 => assert!(matches!(event, Event::Wide(chars) if chars == ['文'])),
+                4 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"c")),
+                5 => assert!(matches!(event, Event::Text(text) if text == "😀")),
+                6 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"d")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 7);
+
+        let mut step = 0;
+        Parser::default().advance(b"\xe4\xb8\xad\xe0\x80\x80\xe6\x96\x87", |event| {
+            match step {
+                0 => assert!(matches!(event, Event::Wide(chars) if chars == ['中'])),
+                1 => assert!(matches!(event, Event::Print('\u{fffd}'))),
+                2 => assert!(matches!(event, Event::Wide(chars) if chars == ['文'])),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 3);
+
+        let mut seen = 0;
+        Parser::default().advance("…".as_bytes(), |event| {
+            assert!(matches!(event, Event::Text(text) if text == "…"));
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+
+        let mut parser = Parser::default();
+        parser.advance(b"\xe4\xb8", |event| panic!("unexpected event {event:?}"));
+        parser.advance(b"\xad", |event| {
+            assert!(matches!(event, Event::Print('中')));
+        });
+        let mut seen = 0;
+        parser.advance(b"\xe6\x96\x87", |event| {
+            assert!(matches!(event, Event::Wide(chars) if chars == ['文']));
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
     }
 }

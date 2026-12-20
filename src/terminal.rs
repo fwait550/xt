@@ -7,12 +7,11 @@ use crate::attributes;
 use crate::graphics::Graphics;
 use crate::grid::Grid;
 use crate::model::{Colors, CursorShape, Row, Style, TermMode, WindowSize};
-use crate::parser::{Event, Parser};
+use crate::parser::{Event, Parser, WIDE_BATCH, wide_two};
 
 const NORMAL_HISTORY: usize = 5000;
 const ALTERNATE_HISTORY: usize = 0;
 const PLACEHOLDER: char = '\u{10eeee}';
-const WIDE_BATCH: usize = 64;
 
 type PasteHandler<'a> = dyn FnMut(Option<&[u8]>, bool, &mut Vec<u8>) + 'a;
 
@@ -329,6 +328,7 @@ impl Terminal {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
             Event::Text(text) => self.print_text(text),
+            Event::Wide(chars) => self.print_wide(chars),
             Event::Print(ch) => self.print_char(ch),
             Event::Control(byte) => self.control(byte),
             Event::Escape {
@@ -717,24 +717,35 @@ impl Terminal {
         let mut batch = ['\0'; WIDE_BATCH];
         while let Some(&ch) = chars.peek() {
             if wide_two(ch as u32) {
-                let limit = self.wide_batch_capacity();
-                if limit > 0 {
-                    let mut len = 0;
-                    while len < limit {
-                        let Some(next) = chars.next_if(|&ch| wide_two(ch as u32)) else {
-                            break;
-                        };
-                        batch[len] = next;
-                        len += 1;
-                    }
-                    self.write_wide_run(&batch[..len]);
-                    continue;
+                let mut len = 0;
+                while len < WIDE_BATCH {
+                    let Some(next) = chars.next_if(|&ch| wide_two(ch as u32)) else {
+                        break;
+                    };
+                    batch[len] = next;
+                    len += 1;
                 }
+                self.print_wide(&batch[..len]);
+            } else {
+                let Some(ch) = chars.next() else {
+                    break;
+                };
+                self.print_char(ch);
             }
-            let Some(ch) = chars.next() else {
-                break;
-            };
-            self.print_char(ch);
+        }
+    }
+
+    fn print_wide(&mut self, mut chars: &[char]) {
+        while !chars.is_empty() {
+            let limit = self.wide_batch_capacity();
+            if limit > 0 {
+                let count = chars.len().min(limit);
+                self.write_wide_run(&chars[..count]);
+                chars = &chars[count..];
+            } else {
+                self.print_char(chars[0]);
+                chars = &chars[1..];
+            }
         }
     }
 
@@ -1659,26 +1670,6 @@ fn cell_width(ch: char) -> u8 {
         Some(width) => width.min(2) as u8,
         None => 0,
     }
-}
-
-/// Common width-2 characters (CJK, kana, Hangul, fullwidth/CJK punctuation).
-///
-/// These ranges match `unicode_width::UnicodeWidthChar::width() == Some(2)`
-/// for the pinned unicode-width version; the exhaustive test below guards it.
-#[inline]
-fn wide_two(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x3000..=0x3002
-            | 0x3008..=0x3011
-            | 0x3014..=0x301B
-            | 0x3041..=0x3096
-            | 0x30A1..=0x30FA
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xAC00..=0xD7A3
-            | 0xFF01..=0xFF60
-    )
 }
 
 fn caret_mode(shape: CursorShape, blink: bool) -> u8 {
@@ -2901,6 +2892,24 @@ mod tests {
             whole.resize(window(cols, rows));
             split.resize(window(cols, rows));
             assert_same_terminal(&mut whole, &mut split, usize::from(rows));
+        }
+    }
+
+    #[test]
+    fn wide_events_match_byte_feed_on_narrow_rows() {
+        let text = "中文，。あア한Ａ!x🙂".repeat(4);
+        for cols in 1..=5u16 {
+            for prefix in ["", "\x1b[?7l", "\x1b[4h", "\x1bN"] {
+                let mut whole = terminal(cols, 4);
+                let mut split = terminal(cols, 4);
+                whole.feed(prefix.as_bytes());
+                split.feed(prefix.as_bytes());
+                whole.feed(text.as_bytes());
+                for byte in text.as_bytes() {
+                    split.feed(std::slice::from_ref(byte));
+                }
+                assert_same_terminal(&mut whole, &mut split, 4);
+            }
         }
     }
 }
