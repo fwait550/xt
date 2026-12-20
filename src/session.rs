@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cli::Options;
 use crate::input::{BRACKETED_PASTE_MARKER_BYTES, MAX_PASTE_BYTES};
@@ -32,7 +32,6 @@ const TERMINAL_ENV_TO_CLEAR: [&str; 12] = [
 /// Maximum queued PTY bytes, allowing one maximum bracketed paste and its markers.
 const MAX_WRITE_QUEUE_BYTES: usize = MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES;
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
-const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Events emitted by a running session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,26 +273,11 @@ impl Drop for Session {
         self.closing.store(true, Ordering::Release);
         self.input.take();
 
-        let already_exited = self.shared.lock().exit_code.is_some();
-        if !already_exited {
-            if let Some(mut killer) = self.killer.take() {
-                let _ = killer.kill();
-            }
-            let deadline = Instant::now() + DROP_REAP_TIMEOUT;
-            let mut state = self.shared.lock();
-            while state.exit_code.is_none() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, timed_out) = self.shared.wait_timeout(state, remaining);
-                state = next;
-                if timed_out {
-                    break;
-                }
-            }
+        if self.shared.lock().exit_code.is_none()
+            && let Some(mut killer) = self.killer.take()
+        {
+            let _ = killer.kill();
         }
-        self.killer.take();
 
         // emit may block on the application's bounded event queue. Never wait
         // indefinitely for worker threads that may be blocked in the callback.
@@ -545,11 +529,13 @@ fn boxed_error(error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
     use std::env;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::mpsc::Receiver;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     fn event_channel() -> (impl Fn(Event) + Send + Sync + 'static, Receiver<Event>) {
         let (sender, receiver) = mpsc::channel();
@@ -573,6 +559,58 @@ mod tests {
             || haystack
                 .windows(needle.len())
                 .any(|window| window == needle)
+    }
+
+    fn wait_for_pid(receiver: &Receiver<Event>) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out; output: {}",
+                String::from_utf8_lossy(&output)
+            );
+            match receiver.recv_timeout(remaining) {
+                Ok(Event::Output(chunk)) => {
+                    output.extend_from_slice(&chunk);
+                    if let Some(newline) = output.iter().position(|&byte| byte == b'\n') {
+                        let line = std::str::from_utf8(&output[..newline])
+                            .expect("pid line utf8")
+                            .trim();
+                        if !line.is_empty() {
+                            return line.parse::<u32>().expect("child pid");
+                        }
+                    }
+                }
+                Ok(Event::Exit(code)) => panic!("child exited early with {code}"),
+                Ok(Event::Error(error)) => panic!("unexpected pty error: {error}"),
+                Err(error) => panic!(
+                    "timed out waiting for pid: {error}; output: {}",
+                    String::from_utf8_lossy(&output)
+                ),
+            }
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .expect("nonzero pid");
+        match test_kill_process(pid) {
+            Ok(()) => true,
+            Err(error) if error == Errno::SRCH => false,
+            Err(error) => panic!("test_kill_process failed: {error}"),
+        }
+    }
+
+    fn assert_reaped(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) {
+            assert!(Instant::now() < deadline, "child {pid} still exists");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn wait_for_exit(
@@ -962,41 +1000,49 @@ mod tests {
         let options = shell_options("printf '%s\\n' \"$$\"; exec sleep 60");
         let (emit, receiver) = event_channel();
         let session = Session::spawn(&options, WindowSize::default(), emit).expect("spawn shell");
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut output = Vec::new();
-        let pid = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out; output: {}",
-                String::from_utf8_lossy(&output)
-            );
-            match receiver.recv_timeout(remaining) {
-                Ok(Event::Output(chunk)) => {
-                    output.extend_from_slice(&chunk);
-                    if let Some(newline) = output.iter().position(|&byte| byte == b'\n') {
-                        let line = std::str::from_utf8(&output[..newline])
-                            .expect("pid line utf8")
-                            .trim();
-                        if !line.is_empty() {
-                            break line.parse::<u32>().expect("child pid");
-                        }
-                    }
-                }
-                Ok(Event::Exit(code)) => panic!("child exited early with {code}"),
-                Ok(Event::Error(error)) => panic!("unexpected pty error: {error}"),
-                Err(error) => panic!("timed out waiting for pid: {error}"),
-            }
-        };
+        let pid = wait_for_pid(&receiver);
 
         drop(session);
+        assert_reaped(pid);
+    }
 
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("kill -0 {pid} 2>/dev/null"))
-            .status()
-            .expect("run kill -0");
-        assert!(!status.success(), "child {pid} still exists after drop");
+    #[test]
+    fn drop_is_fast_and_ignored_hup_child_finishes_and_is_reaped() {
+        let directory = unique_temp_dir("hup-ignore");
+        let options = Options {
+            directory: Some(directory.clone()),
+            ..shell_options(
+                "trap '' HUP; printf '%s\\n' \"$$\"; i=0; while [ ! -e go ] && [ \"$i\" -lt 60 ]; do sleep 0.05; i=$((i + 1)); done; if [ -e go ]; then printf done > done.tmp && mv done.tmp done; fi; exit 0",
+            )
+        };
+        let (emit, receiver) = event_channel();
+        let session = Session::spawn(&options, WindowSize::default(), emit).expect("spawn shell");
+        let pid = wait_for_pid(&receiver);
+
+        assert!(process_alive(pid), "child exited before drop");
+        let start = Instant::now();
+        drop(session);
+        let dropped = start.elapsed();
+        assert!(process_alive(pid), "drop waited for HUP-ignoring child");
+
+        fs::write(directory.join("go"), b"").expect("release child");
+        assert!(
+            dropped < Duration::from_millis(200),
+            "drop waited for HUP-ignoring child: {dropped:?}"
+        );
+        let marker = directory.join("done");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read(&marker).is_ok_and(|contents| contents == b"done") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "HUP-ignoring child did not finish"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_reaped(pid);
+        let _ = fs::remove_dir_all(directory);
     }
 }
