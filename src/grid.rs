@@ -26,6 +26,9 @@ const WIDE_DEFER_MIN: usize = 8;
 /// compact wide/mixed storage; two-glyph Chinese runs commonly mix with
 /// following ASCII text.
 const WIDE_DEFER_MIN_ASCII: usize = 2;
+/// Cap retained spare history buffers so old oversized allocations are not
+/// kept alive after a mismatched history replacement.
+const HISTORY_SPARE_MAX_BYTES: usize = 64 * 1024;
 
 pub struct Grid {
     pub cols: usize,
@@ -34,6 +37,8 @@ pub struct Grid {
     view: usize,
     visible: VecDeque<LiveRow>,
     history: VecDeque<Saved>,
+    /// A single spare history buffer reused across mismatched slot kinds.
+    history_spare: Option<Saved>,
     /// Minimum width proven to fit every history row for the width-only resize
     /// fast path; cleared whenever history can change.
     history_fit_width: Option<usize>,
@@ -600,6 +605,27 @@ fn clip_rich_cells(cells: &mut Vec<Cell>, cols: usize) {
 }
 
 impl Saved {
+    fn matches_live(&self, live: &LiveRow) -> bool {
+        matches!(
+            (self, live),
+            (Saved::Ascii { .. }, LiveRow::Ascii { .. })
+                | (Saved::Wide { .. }, LiveRow::Wide { .. })
+                | (Saved::Rich { .. }, LiveRow::Rich { .. })
+        )
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            Saved::Ascii { bytes, .. } => bytes.capacity(),
+            Saved::Wide { chars, .. } => {
+                chars.capacity().saturating_mul(std::mem::size_of::<char>())
+            }
+            Saved::Rich { cells, .. } => {
+                cells.capacity().saturating_mul(std::mem::size_of::<Cell>())
+            }
+        }
+    }
+
     fn from_live(live: &mut LiveRow, cols: usize) -> Self {
         let mut saved = Saved::Ascii {
             bytes: Vec::new(),
@@ -895,6 +921,7 @@ impl Grid {
             view: 0,
             visible,
             history: VecDeque::new(),
+            history_spare: None,
             history_fit_width: None,
             history_limit,
             cache: Vec::new(),
@@ -1034,6 +1061,7 @@ impl Grid {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.history_spare = None;
         self.history_fit_width = None;
         self.cache.clear();
         self.view = 0;
@@ -1087,6 +1115,15 @@ impl Grid {
                 if self.history.len() == self.history_limit {
                     self.history.rotate_left(1);
                     let slot = self.history.back_mut().expect("history limit is nonzero");
+                    if !slot.matches_live(live) {
+                        let mut spare = self.history_spare.take().unwrap_or(Saved::Ascii {
+                            bytes: Vec::new(),
+                            wrapped: false,
+                        });
+                        std::mem::swap(slot, &mut spare);
+                        self.history_spare =
+                            (spare.capacity_bytes() <= HISTORY_SPARE_MAX_BYTES).then_some(spare);
+                    }
                     slot.store_live(live, cols);
                 } else {
                     self.history.push_back(Saved::from_live(live, cols));
@@ -4328,5 +4365,91 @@ mod tests {
         extra.push('\u{301}');
         assert_eq!(g.previous_glyph(0, 2), Some((0, '界', extra)));
         assert_eq!(g.previous_glyph(0, 1), Some((0, '界', extra)));
+    }
+
+    #[test]
+    fn history_spares_reuse_buffers_across_interleaved_kinds() {
+        let colored = colored();
+        let mut g = Grid::new(16, 1, 2);
+
+        g.put(0, 0, 'X', 1, colored);
+        g.scroll(0, 1, 1, Style::default());
+        let r1 = match &g.history[0] {
+            Saved::Rich { cells, .. } => cells.as_ptr(),
+            _ => panic!("rich history expected"),
+        };
+
+        g.put(0, 0, 'Y', 1, colored);
+        g.scroll(0, 1, 1, Style::default());
+        let r2 = match &g.history[1] {
+            Saved::Rich { cells, .. } => cells.as_ptr(),
+            _ => panic!("rich history expected"),
+        };
+
+        g.write_wide(0, 0, &['中'; 8], Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        match &g.visible[0] {
+            LiveRow::Wide { chars, used, .. } => {
+                assert!(chars.is_empty());
+                assert_eq!(*used, 0);
+            }
+            _ => panic!("wide blank row expected"),
+        }
+        assert!(matches!(
+            &g.history_spare,
+            Some(Saved::Rich { cells, .. }) if cells.as_ptr() == r1
+        ));
+
+        g.put(0, 0, 'a', 1, Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(
+            &g.history[1],
+            Saved::Rich { cells, .. } if cells.as_ptr() == r2
+        ));
+
+        g.put(0, 0, 'b', 1, Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        assert!(matches!(
+            &g.history[1],
+            Saved::Rich { cells, .. } if cells.as_ptr() == r1
+        ));
+        let w1 = match &g.history_spare {
+            Some(Saved::Wide { chars, .. }) => chars.as_ptr(),
+            _ => panic!("wide spare expected"),
+        };
+
+        g.write_wide(0, 0, &['一'; 8], Style::default());
+        g.mark_wrapped(0);
+        g.scroll(0, 1, 1, Style::default());
+        assert!(g.history[1].wrapped());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Wide { chars, used, .. }
+                if chars.is_empty() && *used == 0 && chars.as_ptr() == w1
+        ));
+    }
+
+    #[test]
+    fn history_spares_respect_capacity_limit_and_clear() {
+        let max_cells = HISTORY_SPARE_MAX_BYTES / std::mem::size_of::<Cell>();
+        for (cols, kept) in [(max_cells, true), (max_cells + 1, false)] {
+            let mut g = Grid::new(cols, 1, 1);
+            g.put(0, cols - 1, 'X', 1, colored());
+            g.scroll(0, 1, 1, Style::default());
+            g.write_wide(0, 0, &['中'; 8], Style::default());
+            g.scroll(0, 1, 1, Style::default());
+            assert_eq!(g.history_spare.is_some(), kept, "cols {cols}");
+            assert!(matches!(g.history[0], Saved::Wide { .. }));
+        }
+
+        let mut g = Grid::new(16, 1, 1);
+        g.write_wide(0, 0, &['中'; 8], Style::default());
+        g.scroll(0, 1, 1, Style::default());
+        g.put(0, 0, 'X', 1, colored());
+        g.scroll(0, 1, 1, Style::default());
+        assert!(g.history_spare.is_some());
+        g.clear_history();
+        assert!(g.history.is_empty());
+        assert!(g.history_spare.is_none());
     }
 }
