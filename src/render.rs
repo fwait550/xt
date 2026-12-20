@@ -399,7 +399,7 @@ impl Renderer {
         let new_preedit_anchor = if preedit.is_empty() {
             None
         } else {
-            term.cursor()
+            term.ime_anchor()
                 .filter(|&(x, y)| x < view.cols && y < view.rows)
         };
         let preedit_changed =
@@ -1031,7 +1031,7 @@ impl Renderer {
         view: Viewport,
         preedit: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let Some((x, y)) = term.cursor() else {
+        let Some((x, y)) = term.ime_anchor() else {
             return Ok(());
         };
         if y >= view.rows || x >= view.cols {
@@ -1717,6 +1717,65 @@ mod tests {
         let (damage, cleared) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
         assert_eq!(damage, vec![0..row_height]);
         assert_eq!(color_count(&cleared, width as usize, ch, fg), 0);
+    }
+
+    #[test]
+    fn ime_preedit_anchor_ignores_hidden_cursor_and_scrollback() {
+        let (mut renderer, mut term, cell) =
+            setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25laa\r\naa\r\naa\x1b[1;1H");
+        renderer.configure(CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let row_height = u32::from(cell.1);
+        let preedit = "XY";
+        assert_eq!(term.cursor(), None);
+        assert_eq!(term.ime_anchor(), Some((0, 0)));
+
+        let (damage, image) =
+            draw_frame(&mut renderer, &term, width, height, (0, 0), true, preedit);
+        assert_eq!(damage, vec![0..height]);
+        let initial = surface_bytes(&image);
+        assert_eq!(
+            initial,
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, preedit)
+        );
+        assert_ne!(
+            initial,
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, "")
+        );
+
+        term.scroll(1);
+        assert_eq!(term.view(), 1);
+        // Raw cursor row 0 + view 1 is still inside the two-row viewport.
+        assert_eq!(term.ime_anchor(), None);
+        let (damage, image) =
+            draw_frame(&mut renderer, &term, width, height, (0, 0), true, preedit);
+        assert_eq!(damage, vec![0..row_height]);
+        let scrolled = surface_bytes(&image);
+        assert_eq!(
+            scrolled,
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, preedit)
+        );
+        assert_eq!(
+            scrolled,
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, "")
+        );
+        assert_ne!(scrolled, initial);
+
+        term.scroll(-1);
+        assert_eq!(term.ime_anchor(), Some((0, 0)));
+        let (damage, image) =
+            draw_frame(&mut renderer, &term, width, height, (0, 0), true, preedit);
+        assert_eq!(damage, vec![0..row_height]);
+        let restored = surface_bytes(&image);
+        assert_eq!(restored, initial);
+        assert_eq!(
+            restored,
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, preedit)
+        );
     }
 
     #[test]

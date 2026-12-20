@@ -402,6 +402,18 @@ impl Terminal {
         Some((x, y))
     }
 
+    /// Live-screen cursor cell used as the IME preedit anchor, independent of
+    /// cursor visibility; scrollback has no preedit anchor.
+    pub fn ime_anchor(&self) -> Option<(usize, usize)> {
+        let screen = self.screen();
+        if screen.grid.view() != 0 {
+            return None;
+        }
+        let x = screen.cursor.x;
+        let y = screen.cursor.y;
+        (x < screen.grid.cols && y < screen.grid.rows).then_some((x, y))
+    }
+
     pub fn scroll(&mut self, delta: i32) {
         if delta == 0 {
             return;

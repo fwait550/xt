@@ -267,16 +267,19 @@ impl View {
     }
 
     fn update_ime_area(&mut self, term: &Terminal, focused: bool) {
-        if self.last_focused != Some(focused) {
+        if !focused {
+            self.ime_area = None;
+            self.last_focused = Some(false);
+            return;
+        }
+        if self.last_focused != Some(true) {
             // Re-send the cursor rectangle when focus returns; winit/IME may
             // have discarded its position while unfocused.
             self.ime_area = None;
-            self.last_focused = Some(focused);
+            self.last_focused = Some(true);
         }
-        if !focused {
-            return;
-        }
-        let Some((col, row)) = term.cursor() else {
+        let Some((col, row)) = term.ime_anchor() else {
+            self.ime_area = None;
             return;
         };
         let position = ime_cursor_position(col, row, self.size, self.origin);
