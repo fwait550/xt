@@ -6,6 +6,7 @@ pub mod input;
 pub mod model;
 pub mod palette;
 pub mod parser;
+pub mod paste;
 pub mod session;
 
 fn main() {
