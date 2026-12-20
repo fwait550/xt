@@ -13,7 +13,7 @@ cargo run --locked -- -W 100x30 -f "Monospace 12" -T demo
 cargo run --locked -- -c xt.ini -W 100x30 -H sh -c 'printf "hello\n"; sleep 1'
 ```
 
-默认运行 `$SHELL`，为空时回退 `/bin/sh`。子进程设置 `TERM`（默认 `xterm-256color`）、`COLORTERM=truecolor`、`TERM_PROGRAM=xt`、`TERM_PROGRAM_VERSION` 并清除冲突终端标识，`-D/--working-directory DIR` 校验目录后作为工作目录。
+默认运行 `$SHELL`，为空时回退 `/bin/sh`。子进程设置 `TERM`（默认 `xterm-256color`）、`COLORTERM=truecolor`、`TERM_PROGRAM=xt`、`TERM_PROGRAM_VERSION` 并清除冲突终端标识，`-D/--working-directory DIR` 校验目录后作为工作目录。关闭窗口仍向子进程发送 SIGHUP。子进程由等待线程回收，关闭流程不再等待其退出而阻塞 UI。
 
 | 选项 | 说明 |
 | --- | --- |
@@ -49,7 +49,9 @@ cargo run --locked
   拖到首行靠上或末行靠下停留后即使鼠标不动也继续滚，拖出越远越快，移回中间、松开、失焦或到达边界停止。
   选区可跨屏覆盖历史与当前画面文本，释放时复制到主选区，单击不拖动不复制。应用接管鼠标时按住 `Shift` 仍可本地选择。
 - 中键粘贴主选区。滚轮在鼠标上报且未按 `Shift` 时上报，否则备用屏在 `ALTERNATE_SCROLL`（默认开启）下每格发三次上下方向键，普通屏滚动历史每格三行。鼠标上报支持 SGR 优先及 UTF-8/legacy，覆盖 `1000/1002/1003` 的点击、释放、拖动和滚轮，手势按下后改变 Shift 不改归属。
-- 复制快捷键写入普通剪贴板，显式粘贴从 Wayland 读取。括号粘贴 `?2004h` 使用 `ESC[200~`/`ESC[201~`，粘贴文本过滤 C0 与 DEL 并限 8 MiB。
+- 复制快捷键写入普通剪贴板，显式粘贴从 Wayland 读取。覆盖写入后的行在复制时保留显式换行，软换行继续拼接。
+  剪贴板读写与快照采集在后台线程进行，命令和结果队列有界，不阻塞 UI。请求带序号与截止时间，过期或状态变化后的结果会丢弃。等待期间最多延后 64 条或 64 KiB 输入，保留用户已键入内容的先后顺序。纯文本读取等待 2 秒，多格式管道读取 500ms，UI 超时 750ms。
+  括号粘贴 `?2004h` 使用 `ESC[200~`/`ESC[201~`，粘贴文本过滤 C0 与 DEL，原始文本限 8 MiB，括号标记开销另计。PTY 写队列仍有界，可容纳最大文本及标记。
 
 ## 终端与渲染
 
@@ -73,10 +75,12 @@ cargo run --locked
   绘制单行短文本时直接借用缓存中的 Pango 行，省去遍历完整布局的开销。
   含换行符或多行的文本回退完整布局。
   超过 64 UTF-8 字节的长文本使用单个可复用临时布局而不进入缓存，也回退完整布局绘制。
-  IME 预编辑绕过缓存，直接使用主布局绘制。
+  IME 预编辑绕过缓存，直接使用主布局绘制，锚定实时屏光标格而不依赖光标可见性。
+  滚动查看历史时没有预编辑锚点，不绘制预编辑，也不更新输入法候选区位置。
 - **内置符号绘制**`U+2500..=U+257F` 线框、`U+2580..=U+259F` 块元素以及 Powerline 实心半圆 `U+E0B6`/`U+E0B4`、三角 `U+E0B0`/`U+E0B2` 按物理网格自绘。
   保留虚线样式且不超出单元格，其他字符仍由字体绘制，带附加组合符的字符与普通 ASCII 短横线不受影响。
   当前仅自绘未附加组合字符的单列字符，缩放 1.1 等按实际像素列对齐。
+  Powerline 半圆在条件适合时按物理尺寸与最终前景/背景色缓存绘制好的半圆，每个渲染器最多保存 16 个，遇到图片、光标覆盖或相邻字形可能越界时沿用原矢量绘制。
 - **SGR** 支持粗体、暗显、斜体、下划线、闪烁、反显、隐藏、删除线及重置，16/256 色与 truecolor，`38/48/58/59`、`39/49`，空参数与 `0` 重置。`OSC 0/2` 设置标题，`4/104` 查询/设置/重置索引色，`10/11/12` 与 `110/111/112` 处理前/背景和光标色。
 - **增量绘制**按行比较内容、样式、选区、光标与闪烁快照，只复制并提交受损行。
   窗口初始 scale 为 1 时复用创建前已配置的渲染器，缩放或字号变化时才重建。
@@ -87,6 +91,7 @@ cargo run --locked
 ## 键盘协议
 
 - 传统路径支持 ANSI/SS3、应用光标/小键盘、`LINE_FEED_NEW_LINE`、括号粘贴、焦点事件与 IME 预编辑/提交。
+- **传统 Ctrl 回退** Ctrl 加单个非 ASCII 逻辑字符且物理键为 `A`–`Z` 时回退到对应 ASCII 字母，用于控制编码、快捷键匹配和 Ctrl+V 的 PNG 粘贴判定，快捷键先匹配原逻辑键再尝试回退键。AltGr/Ctrl+Alt、Super、IME/Dead 键、多字符、未映射物理键和 ASCII 布局不回退。Kitty 启用标志 1、2 或 8 之一时，终端输入编码保留原始逻辑字符，仅启用 4 或 16 仍走传统编码。modifyOtherKeys=2 时也保留原始逻辑字符。
 - **Kitty Keyboard** 每屏维护深度 8 的标志栈，支持 `CSI > flags u` 压栈、`CSI < n u` 弹栈、`CSI = flags;mode u` 设置/按位或/按位清除、`CSI ? u` 查询，重置清空。标志位 `1` 消除歧义、`2` 报告事件类型、`4` 报告替换键、`8` 报告所有键、`16` 关联文本，按协商标志编码，未要求转义的普通文本仍发送 UTF-8。
 - **modifyOtherKeys** `CSI > 4 ; N m`（N 为 0/1/2，单参数视为 1）配置，仅 N=2 在传统路径启用 `CSI 27 ; modifier ; code ~`，`CSI > 4 n` 重置 1，`CSI ? 4 m` 查询，软/硬重置恢复 1。
 
@@ -97,6 +102,7 @@ cargo run --locked
 - **文件媒介**默认 `t=d` 直接 base64，另有 `t=f` 普通文件、`t=t` 临时文件、`t=s` `/dev/shm` 共享内存。文件经 `openat2`/`NOFOLLOW` 固定 inode，只接受普通文件以及受支持的文件系统类型（包含部分网络/FUSE 挂载），不承诺覆盖所有挂载类型，拒绝 magic link、目录和 procfs/sysfs 等内核文件系统。临时文件只在受信任目录清理，共享内存检查属主和链接数。支持 `o=z` zlib 压缩、PNG（不限 RGBA 输入，解码后展开为 8 位 RGBA/灰度带 alpha）及原始数组 32 位 RGBA、24 位 RGB、8/16 位索引色。
 - **动画与合成** `a=f` 新增或修补帧，`X=1` 控制替换合成，`z` 为延迟毫秒（默认 40）。`a=a` 控制停止/加载/运行（`s=1/2/3`）、循环（`v`）、当前帧（`c`）和延迟。`a=c` 支持帧间复制/合成，`C=1` 控制替换合成。计时器驱动播放，加载态停在末帧，零延迟循环不忙等，索引色图像不能作动画帧或参与合成。
 - **占位符与放置**支持绝对放置、相对父放置（`P`/`Q`、`H`/`V`）和 `U=1` 虚拟放置。`U+10EEEE` 配合 SGR 前景/下划线色与 297 个组合变音符编码图像/放置 ID 与行列，按单元格裁剪平铺，支持层次、裁剪、滚动、窗口尺寸变化和清屏生命周期。
+  相对子图的坐标删除与清屏按实时屏占位符解析锚点，查看历史时也以实时屏为准。
 - **Cairo 图片缓存**普通屏与备用屏各自缓存解码后的图片表面，每屏上限 24 MiB 且最多 16 项，按最近使用淘汰。
   图片替换、调色板重着色、帧切换或删除时对应缓存失效。
   单张超出预算的图像不进入常驻缓存，只在同一次绘制调用内通过临时表复用，不挤占常驻缓存。
@@ -108,7 +114,7 @@ cargo run --locked
 
 ## OSC 5522
 
-默认关闭，需启用 `CSI ? 5522 h`（`l` 关闭，`$p` 查询，重置清除）。启用后，聚焦窗口的显式粘贴（粘贴快捷键或中键）才为普通/主选区建立快照并发送一次性列表响应，包含 MIME 与随机 `pw=`。授权 5 秒内有效、仅能读取一次并绑定选区类型，失焦、再次粘贴、过期、关闭模式或重置会撤销。
+默认关闭，需启用 `CSI ? 5522 h`（`l` 关闭，`$p` 查询，重置清除）。启用后，聚焦窗口的显式粘贴（粘贴快捷键或中键）才为普通/主选区建立快照并发送一次性列表响应，包含 MIME 与随机 `pw=`。快照采集在后台线程完成，授权与安装仍在 UI 线程。授权 5 秒内有效、仅能读取一次并绑定选区类型，失焦、再次粘贴、过期、关闭模式或重置会撤销。
 
 - 应用读取需发送 `type=read`、匹配 `pw=`、`name=`（base64 UTF-8 名称）及主选区时的 `loc=primary`，负载为 base64 MIME 列表（`.` 求列表）。一次授权读取后失效，错误/过期返回 `EPERM`，并发返回 `EBUSY`。支持 `text/plain`、`image/png`、`image/jpeg`、`image/webp`、`image/gif`，每种格式最多 8 MiB，分块 base64 返回直到 `DONE`。
 - 多格式及图片依赖 Wayland data-control，缺协议或主选区不支持时回退 `smithay-clipboard` 文本（仅 `text/plain`），PNG-only 不回退。`Ctrl+V` 的 PNG 优先仅在 `paste` 为默认绑定、`?5522` 已启用、窗口聚焦、严格 `Ctrl+V` 且剪贴板含 PNG 时生效，无 PNG 可读时退回普通按键路径。未启用 `?5522` 时显式粘贴只走文本路径。
@@ -133,14 +139,17 @@ cargo test --locked --test cli -- --include-ignored --test-threads=1
 独立无窗口基准在进程内直接驱动终端与渲染器，不创建窗口。
 `bench::benchmark` 共 13 项，含 6 项日志、1 项连续调整宽度和 6 项绘制（含图片强制重绘、静止帧与编辑帧）。
 `bench::benchmark_copy_xrgb8888` 另有 5 项像素复制测试。
-两者均标记为 ignored，需要手动以 release 运行并输出各场景耗时与校验和。
+`bench::benchmark_symbols` 另有 3 项符号绘制测试，覆盖 Yazi 类界面高亮在两行间移动、同界面整帧重绘和密集半圆全帧重绘。
+三者均标记为 ignored，需要手动以 release 运行并输出各场景耗时与校验和。
 
 ```sh
 # 只测 bench::benchmark
 cargo test --release --locked --bin xt bench::benchmark -- --exact --ignored --nocapture --test-threads=1
 # 只测 bench::benchmark_copy_xrgb8888
 cargo test --release --locked --bin xt bench::benchmark_copy_xrgb8888 -- --exact --ignored --nocapture --test-threads=1
-# 整组 18 项单线程
+# 只测 bench::benchmark_symbols
+cargo test --release --locked --bin xt bench::benchmark_symbols -- --exact --ignored --nocapture --test-threads=1
+# 整组 21 项单线程
 cargo test --release --locked --bin xt bench:: -- --ignored --nocapture --test-threads=1
 ```
 
