@@ -20,6 +20,8 @@ use crate::model::{Cell, Color, Colors, CursorShape, Style, WindowSize};
 use crate::palette;
 use crate::terminal::Terminal;
 
+mod layouts;
+
 /// Pango layout flags that keep terminal text unligatured and single-line.
 const FONT_FEATURES: &str = "liga=0,clig=0,calt=0,kern=0";
 /// Kitty graphics placeholder cell.
@@ -123,6 +125,34 @@ impl RowSnapshot {
     }
 }
 
+/// Pango state shared by cached text runs and the uncached IME preedit layout.
+struct Text {
+    layout: pango::Layout,
+    fonts: [pango::FontDescription; 4],
+    layouts: layouts::Layouts,
+    baseline: f64,
+}
+
+impl Text {
+    fn draw_run(
+        &mut self,
+        cr: &Context,
+        text: &str,
+        left: f64,
+        top: f64,
+        target_width: f64,
+        variant: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        if text.is_empty() || target_width <= 0.0 {
+            return Ok(());
+        }
+        let (layout, measured, layout_baseline) =
+            self.layouts.get(&self.layout, &self.fonts, variant, text);
+        let y = top + self.baseline - layout_baseline;
+        show_layout_at(cr, &layout, y, left, target_width, measured)
+    }
+}
+
 /// Geometry of the cursor head in absolute physical pixels.
 #[derive(Clone, Copy)]
 struct CursorGeometry {
@@ -140,13 +170,11 @@ pub struct Renderer {
     cr: Context,
     surface_size: (u32, u32),
 
-    layout: pango::Layout,
-    fonts: [pango::FontDescription; 4],
+    text: Text,
     text_buf: String,
 
     cell_width: f64,
     cell_height: f64,
-    baseline: f64,
     line: f64,
     gap: f64,
     cursor_size: f64,
@@ -241,12 +269,15 @@ impl Renderer {
             surface,
             cr,
             surface_size: (1, 1),
-            layout,
-            fonts,
+            text: Text {
+                layout,
+                fonts,
+                layouts: layouts::Layouts::default(),
+                baseline,
+            },
             text_buf: String::new(),
             cell_width,
             cell_height,
-            baseline,
             line: scale.round().max(1.0),
             gap: (2.0 * scale).round().max(2.0),
             cursor_size: (2.0 * scale).round().max(1.0),
@@ -734,12 +765,14 @@ impl Renderer {
                     set_rgb(&self.cr, run_fg);
                     if trimmed != 0 {
                         let text_width = trimmed as f64 * self.cell_width;
-                        self.draw_text_run(
+                        let variant = font_variant(style);
+                        self.text.draw_run(
+                            &self.cr,
                             &self.text_buf[..trimmed],
                             left,
                             top,
                             text_width,
-                            style,
+                            variant,
                         )?;
                     }
                     self.draw_decorations(term, left, top, full_width, style, run_fg)?;
@@ -782,54 +815,11 @@ impl Renderer {
 
         set_rgb(&self.cr, fg);
         if has_text {
-            self.draw_text_run(&self.text_buf, pos.0, pos.1, width, cell.style)?;
+            let variant = font_variant(cell.style);
+            self.text
+                .draw_run(&self.cr, &self.text_buf, pos.0, pos.1, width, variant)?;
         }
         self.draw_decorations(term, pos.0, pos.1, width, cell.style, fg)?;
-        Ok(())
-    }
-
-    fn draw_text_run(
-        &self,
-        text: &str,
-        left: f64,
-        top: f64,
-        target_width: f64,
-        style: Style,
-    ) -> Result<(), Box<dyn Error>> {
-        if text.is_empty() || target_width <= 0.0 {
-            return Ok(());
-        }
-        let variant = usize::from(style.bold) | (usize::from(style.italic) << 1);
-        self.layout.set_font_description(Some(&self.fonts[variant]));
-        self.layout.set_text(text);
-        let (measured, _) = self.layout.pixel_size();
-        self.show_layout_at(left, top, target_width, measured)
-    }
-
-    fn show_layout_at(
-        &self,
-        left: f64,
-        top: f64,
-        target_width: f64,
-        measured: i32,
-    ) -> Result<(), Box<dyn Error>> {
-        if measured <= 0 || target_width <= 0.0 {
-            return Ok(());
-        }
-        let layout_baseline = self.layout.baseline() as f64 / f64::from(pango::SCALE);
-        let y = top + self.baseline - layout_baseline;
-        let scale_x = target_width / f64::from(measured);
-        if (scale_x - 1.0).abs() > 0.001 {
-            self.cr.save()?;
-            self.cr.translate(left, y);
-            self.cr.scale(scale_x, 1.0);
-            self.cr.move_to(0.0, 0.0);
-            pangocairo::functions::show_layout(&self.cr, &self.layout);
-            self.cr.restore()?;
-        } else {
-            self.cr.move_to(left, y);
-            pangocairo::functions::show_layout(&self.cr, &self.layout);
-        }
         Ok(())
     }
 
@@ -1010,9 +1000,11 @@ impl Renderer {
             return Ok(());
         }
 
-        self.layout.set_font_description(Some(&self.fonts[0]));
-        self.layout.set_text(preedit);
-        let (measured, _) = self.layout.pixel_size();
+        self.text
+            .layout
+            .set_font_description(Some(&self.text.fonts[0]));
+        self.text.layout.set_text(preedit);
+        let (measured, _) = self.text.layout.pixel_size();
         if measured <= 0 {
             return Ok(());
         }
@@ -1028,7 +1020,16 @@ impl Renderer {
         self.fill_rect(left, top, width, self.cell_height)?;
 
         set_rgb(&self.cr, bg);
-        self.show_layout_at(left, top, width, measured)?;
+        let layout_baseline = self.text.layout.baseline() as f64 / f64::from(pango::SCALE);
+        let baseline_y = top + self.text.baseline - layout_baseline;
+        show_layout_at(
+            &self.cr,
+            &self.text.layout,
+            baseline_y,
+            left,
+            width,
+            measured,
+        )?;
         let height = self.line.min(self.cell_height);
         let underline_y = (top + self.cell_height - self.gap).max(top);
         self.fill_rect(left, underline_y, width, height)?;
@@ -1058,6 +1059,36 @@ impl Renderer {
     fn cell_visible(&self, cell: &Cell) -> bool {
         !cell.style.hidden && cell.ch != PLACEHOLDER && !(cell.style.blink && !self.blink_on)
     }
+}
+
+fn show_layout_at(
+    cr: &Context,
+    layout: &pango::Layout,
+    y: f64,
+    left: f64,
+    target_width: f64,
+    measured: i32,
+) -> Result<(), Box<dyn Error>> {
+    if measured <= 0 || target_width <= 0.0 {
+        return Ok(());
+    }
+    let scale_x = target_width / f64::from(measured);
+    if (scale_x - 1.0).abs() > 0.001 {
+        cr.save()?;
+        cr.translate(left, y);
+        cr.scale(scale_x, 1.0);
+        cr.move_to(0.0, 0.0);
+        pangocairo::functions::show_layout(cr, layout);
+        cr.restore()?;
+    } else {
+        cr.move_to(left, y);
+        pangocairo::functions::show_layout(cr, layout);
+    }
+    Ok(())
+}
+
+fn font_variant(style: Style) -> usize {
+    usize::from(style.bold) | (usize::from(style.italic) << 1)
 }
 
 fn clamp_u16(value: f64) -> u16 {
