@@ -21,6 +21,7 @@ use crate::palette;
 use crate::terminal::Terminal;
 
 mod layouts;
+mod symbols;
 
 /// Pango layout flags that keep terminal text unligatured and single-line.
 const FONT_FEATURES: &str = "liga=0,clig=0,calt=0,kern=0";
@@ -841,13 +842,17 @@ impl Renderer {
             cell.style.flags.contains(StyleFlags::DIM),
         );
 
-        self.text_buf.clear();
-        self.text_buf.push(cell.ch);
-        self.text_buf.push_str(&cell.extra);
         let has_text = !(cell.ch == ' ' && cell.extra.is_empty());
 
         set_rgb(&self.cr, fg);
-        if has_text {
+        let symbol = has_text
+            && cell.width == 1
+            && cell.extra.is_empty()
+            && symbols::draw(&self.cr, cell.ch, pos.0, pos.1, width, self.cell_height)?;
+        if has_text && !symbol {
+            self.text_buf.clear();
+            self.text_buf.push(cell.ch);
+            self.text_buf.push_str(&cell.extra);
             let variant = font_variant(cell.style);
             self.text
                 .draw_run(&self.cr, &self.text_buf, pos.0, pos.1, width, variant)?;
@@ -1229,6 +1234,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
 
     use super::*;
+
+    mod symbol_tests;
 
     #[test]
     fn cell_snapshot_stays_compact() {
