@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::model::{Cell, Row, Style};
+use crate::model::{Cell, Extra, Row, Style};
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 const HOLE: u8 = 0x80;
@@ -948,6 +948,53 @@ impl Grid {
     pub fn live(&self, y: usize) -> &Row {
         assert!(y < self.rows, "row index out of bounds");
         self.visible_row(y)
+    }
+
+    /// Return the glyph immediately before `end_exclusive` on live row `y` as
+    /// `(lead_column, ch, extra)`.
+    ///
+    /// Compact rows answer from deferred storage at the used-prefix tail without
+    /// expanding; ASCII rows read their byte/hole/blank cell directly. Rich rows
+    /// and interior positions fall back to the live row view.
+    pub fn previous_glyph(&self, y: usize, end_exclusive: usize) -> Option<(usize, char, Extra)> {
+        assert!(y < self.rows, "row index out of bounds");
+        let end = end_exclusive.min(self.cols);
+        if end == 0 {
+            return None;
+        }
+        if let LiveRow::Wide { chars, used, .. } = &self.visible[y]
+            && end == *used
+        {
+            let ch = *chars.last()?;
+            let width = if ch.is_ascii() { 1 } else { 2 };
+            return Some((end.saturating_sub(width), ch, Extra::default()));
+        }
+        if let LiveRow::Ascii { bytes, .. } = &self.visible[y] {
+            let x = end - 1;
+            let ch = match bytes.get(x) {
+                Some(&HOLE) | None => ' ',
+                Some(&byte) => byte as char,
+            };
+            return Some((x, ch, Extra::default()));
+        }
+        let row = self.live(y);
+        let mut x = end - 1;
+        if row.cells.get(x).is_some_and(|cell| cell.width == 0) {
+            x = x.saturating_sub(1);
+        }
+        let cell = row.cells.get(x)?;
+        Some((x, cell.ch, cell.extra))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_is_deferred(&self, y: usize) -> bool {
+        assert!(y < self.rows, "row index out of bounds");
+        match &self.visible[y] {
+            LiveRow::Ascii { expanded, .. } | LiveRow::Wide { expanded, .. } => {
+                expanded.get().is_none()
+            }
+            LiveRow::Rich { .. } => false,
+        }
     }
 
     /// Mutable row relative to the live screen, ignoring scrollback.
@@ -4224,5 +4271,62 @@ mod tests {
         g.scroll(0, 1, 1, Style::default());
         assert!(matches!(&g.history[0], Saved::Ascii { bytes, .. } if bytes == b"next"));
         assert!(matches!(&g.visible[0], LiveRow::Ascii { bytes, .. } if bytes.is_empty()));
+    }
+
+    #[test]
+    fn previous_glyph_reads_deferred_tail_and_ascii_without_expanding() {
+        let mut g = Grid::new(12, 1, 0);
+        assert_eq!(g.previous_glyph(0, 0), None);
+        g.write_ascii(0, 0, b"AB", Style::default());
+        g.write_wide(0, 2, &['中', '文'], Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Wide { used: 6, .. }));
+        assert_eq!(g.previous_glyph(0, 6), Some((4, '文', Extra::default())));
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Wide { expanded, .. } if expanded.get().is_none()
+        ));
+        g.put(0, 6, '😀', 2, Style::default());
+        assert_eq!(g.previous_glyph(0, 8), Some((6, '😀', Extra::default())));
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Wide { expanded, .. } if expanded.get().is_none()
+        ));
+        g.write_ascii(0, 8, b"z", Style::default());
+        assert_eq!(g.previous_glyph(0, 9), Some((8, 'z', Extra::default())));
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Wide { expanded, .. } if expanded.get().is_none()
+        ));
+        assert_eq!(g.previous_glyph(0, 5), Some((4, '文', Extra::default())));
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Wide { expanded, .. } if expanded.get().is_some()
+        ));
+
+        let mut g = Grid::new(6, 1, 0);
+        g.write_ascii(0, 2, b"b", Style::default());
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { expanded, .. } if expanded.get().is_none()
+        ));
+        assert_eq!(g.previous_glyph(0, 0), None);
+        assert_eq!(g.previous_glyph(0, 1), Some((0, ' ', Extra::default())));
+        assert_eq!(g.previous_glyph(0, 2), Some((1, ' ', Extra::default())));
+        assert_eq!(g.previous_glyph(0, 3), Some((2, 'b', Extra::default())));
+        assert_eq!(g.previous_glyph(0, 5), Some((4, ' ', Extra::default())));
+        assert_eq!(g.previous_glyph(0, 99), Some((5, ' ', Extra::default())));
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { expanded, .. } if expanded.get().is_none()
+        ));
+
+        let colored = colored();
+        let mut g = Grid::new(8, 1, 0);
+        g.put(0, 0, '界', 2, colored);
+        g.append_extra(0, 0, '\u{301}');
+        let mut extra = Extra::default();
+        extra.push('\u{301}');
+        assert_eq!(g.previous_glyph(0, 2), Some((0, '界', extra)));
+        assert_eq!(g.previous_glyph(0, 1), Some((0, '界', extra)));
     }
 }

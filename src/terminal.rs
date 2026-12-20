@@ -812,28 +812,22 @@ impl Terminal {
 
         if width == 0 || (ch as u32) >= 0x1f000 {
             if cur_x > 0 || cur_wrap {
-                let mut x = if cur_wrap { cur_x } else { cur_x - 1 };
+                let end = if cur_wrap { cur_x + 1 } else { cur_x };
+                let previous = self.screen().grid.previous_glyph(cur_y, end);
+                let cp = ch as u32;
+                if let Some((x, prev_ch, extra)) = previous
+                    && (width == 0
+                        || extra.ends_with_zwj()
+                        || (0x1f3fb..=0x1f3ff).contains(&cp)
+                        || ((0x1f1e6..=0x1f1ff).contains(&cp)
+                            && (0x1f1e6..=0x1f1ff).contains(&(prev_ch as u32))
+                            && extra.is_empty()))
                 {
-                    let row = self.screen().grid.live(cur_y);
-                    if row.cells.get(x).is_some_and(|cell| cell.width == 0) {
-                        x = x.saturating_sub(1);
+                    if !extra.is_full() {
+                        self.screen_mut().grid.append_extra(cur_y, x, ch);
+                        self.clear_selection();
                     }
-                    if let Some(prev) = row.cells.get(x) {
-                        let cp = ch as u32;
-                        let append = width == 0
-                            || prev.extra.ends_with_zwj()
-                            || (0x1f3fb..=0x1f3ff).contains(&cp)
-                            || ((0x1f1e6..=0x1f1ff).contains(&cp)
-                                && (0x1f1e6..=0x1f1ff).contains(&(prev.ch as u32))
-                                && prev.extra.is_empty());
-                        if append {
-                            if !prev.extra.is_full() {
-                                self.screen_mut().grid.append_extra(cur_y, x, ch);
-                                self.clear_selection();
-                            }
-                            return;
-                        }
-                    }
+                    return;
                 }
             }
             if width == 0 {
@@ -3137,5 +3131,88 @@ mod tests {
         assert!(whole.row(3).wrapped);
         assert_eq!(line(&whole, 4), "f");
         assert_eq!(whole.cursor(), Some((0, 5)));
+    }
+
+    #[test]
+    fn compact_mixed_emoji_stays_deferred_until_combining() {
+        let mut plain = terminal(12, 2);
+        plain.feed("AB中文😀😀".as_bytes());
+        assert_eq!(plain.cursor(), Some((10, 0)));
+        assert!(plain.screen().grid.live_is_deferred(0));
+        assert_eq!(line(&plain, 0), "AB中文😀😀");
+        let row = plain.row(0);
+        assert_eq!(row.cells[2].ch, '中');
+        assert_eq!(row.cells[2].width, 2);
+        assert_eq!(row.cells[6].ch, '😀');
+        assert_eq!(row.cells[6].width, 2);
+        assert_eq!(row.cells[7].width, 0);
+        assert_eq!(row.cells[8].ch, '😀');
+        assert_eq!(row.cells[8].width, 2);
+        assert_eq!(row.cells[9].width, 0);
+
+        let mut combined = terminal(12, 2);
+        combined.feed("AB中文😀😀".as_bytes());
+        assert!(combined.screen().grid.live_is_deferred(0));
+        combined.feed("\u{301}".as_bytes());
+        assert!(!combined.screen().grid.live_is_deferred(0));
+        let row = combined.row(0);
+        assert_eq!(row.cells[8].ch, '😀');
+        assert_eq!(row.cells[8].extra, "\u{301}");
+        assert_eq!(row.cells[8].width, 2);
+        assert_eq!(row.cells[6].extra, "");
+        assert_eq!(line(&combined, 0), "AB中文😀😀\u{301}");
+        assert_eq!(combined.cursor(), Some((10, 0)));
+
+        let mut ascii = terminal(12, 2);
+        ascii.feed("hello😀".as_bytes());
+        assert!(ascii.screen().grid.live_is_deferred(0));
+        assert_eq!(ascii.cursor(), Some((7, 0)));
+        ascii.feed("\u{301}".as_bytes());
+        assert!(!ascii.screen().grid.live_is_deferred(0));
+        assert_eq!(ascii.row(0).cells[5].extra, "\u{301}");
+        assert_eq!(line(&ascii, 0), "hello😀\u{301}");
+    }
+
+    #[test]
+    fn compact_mixed_lookback_handles_wrap_skin_zwj_and_extra_limit() {
+        let mut wrap = terminal(10, 2);
+        wrap.feed("AB中文😀😀".as_bytes());
+        assert!(wrap.screen().grid.live_is_deferred(0));
+        assert_eq!(wrap.cursor(), Some((9, 0)));
+        wrap.feed("\u{301}".as_bytes());
+        assert!(!wrap.screen().grid.live_is_deferred(0));
+        assert_eq!(wrap.row(0).cells[8].extra, "\u{301}");
+        assert_eq!(line(&wrap, 0), "AB中文😀😀\u{301}");
+        assert_eq!(wrap.cursor(), Some((9, 0)));
+
+        let mut skin = terminal(12, 2);
+        skin.feed("AB中文👍🏽".as_bytes());
+        assert!(!skin.screen().grid.live_is_deferred(0));
+        let row = skin.row(0);
+        assert_eq!(row.cells[6].ch, '👍');
+        assert_eq!(row.cells[6].extra, "🏽");
+        assert_eq!(row.cells[6].width, 2);
+        assert_eq!(row.cells[7].width, 0);
+        assert_eq!(line(&skin, 0), "AB中文👍🏽");
+        assert_eq!(skin.cursor(), Some((8, 0)));
+
+        let mut zwj = terminal(12, 2);
+        zwj.feed("AB中文a\u{200d}\u{1f600}".as_bytes());
+        assert!(!zwj.screen().grid.live_is_deferred(0));
+        let row = zwj.row(0);
+        assert_eq!(row.cells[6].ch, 'a');
+        assert_eq!(row.cells[6].extra, "\u{200d}😀");
+        assert_eq!(row.cells[6].width, 1);
+        assert_eq!(line(&zwj, 0), "AB中文a\u{200d}😀");
+        assert_eq!(zwj.cursor(), Some((7, 0)));
+
+        let mut full = terminal(12, 2);
+        full.feed("AB中文e\u{301}\u{302}\u{303}\u{304}".as_bytes());
+        assert!(!full.screen().grid.live_is_deferred(0));
+        let row = full.row(0);
+        assert_eq!(row.cells[6].ch, 'e');
+        assert_eq!(row.cells[6].extra, "\u{301}\u{302}\u{303}");
+        assert_eq!(line(&full, 0), "AB中文e\u{301}\u{302}\u{303}");
+        assert_eq!(full.cursor(), Some((7, 0)));
     }
 }
