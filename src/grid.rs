@@ -30,6 +30,86 @@ const WIDE_DEFER_MIN_ASCII: usize = 2;
 /// kept alive after a mismatched history replacement.
 const HISTORY_SPARE_MAX_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StyleRun {
+    end: usize,
+    style: Style,
+}
+
+#[derive(Default, Debug)]
+struct StyleRuns(Vec<StyleRun>);
+
+impl StyleRuns {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn as_slice(&self) -> &[StyleRun] {
+        &self.0
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            self.0
+                .capacity()
+                .saturating_mul(std::mem::size_of::<StyleRun>()),
+        )
+    }
+
+    fn clip(&mut self, len: usize) {
+        if len == 0 {
+            self.0.clear();
+            return;
+        }
+        let Some(pos) = self.0.iter().position(|run| run.end >= len) else {
+            return;
+        };
+        self.0[pos].end = len;
+        self.0.truncate(pos + 1);
+    }
+
+    fn append(&mut self, old_len: usize, new_len: usize, style: Style) {
+        if old_len == 0 {
+            self.0.clear();
+        } else if self.0.is_empty() {
+            self.0.push(StyleRun {
+                end: old_len,
+                style: Style::default(),
+            });
+        } else {
+            debug_assert_eq!(self.0.last().expect("nonempty").end, old_len);
+        }
+        if let Some(last) = self.0.last_mut()
+            && last.style == style
+        {
+            last.end = new_len;
+        } else {
+            self.0.push(StyleRun {
+                end: new_len,
+                style,
+            });
+        }
+    }
+}
+
+fn has_style_runs(runs: &Option<Box<StyleRuns>>) -> bool {
+    runs.as_ref().is_some_and(|runs| !runs.is_empty())
+}
+
+fn clip_ascii(bytes: &mut Vec<u8>, runs: &mut Option<Box<StyleRuns>>, cols: usize) {
+    if bytes.len() > cols {
+        bytes.truncate(cols);
+    }
+    match runs.as_deref_mut() {
+        Some(runs) if !runs.is_empty() => runs.clip(cols),
+        _ => trim_ascii_holes(bytes),
+    }
+}
+
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
@@ -107,12 +187,59 @@ fn push_ascii_cells(cells: &mut Vec<Cell>, bytes: &[u8]) {
     }
 }
 
-fn expand_ascii(bytes: &[u8], wrapped: bool, cols: usize) -> Row {
-    let mut cells = Vec::with_capacity(cols);
+fn push_ascii_text(cells: &mut Vec<Cell>, bytes: &[u8], runs: Option<&StyleRuns>, cols: usize) {
     let count = bytes.len().min(cols);
-    push_ascii_cells(&mut cells, &bytes[..count]);
+    let Some(runs) = runs.filter(|runs| !runs.is_empty()) else {
+        push_ascii_cells(cells, &bytes[..count]);
+        return;
+    };
+    let runs = runs.as_slice();
+    let mut run_idx = 0;
+    let mut run_end = runs[0].end;
+    let mut style = runs[0].style;
+    for (i, &byte) in bytes[..count].iter().enumerate() {
+        debug_assert_ne!(byte, HOLE, "styled ASCII must not contain HOLE");
+        while i >= run_end && run_idx + 1 < runs.len() {
+            run_idx += 1;
+            run_end = runs[run_idx].end;
+            style = runs[run_idx].style;
+        }
+        let ch = byte as char;
+        cells.push(Cell {
+            ch,
+            extra: Default::default(),
+            width: 1,
+            style,
+            explicit_space: ch == ' ',
+        });
+    }
+}
+
+fn expand_ascii(bytes: &[u8], runs: Option<&StyleRuns>, wrapped: bool, cols: usize) -> Row {
+    let mut cells = Vec::with_capacity(cols);
+    push_ascii_text(&mut cells, bytes, runs, cols);
     cells.resize_with(cols, Cell::default);
     Row { cells, wrapped }
+}
+
+fn append_styled_ascii(
+    bytes: &mut Vec<u8>,
+    runs: &mut Option<Box<StyleRuns>>,
+    expanded: &mut OnceCell<Row>,
+    stamp: &StampCell<Option<u64>>,
+    input: &[u8],
+    style: Style,
+) {
+    let old_len = bytes.len();
+    let new_len = old_len + input.len();
+    let runs = runs.get_or_insert_with(|| Box::new(StyleRuns::default()));
+    runs.append(old_len, new_len, style);
+    bytes.extend_from_slice(input);
+    if let Some(row) = expanded.get_mut() {
+        let cols = row.cells.len();
+        write_ascii_rich(row, cols, old_len, input, input.len(), style);
+    }
+    stamp.set(None);
 }
 
 fn push_compact_cells(cells: &mut Vec<Cell>, chars: &[char], cols: usize) {
@@ -192,6 +319,7 @@ fn clip_compact(chars: &mut Vec<char>, used: &mut usize, cols: usize) {
 enum LiveRow {
     Ascii {
         bytes: Vec<u8>,
+        runs: Option<Box<StyleRuns>>,
         wrapped: bool,
         expanded: OnceCell<Row>,
         stamp: StampCell<Option<u64>>,
@@ -216,6 +344,7 @@ impl LiveRow {
     fn blank() -> Self {
         LiveRow::Ascii {
             bytes: Vec::new(),
+            runs: None,
             wrapped: false,
             expanded: OnceCell::new(),
             stamp: StampCell::new(None),
@@ -270,10 +399,11 @@ impl LiveRow {
             LiveRow::Rich { row, .. } => row,
             LiveRow::Ascii {
                 bytes,
+                runs,
                 wrapped,
                 expanded,
                 ..
-            } => expanded.get_or_init(|| expand_ascii(bytes, *wrapped, cols)),
+            } => expanded.get_or_init(|| expand_ascii(bytes, runs.as_deref(), *wrapped, cols)),
             LiveRow::Wide {
                 chars,
                 wrapped,
@@ -294,6 +424,7 @@ impl LiveRow {
             let (row, dirty_end) = match old {
                 LiveRow::Ascii {
                     bytes,
+                    runs,
                     wrapped,
                     expanded,
                     ..
@@ -301,7 +432,7 @@ impl LiveRow {
                     let dirty_end = bytes.len().min(cols).max(end);
                     let row = expanded
                         .into_inner()
-                        .unwrap_or_else(|| expand_ascii(&bytes, wrapped, cols));
+                        .unwrap_or_else(|| expand_ascii(&bytes, runs.as_deref(), wrapped, cols));
                     (row, dirty_end)
                 }
                 LiveRow::Wide {
@@ -343,14 +474,12 @@ impl LiveRow {
         match self {
             LiveRow::Ascii {
                 bytes,
+                runs,
                 expanded,
                 stamp,
                 ..
             } => {
-                if bytes.len() > cols {
-                    bytes.truncate(cols);
-                    trim_ascii_holes(bytes);
-                }
+                clip_ascii(bytes, runs, cols);
                 if let Some(row) = expanded.get_mut() {
                     fit_row(row, cols);
                 }
@@ -420,11 +549,15 @@ impl LiveRow {
             match self {
                 LiveRow::Ascii {
                     bytes,
+                    runs,
                     wrapped,
                     expanded,
                     stamp,
                 } => {
                     bytes.clear();
+                    if let Some(runs) = runs.as_mut() {
+                        runs.clear();
+                    }
                     *wrapped = false;
                     expanded.take();
                     stamp.set(None);
@@ -517,8 +650,14 @@ impl LiveRow {
             stamp.set(None);
             return true;
         }
-        if let LiveRow::Ascii { bytes, wrapped, .. } = self {
-            if x != bytes.len() || bytes.contains(&HOLE) {
+        if let LiveRow::Ascii {
+            bytes,
+            runs,
+            wrapped,
+            ..
+        } = self
+        {
+            if has_style_runs(runs) || x != bytes.len() || bytes.contains(&HOLE) {
                 return false;
             }
             // A fresh ASCII row may start compact with two wide glyphs so a
@@ -581,6 +720,7 @@ fn content_rows(visible: &VecDeque<LiveRow>, minimum: usize) -> usize {
 enum Saved {
     Ascii {
         bytes: Vec<u8>,
+        runs: Option<Box<StyleRuns>>,
         wrapped: bool,
     },
     Wide {
@@ -616,7 +756,9 @@ impl Saved {
 
     fn capacity_bytes(&self) -> usize {
         match self {
-            Saved::Ascii { bytes, .. } => bytes.capacity(),
+            Saved::Ascii { bytes, runs, .. } => bytes
+                .capacity()
+                .saturating_add(runs.as_ref().map_or(0, |runs| runs.capacity_bytes())),
             Saved::Wide { chars, .. } => {
                 chars.capacity().saturating_mul(std::mem::size_of::<char>())
             }
@@ -629,6 +771,7 @@ impl Saved {
     fn from_live(live: &mut LiveRow, cols: usize) -> Self {
         let mut saved = Saved::Ascii {
             bytes: Vec::new(),
+            runs: None,
             wrapped: false,
         };
         saved.store_live(live, cols);
@@ -642,21 +785,36 @@ impl Saved {
     /// stamp and reusable buffers for that reset step.
     fn store_live(&mut self, live: &mut LiveRow, cols: usize) {
         match live {
-            LiveRow::Ascii { bytes, wrapped, .. } => {
-                if bytes.len() > cols {
-                    bytes.truncate(cols);
-                    trim_ascii_holes(bytes);
-                }
+            LiveRow::Ascii {
+                bytes,
+                runs,
+                wrapped,
+                ..
+            } => {
+                clip_ascii(bytes, runs, cols);
+                let styled = has_style_runs(runs);
                 if let Saved::Ascii {
                     bytes: dst,
+                    runs: dst_runs,
                     wrapped: dst_wrapped,
                 } = self
                 {
                     std::mem::swap(dst, bytes);
+                    std::mem::swap(dst_runs, runs);
+                    if !styled && dst_runs.as_deref().is_some_and(StyleRuns::is_empty) {
+                        *dst_runs = None;
+                    }
                     *dst_wrapped = *wrapped;
+                } else if styled {
+                    *self = Saved::Ascii {
+                        bytes: std::mem::take(bytes),
+                        runs: std::mem::take(runs),
+                        wrapped: *wrapped,
+                    };
                 } else {
                     *self = Saved::Ascii {
                         bytes: std::mem::take(bytes),
+                        runs: None,
                         wrapped: *wrapped,
                     };
                 }
@@ -671,15 +829,18 @@ impl Saved {
                 if !chars.is_empty() && *used == chars.len() {
                     if let Saved::Ascii {
                         bytes: dst,
+                        runs: dst_runs,
                         wrapped: dst_wrapped,
                     } = self
                     {
                         dst.clear();
                         dst.extend(chars.iter().map(|&ch| ch as u8));
+                        *dst_runs = None;
                         *dst_wrapped = *wrapped;
                     } else {
                         *self = Saved::Ascii {
                             bytes: chars.iter().map(|&ch| ch as u8).collect(),
+                            runs: None,
                             wrapped: *wrapped,
                         };
                     }
@@ -729,13 +890,15 @@ impl Saved {
 
     fn into_live(self, cols: usize) -> LiveRow {
         match self {
-            Saved::Ascii { mut bytes, wrapped } => {
-                if bytes.len() > cols {
-                    bytes.truncate(cols);
-                    trim_ascii_holes(&mut bytes);
-                }
+            Saved::Ascii {
+                mut bytes,
+                mut runs,
+                wrapped,
+            } => {
+                clip_ascii(&mut bytes, &mut runs, cols);
                 LiveRow::Ascii {
                     bytes,
+                    runs,
                     wrapped,
                     expanded: OnceCell::new(),
                     stamp: StampCell::new(None),
@@ -811,9 +974,8 @@ impl Saved {
 
     fn clip(&mut self, cols: usize) {
         match self {
-            Saved::Ascii { bytes, .. } => {
-                bytes.truncate(cols);
-                trim_ascii_holes(bytes);
+            Saved::Ascii { bytes, runs, .. } => {
+                clip_ascii(bytes, runs, cols);
             }
             Saved::Wide { chars, used, .. } => {
                 clip_compact(chars, used, cols);
@@ -837,9 +999,12 @@ impl Saved {
     fn decode_into(&self, dest: &mut Row, cols: usize) {
         dest.cells.clear();
         match self {
-            Saved::Ascii { bytes, wrapped } => {
-                let count = bytes.len().min(cols);
-                push_ascii_cells(&mut dest.cells, &bytes[..count]);
+            Saved::Ascii {
+                bytes,
+                runs,
+                wrapped,
+            } => {
+                push_ascii_text(&mut dest.cells, bytes, runs.as_deref(), cols);
                 dest.wrapped = *wrapped;
             }
             Saved::Wide { chars, wrapped, .. } => {
@@ -1118,6 +1283,7 @@ impl Grid {
                     if !slot.matches_live(live) {
                         let mut spare = self.history_spare.take().unwrap_or(Saved::Ascii {
                             bytes: Vec::new(),
+                            runs: None,
                             wrapped: false,
                         });
                         std::mem::swap(slot, &mut spare);
@@ -1196,10 +1362,12 @@ impl Grid {
         if style == Style::default()
             && let LiveRow::Ascii {
                 bytes,
+                runs,
                 expanded,
                 stamp,
                 ..
             } = &mut self.visible[y]
+            && !has_style_runs(runs)
         {
             stamp.set(None);
             let clear_end = end.min(bytes.len());
@@ -1318,10 +1486,12 @@ impl Grid {
             && ch.is_ascii()
             && let LiveRow::Ascii {
                 bytes,
+                runs,
                 expanded,
                 stamp,
                 ..
             } = &mut self.visible[y]
+            && !has_style_runs(runs)
         {
             if x >= bytes.len() {
                 if x > bytes.len() {
@@ -1408,37 +1578,48 @@ impl Grid {
             let input = &bytes[..count];
             if let LiveRow::Ascii {
                 bytes: dst,
+                runs,
                 expanded,
                 stamp,
                 ..
             } = &mut self.visible[y]
             {
-                let end = x + count;
-                if dst.len() < end {
-                    if dst.len() < x {
-                        dst.resize(x, HOLE);
+                let styled = has_style_runs(runs);
+                if !styled || dst.is_empty() || (x == 0 && count == cols) {
+                    if styled && let Some(runs) = runs.as_deref_mut() {
+                        runs.clear();
                     }
-                    let overlap = dst.len() - x;
-                    if overlap > 0 {
-                        dst[x..].copy_from_slice(&input[..overlap]);
+                    let end = x + count;
+                    if dst.len() < end {
+                        if dst.len() < x {
+                            dst.resize(x, HOLE);
+                        }
+                        let overlap = dst.len() - x;
+                        if overlap > 0 {
+                            dst[x..].copy_from_slice(&input[..overlap]);
+                        }
+                        dst.extend_from_slice(&input[overlap..]);
+                    } else {
+                        dst[x..end].copy_from_slice(input);
                     }
-                    dst.extend_from_slice(&input[overlap..]);
-                } else {
-                    dst[x..end].copy_from_slice(input);
+                    if let Some(row) = expanded.get_mut() {
+                        for (i, &byte) in input.iter().enumerate() {
+                            let ch = byte as char;
+                            let cell = &mut row.cells[x + i];
+                            cell.ch = ch;
+                            cell.extra.clear();
+                            cell.width = 1;
+                            cell.style = Style::default();
+                            cell.explicit_space = ch == ' ';
+                        }
+                    }
+                    stamp.set(None);
+                    return;
                 }
-                if let Some(row) = expanded.get_mut() {
-                    for (i, &byte) in input.iter().enumerate() {
-                        let ch = byte as char;
-                        let cell = &mut row.cells[x + i];
-                        cell.ch = ch;
-                        cell.extra.clear();
-                        cell.width = 1;
-                        cell.style = Style::default();
-                        cell.explicit_space = ch == ' ';
-                    }
+                if x == dst.len() {
+                    append_styled_ascii(dst, runs, expanded, stamp, input, Style::default());
+                    return;
                 }
-                stamp.set(None);
-                return;
             }
             if let LiveRow::Wide {
                 chars,
@@ -1484,6 +1665,7 @@ impl Grid {
                         let wrapped = row.wrapped;
                         self.visible[y] = LiveRow::Ascii {
                             bytes: input.to_vec(),
+                            runs: None,
                             wrapped,
                             expanded: OnceCell::from(row),
                             stamp: StampCell::new(None),
@@ -1492,6 +1674,7 @@ impl Grid {
                     LiveRow::Wide { wrapped, .. } => {
                         self.visible[y] = LiveRow::Ascii {
                             bytes: input.to_vec(),
+                            runs: None,
                             wrapped,
                             expanded: OnceCell::new(),
                             stamp: StampCell::new(None),
@@ -1499,6 +1682,25 @@ impl Grid {
                     }
                     _ => unreachable!(),
                 }
+                return;
+            }
+        } else if let LiveRow::Ascii {
+            bytes: dst,
+            runs,
+            expanded,
+            stamp,
+            ..
+        } = &mut self.visible[y]
+        {
+            let input = &bytes[..count];
+            let full_overwrite = x == 0 && count == cols;
+            let can_append = (dst.is_empty() && x == 0)
+                || (x == dst.len() && (has_style_runs(runs) || !dst.contains(&HOLE)));
+            if full_overwrite || can_append {
+                if full_overwrite {
+                    dst.clear();
+                }
+                append_styled_ascii(dst, runs, expanded, stamp, input, style);
                 return;
             }
         }
@@ -2699,7 +2901,7 @@ mod tests {
         assert_eq!(g.history_len(), 5000);
         assert!(g.history.iter().all(|saved| matches!(
             saved,
-            Saved::Ascii { bytes, wrapped: false } if bytes.len() == 5
+            Saved::Ascii { bytes, wrapped: false, .. } if bytes.len() == 5
         )));
         let stored: usize = g
             .history
@@ -2749,7 +2951,7 @@ mod tests {
         g.write_ascii(0, 0, b"hi  ", Style::default());
         g.scroll(0, 1, 1, Style::default());
         match &g.history[0] {
-            Saved::Ascii { bytes, wrapped } => {
+            Saved::Ascii { bytes, wrapped, .. } => {
                 assert_eq!(bytes, b"hi  ");
                 assert!(!wrapped);
             }
@@ -2775,7 +2977,7 @@ mod tests {
             assert_eq!(g.history_len(), 5000);
             assert!(g.history.iter().all(|saved| matches!(
                 saved,
-                Saved::Ascii { bytes, wrapped: false } if bytes.len() == 5
+                Saved::Ascii { bytes, wrapped: false, .. } if bytes.len() == 5
             )));
             assert_eq!(g.live(0).cells.len(), cols);
             g.scroll_view(5000);
@@ -3277,7 +3479,7 @@ mod tests {
         g.scroll(0, 2, 1, Style::default());
         assert_eq!(g.history_len(), 1);
         match &g.history[0] {
-            Saved::Ascii { bytes, wrapped } => {
+            Saved::Ascii { bytes, wrapped, .. } => {
                 assert_eq!(bytes, &[HOLE, HOLE, b'A', b' ', b'B']);
                 assert!(wrapped);
             }
@@ -4451,5 +4653,300 @@ mod tests {
         g.clear_history();
         assert!(g.history.is_empty());
         assert!(g.history_spare.is_none());
+    }
+
+    fn runs_of(runs: &Option<Box<StyleRuns>>) -> Vec<(usize, Style)> {
+        runs.as_deref().map_or_else(Vec::new, |runs| {
+            runs.as_slice()
+                .iter()
+                .map(|run| (run.end, run.style))
+                .collect()
+        })
+    }
+
+    fn live_ascii(g: &Grid) -> (&[u8], &Option<Box<StyleRuns>>) {
+        match &g.visible[0] {
+            LiveRow::Ascii { bytes, runs, .. } => (bytes, runs),
+            _ => panic!("live ASCII row expected"),
+        }
+    }
+
+    fn saved_ascii(saved: &Saved) -> (&[u8], &Option<Box<StyleRuns>>, bool) {
+        match saved {
+            Saved::Ascii {
+                bytes,
+                runs,
+                wrapped,
+                ..
+            } => (bytes, runs, *wrapped),
+            _ => panic!("saved ASCII row expected"),
+        }
+    }
+
+    fn scroll_history(g: &mut Grid) {
+        g.scroll(0, g.rows, 1, Style::default());
+    }
+
+    fn scroll_rich(g: &mut Grid) {
+        scroll_history(g);
+        assert!(matches!(&g.history[0], Saved::Rich { .. }));
+    }
+
+    #[test]
+    fn styled_ascii_write_appends_runs_and_reuses_history_buffers() {
+        let colored = colored();
+        let mut g = Grid::new(12, 2, 4);
+        g.write_ascii(0, 0, b"AB CD", colored);
+        let (bytes, runs) = live_ascii(&g);
+        assert_eq!(bytes, b"AB CD");
+        assert_eq!(runs_of(runs), vec![(5, colored)]);
+        assert!(matches!(
+            &g.visible[0],
+            LiveRow::Ascii { expanded, .. } if expanded.get().is_none()
+        ));
+        g.write_ascii(0, 5, b" tail", Style::default());
+        g.write_ascii(0, 10, b"XY", colored);
+        let (bytes, runs) = live_ascii(&g);
+        assert_eq!(bytes, b"AB CD tailXY");
+        assert_eq!(
+            runs_of(runs),
+            vec![(5, colored), (10, Style::default()), (12, colored)]
+        );
+        let row = g.live(0);
+        for (i, &byte) in b"AB CD tailXY".iter().enumerate() {
+            let cell = &row.cells[i];
+            assert_eq!(cell.ch, byte as char);
+            assert_eq!(cell.explicit_space, byte == b' ');
+            let expected = if !(5..10).contains(&i) {
+                colored
+            } else {
+                Style::default()
+            };
+            assert_eq!(cell.style, expected, "column {i}");
+        }
+        scroll_history(&mut g);
+        let (bytes, runs, wrapped) = saved_ascii(&g.history[0]);
+        assert!(!wrapped);
+        assert_eq!(bytes, b"AB CD tailXY");
+        assert_eq!(
+            runs_of(runs),
+            vec![(5, colored), (10, Style::default()), (12, colored)]
+        );
+        assert!(g.history[0].capacity_bytes() * 2 < 12 * std::mem::size_of::<Cell>());
+        assert_eq!(g.history[0].fit_width(), Some(12));
+        assert_eq!(g.history[0].first_width(), 1);
+        g.scroll_view(1);
+        let row = g.row(0);
+        assert_eq!(
+            (row.cells[0].style, row.cells[5].style, row.cells[10].style),
+            (colored, Style::default(), colored)
+        );
+        assert!(row.cells[5].explicit_space);
+        g.scroll_view(-1);
+
+        let mut g = Grid::new(12, 1, 1);
+        g.write_ascii(0, 0, b"ABCDEFGHIJKL", colored);
+        scroll_history(&mut g);
+        assert!(matches!(&g.history[0], Saved::Ascii { runs: Some(_), .. }));
+        g.write_ascii(0, 0, b"MNOPQRSTUVWX", colored);
+        scroll_history(&mut g);
+        let (bytes, runs) = live_ascii(&g);
+        let (bp, rp) = (
+            bytes.as_ptr(),
+            runs.as_deref().expect("reusable runs") as *const StyleRuns,
+        );
+        g.write_ascii(0, 0, b"YZABCDEFGHIJ", colored);
+        let (bytes, runs) = live_ascii(&g);
+        assert_eq!(
+            (bytes.as_ptr(), runs.as_deref().unwrap() as *const StyleRuns),
+            (bp, rp)
+        );
+        assert_eq!(bytes, b"YZABCDEFGHIJ");
+        assert_eq!(runs_of(runs), vec![(12, colored)]);
+        scroll_history(&mut g);
+        let (bytes, runs, _) = saved_ascii(&g.history[0]);
+        assert_eq!(
+            (bytes.as_ptr(), runs.as_deref().unwrap() as *const StyleRuns),
+            (bp, rp)
+        );
+        assert_eq!(bytes, b"YZABCDEFGHIJ");
+    }
+
+    #[test]
+    fn styled_ascii_overwrites_holes_wide_and_combining_fallback() {
+        let colored = colored();
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"AB CD", colored);
+        g.write_ascii(0, 1, b"XYZ", Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        let row = g.live(0);
+        assert_eq!(row.cells[0].style, colored);
+        assert_eq!(row.cells[1].ch, 'X');
+        assert_eq!(row.cells[3].ch, 'Z');
+        assert_eq!(row.cells[4].style, colored);
+        scroll_rich(&mut g);
+        assert_eq!(g.history[0].decode(12).cells[4].style, colored);
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 2, b"A", Style::default());
+        g.write_ascii(0, 3, b"BC", colored);
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(is_blank(&g.live(0).cells[0]) && is_blank(&g.live(0).cells[1]));
+        assert_eq!(g.live(0).cells[3].style, colored);
+        scroll_rich(&mut g);
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"AB CD", colored);
+        g.write_wide(0, 5, &['中'], Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        let row = g.live(0);
+        assert!(row.cells[2].explicit_space);
+        assert_eq!(
+            (row.cells[0].style, row.cells[5].ch, row.cells[5].width),
+            (colored, '中', 2)
+        );
+        scroll_rich(&mut g);
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"AB CD", colored);
+        g.append_extra(0, 0, '\u{301}');
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert_eq!(&*g.live(0).cells[0].extra, "\u{301}");
+        scroll_rich(&mut g);
+        assert_eq!(&*g.history[0].decode(12).cells[0].extra, "\u{301}");
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"AB CD", colored);
+        g.erase(0, 1, 3, Style::default());
+        assert!(matches!(g.visible[0], LiveRow::Rich { .. }));
+        assert!(is_blank(&g.live(0).cells[1]) && is_blank(&g.live(0).cells[2]));
+        assert_eq!(g.live(0).cells[4].style, colored);
+        scroll_rich(&mut g);
+    }
+
+    #[test]
+    fn styled_ascii_default_switch_full_width_clip_reflow_and_spares() {
+        let colored = colored();
+        let other = Style {
+            fg: Color::Indexed(4),
+            flags: StyleFlags::BOLD,
+            ..Style::default()
+        };
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"AB CD EF GHI", colored);
+        g.write_ascii(0, 0, b"0123456789AB", Style::default());
+        let (bytes, runs) = live_ascii(&g);
+        assert_eq!(bytes, b"0123456789AB");
+        assert!(!has_style_runs(runs));
+        scroll_history(&mut g);
+        let (bytes, runs, _) = saved_ascii(&g.history[0]);
+        assert_eq!(bytes, b"0123456789AB");
+        assert!(runs.is_none());
+        assert_eq!(g.history[0].decode(12).cells[0].style, Style::default());
+
+        let mut g = Grid::new(12, 1, 2);
+        g.write_ascii(0, 0, b"ABCDEFGHIJKL", colored);
+        g.write_ascii(0, 0, b"abcdefghijkl", other);
+        let (bytes, runs) = live_ascii(&g);
+        assert_eq!(bytes, b"abcdefghijkl");
+        assert_eq!(runs_of(runs), vec![(12, other)]);
+        assert!(g.live(0).cells.iter().all(|cell| cell.style == other));
+        scroll_history(&mut g);
+        assert!(matches!(
+            &g.history[0],
+            Saved::Ascii { bytes, runs: Some(_), .. } if bytes == b"abcdefghijkl"
+        ));
+
+        let mut g = Grid::new(12, 1, 4);
+        g.write_ascii(0, 0, b"ABCDEFGHIJKL", colored);
+        scroll_history(&mut g);
+        let _ = g.resize_fixed(5, 1, (0, 0));
+        let (bytes, runs, _) = saved_ascii(&g.history[0]);
+        assert_eq!(bytes, b"ABCDE");
+        assert_eq!(runs_of(runs), vec![(5, colored)]);
+        let row = g.history[0].decode(12);
+        assert_eq!((row.cells[4].ch, row.cells[4].style), ('E', colored));
+        assert!(is_blank(&row.cells[5]));
+        let _ = g.resize_fixed(16, 1, (0, 0));
+        assert!(matches!(
+            &g.history[0],
+            Saved::Ascii { bytes, .. } if bytes == b"ABCDE"
+        ));
+
+        let mut wrapped = Grid::new(12, 1, 2);
+        wrapped.write_ascii(0, 0, b"ABCDEFGH", colored);
+        wrapped.mark_wrapped(0);
+        scroll_history(&mut wrapped);
+        assert!(matches!(
+            &wrapped.history[0],
+            Saved::Ascii { wrapped: true, .. }
+        ));
+        assert_eq!(
+            (
+                wrapped.history[0].fit_width(),
+                wrapped.history[0].first_width()
+            ),
+            (None, 1)
+        );
+        let row = wrapped.history[0].decode(12);
+        assert!(row.wrapped && row.cells[0].style == colored && row.cells[7].ch == 'H');
+
+        let mut reflow = Grid::new(10, 2, 4);
+        for (x, bytes, style) in [
+            (0, b"AB".as_slice(), colored),
+            (2, b"CD".as_slice(), other),
+            (4, b"EF".as_slice(), colored),
+            (6, b"GH".as_slice(), other),
+            (8, b"IJ".as_slice(), colored),
+        ] {
+            reflow.write_ascii(0, x, bytes, style);
+        }
+        assert_eq!(runs_of(live_ascii(&reflow).1).len(), 5);
+        scroll_history(&mut reflow);
+        let _ = reflow.resize(5, 4, (0, 0));
+        for (y, styles) in [
+            [colored, colored, other, other, colored],
+            [colored, other, other, colored, colored],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let row = reflow.row(y);
+            for (x, &style) in styles.iter().enumerate() {
+                assert_eq!(row.cells[x].style, style, "row {y} col {x}");
+            }
+            assert_eq!(row.wrapped, y == 0);
+        }
+        assert_eq!(
+            (reflow.row(0).cells[0].ch, reflow.row(1).cells[4].ch),
+            ('A', 'J')
+        );
+
+        let mut g = Grid::new(80, 1, 1);
+        g.write_ascii(0, 0, &[b'X'; 80], colored);
+        scroll_history(&mut g);
+        assert!(matches!(&g.history[0], Saved::Ascii { runs: Some(_), .. }));
+        assert!(g.history[0].capacity_bytes() * 8 < 80 * std::mem::size_of::<Cell>());
+        g.write_wide(0, 0, &['中'; 8], Style::default());
+        scroll_history(&mut g);
+        assert!(matches!(
+            &g.history_spare,
+            Some(Saved::Ascii { runs: Some(_), .. })
+        ));
+        g.clear_history();
+        assert!(g.history.is_empty() && g.history_spare.is_none());
+
+        let run_cap = HISTORY_SPARE_MAX_BYTES / std::mem::size_of::<StyleRun>() + 1;
+        let mut g = Grid::new(16, 1, 1);
+        g.history.push_back(Saved::Ascii {
+            bytes: Vec::new(),
+            runs: Some(Box::new(StyleRuns(Vec::with_capacity(run_cap)))),
+            wrapped: false,
+        });
+        g.write_wide(0, 0, &['中'; 8], Style::default());
+        scroll_history(&mut g);
+        assert!(g.history_spare.is_none());
+        assert!(matches!(&g.history[0], Saved::Wide { .. }));
     }
 }
