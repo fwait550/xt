@@ -1,0 +1,1638 @@
+//! Cairo/Pango terminal renderer with per-row incremental repainting.
+//!
+//! The renderer owns a persistent RGB24 image surface, a Pango layout, cursor
+//! animation state, and snapshots of the visible rows. Unchanged frames do no
+//! drawing; changed rows are repainted from a clean background, and overlays
+//! (cursor, IME preedit, cursor trail) invalidate the rows they touch.
+
+use std::error::Error;
+use std::io;
+use std::ops::Range;
+use std::time::Instant;
+
+use pangocairo::cairo::{Antialias, Context, Format, ImageSurface, Operator};
+use pangocairo::pango::{self, prelude::*};
+
+use crate::config::CursorConfig;
+use crate::cursor::{Cursor, Frame};
+use crate::graphics::Layer;
+use crate::model::{Cell, Color, Colors, CursorShape, Style, WindowSize};
+use crate::palette;
+use crate::terminal::Terminal;
+
+/// Pango layout flags that keep terminal text unligatured and single-line.
+const FONT_FEATURES: &str = "liga=0,clig=0,calt=0,kern=0";
+/// Kitty graphics placeholder cell.
+const PLACEHOLDER: char = '\u{10eeee}';
+/// Maximum combining-mark bytes retained in a row snapshot (three scalars).
+const EXTRA_BYTES: usize = 12;
+
+/// Grid placement inside the physical-pixel surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Viewport {
+    origin: (u32, u32),
+    cols: usize,
+    rows: usize,
+}
+
+/// Compact snapshot of one cell's visual state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellSnapshot {
+    ch: char,
+    width: u8,
+    selected: bool,
+    style: Style,
+    extra: [u8; EXTRA_BYTES],
+    extra_len: u8,
+}
+
+impl CellSnapshot {
+    fn new(term: &Terminal, cells: &[Cell], x: usize, y: usize) -> Self {
+        let cell = &cells[x];
+        let mut extra = [0u8; EXTRA_BYTES];
+        let bytes: &str = &cell.extra;
+        let bytes = bytes.as_bytes();
+        let len = bytes.len().min(EXTRA_BYTES);
+        extra[..len].copy_from_slice(&bytes[..len]);
+        debug_assert_eq!(bytes.len(), len, "combining marks exceed snapshot capacity");
+        Self {
+            ch: cell.ch,
+            width: cell.width,
+            selected: is_selected(term, cells, x, y),
+            style: cell.style,
+            extra,
+            extra_len: len as u8,
+        }
+    }
+
+    fn has_blink(self) -> bool {
+        self.width != 0 && self.ch != PLACEHOLDER && !self.style.hidden && self.style.blink
+    }
+}
+
+/// Reusable snapshot of one visible row.
+#[derive(Default)]
+struct RowSnapshot {
+    cells: Vec<CellSnapshot>,
+    has_blink: bool,
+}
+
+impl RowSnapshot {
+    fn rebuild(&mut self, term: &Terminal, cells: &[Cell], cols: usize, y: usize) {
+        self.cells.clear();
+        let mut has_blink = false;
+        for x in 0..cols {
+            let snapshot = CellSnapshot::new(term, cells, x, y);
+            has_blink |= snapshot.has_blink();
+            self.cells.push(snapshot);
+        }
+        self.has_blink = has_blink;
+    }
+
+    /// Update in place and return `(same, old_has_blink, new_has_blink)`.
+    fn update(
+        &mut self,
+        term: &Terminal,
+        cells: &[Cell],
+        cols: usize,
+        y: usize,
+    ) -> (bool, bool, bool) {
+        let old_len = self.cells.len();
+        let mut same = old_len == cols;
+        let mut has_blink = false;
+        for x in 0..cols {
+            let snapshot = CellSnapshot::new(term, cells, x, y);
+            has_blink |= snapshot.has_blink();
+            if x < old_len {
+                if self.cells[x] != snapshot {
+                    same = false;
+                    self.cells[x] = snapshot;
+                }
+            } else {
+                same = false;
+                self.cells.push(snapshot);
+            }
+        }
+        if old_len > cols {
+            self.cells.truncate(cols);
+            same = false;
+        }
+        let old_has_blink = self.has_blink;
+        self.has_blink = has_blink;
+        (same, old_has_blink, has_blink)
+    }
+}
+
+/// Geometry of the cursor head in absolute physical pixels.
+#[derive(Clone, Copy)]
+struct CursorGeometry {
+    col: usize,
+    row: usize,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// A persistent Cairo/Pango renderer for one terminal window.
+pub struct Renderer {
+    surface: ImageSurface,
+    cr: Context,
+    surface_size: (u32, u32),
+
+    layout: pango::Layout,
+    fonts: [pango::FontDescription; 4],
+    text_buf: String,
+
+    cell_width: f64,
+    cell_height: f64,
+    baseline: f64,
+    line: f64,
+    gap: f64,
+    cursor_size: f64,
+    scale: f64,
+
+    cursor: Cursor,
+    cursor_opts: CursorConfig,
+    frame: Option<Frame>,
+    damage: Vec<Range<u32>>,
+    dirty_rows: Vec<usize>,
+    row_snapshots: Vec<RowSnapshot>,
+
+    last_preedit: String,
+    last_preedit_anchor: Option<(usize, usize)>,
+    last_cursor: Option<(CursorShape, usize, usize)>,
+    last_blink_on: bool,
+    has_blink: bool,
+    blink_on: bool,
+    force_full: bool,
+
+    last_origin: Option<(u32, u32)>,
+    last_term_size: Option<WindowSize>,
+    last_colors: Colors,
+    last_reverse: bool,
+    last_accent: u32,
+    had_graphics: bool,
+    had_trail: bool,
+}
+
+impl Renderer {
+    /// Create a renderer for a Pango font description at `scale` device pixels
+    /// per logical pixel.
+    pub fn new(font: &str, scale: f64) -> Result<Self, Box<dyn Error>> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "scale must be finite and positive",
+            )
+            .into());
+        }
+
+        let surface = ImageSurface::create(Format::Rgb24, 1, 1)?;
+        let cr = Context::new(&surface)?;
+
+        let font_map = pangocairo::FontMap::default();
+        let context = font_map.create_context();
+        pangocairo::functions::context_set_resolution(&context, 96.0 * scale);
+
+        let layout = pango::Layout::new(&context);
+        layout.set_single_paragraph_mode(true);
+        layout.set_auto_dir(false);
+
+        let attrs = pango::AttrList::new();
+        attrs.insert(pango::AttrFontFeatures::new(FONT_FEATURES));
+        layout.set_attributes(Some(&attrs));
+
+        let mut base = pango::FontDescription::from_string(font);
+        let size = if base.size() <= 0 {
+            12 * pango::SCALE
+        } else {
+            base.size()
+        };
+        base.set_size(size.clamp(5 * pango::SCALE, 72 * pango::SCALE));
+        let base_weight = base.weight();
+        let base_style = base.style();
+
+        let fonts = std::array::from_fn(|variant| {
+            let mut desc = base.clone();
+            desc.set_weight(if variant & 1 != 0 {
+                pango::Weight::Bold
+            } else {
+                base_weight
+            });
+            desc.set_style(if variant & 2 != 0 {
+                pango::Style::Italic
+            } else {
+                base_style
+            });
+            desc
+        });
+
+        layout.set_font_description(Some(&fonts[0]));
+        layout.set_text("M");
+        let (measured_width, measured_height) = layout.pixel_size();
+
+        let leading = (2.0 * scale).round().max(1.0);
+        let cell_width = f64::from(measured_width.max(1));
+        let cell_height = f64::from(measured_height.max(1)) + leading;
+        let baseline = layout.baseline() as f64 / f64::from(pango::SCALE) + leading / 2.0;
+
+        Ok(Self {
+            surface,
+            cr,
+            surface_size: (1, 1),
+            layout,
+            fonts,
+            text_buf: String::new(),
+            cell_width,
+            cell_height,
+            baseline,
+            line: scale.round().max(1.0),
+            gap: (2.0 * scale).round().max(2.0),
+            cursor_size: (2.0 * scale).round().max(1.0),
+            scale,
+            cursor: Cursor::default(),
+            cursor_opts: CursorConfig::default(),
+            frame: None,
+            damage: Vec::new(),
+            dirty_rows: Vec::new(),
+            row_snapshots: Vec::new(),
+            last_preedit: String::new(),
+            last_preedit_anchor: None,
+            last_cursor: None,
+            last_blink_on: true,
+            has_blink: false,
+            blink_on: true,
+            force_full: true,
+            last_origin: None,
+            last_term_size: None,
+            last_colors: [None; 259],
+            last_reverse: false,
+            last_accent: 0,
+            had_graphics: false,
+            had_trail: false,
+        })
+    }
+
+    /// Update cursor rendering options and invalidate the next frame.
+    pub fn configure(&mut self, opts: CursorConfig) {
+        if self.cursor_opts != opts {
+            self.cursor_opts = opts;
+            self.force_full = true;
+        }
+    }
+
+    /// Cell size in physical pixels.
+    pub fn cell_size(&self) -> (u16, u16) {
+        (clamp_u16(self.cell_width), clamp_u16(self.cell_height))
+    }
+
+    /// Physical-pixel y ranges (full width) changed by the last `draw`.
+    pub fn damage(&self) -> &[Range<u32>] {
+        &self.damage
+    }
+
+    /// Earliest instant at which the next frame may change.
+    pub fn next_frame(&self) -> Option<Instant> {
+        let frame = self.frame.as_ref()?;
+        let mut next = frame.next;
+        if self.has_blink {
+            next = Some(match next {
+                Some(existing) if existing <= frame.blink_next => existing,
+                _ => frame.blink_next,
+            });
+        }
+        next
+    }
+
+    /// Render the visible terminal grid into an RGB24 surface.
+    ///
+    /// The returned surface remains owned by this renderer and is valid until
+    /// the next call to `draw`; clone it before reading `damage()`.
+    pub fn draw(
+        &mut self,
+        term: &Terminal,
+        width: u32,
+        height: u32,
+        origin: (u32, u32),
+        focused: bool,
+        preedit: &str,
+    ) -> Result<&ImageSurface, Box<dyn Error>> {
+        let resized = self.ensure_surface(width, height)?;
+        let view = Viewport {
+            origin,
+            cols: usize::from(term.size.num_cols),
+            rows: usize::from(term.size.num_lines),
+        };
+
+        let frame = self.cursor.sample(
+            term,
+            focused,
+            !preedit.is_empty(),
+            self.cursor_opts,
+            Instant::now(),
+        );
+        self.blink_on = frame.blink_on;
+
+        let mut full = self.force_full || resized;
+        if self.last_origin != Some(origin)
+            || self.last_term_size != Some(term.size)
+            || self.last_colors != term.colors
+            || self.last_reverse != term.reverse
+            || self.last_accent != term.accent
+        {
+            full = true;
+        }
+        let graphics_active = !term.graphics().is_empty();
+        if graphics_active || self.had_graphics {
+            full = true;
+        }
+        let trail_active = frame.has_trail();
+        if trail_active || self.had_trail {
+            full = true;
+        }
+        if self.row_snapshots.len() != view.rows {
+            full = true;
+        }
+
+        let blink_changed = frame.blink_on != self.last_blink_on;
+        let new_cursor = match (frame.shape, term.cursor()) {
+            (Some(shape), Some((x, y))) if x < view.cols && y < view.rows => Some((shape, x, y)),
+            _ => None,
+        };
+        let cursor_changed = new_cursor != self.last_cursor;
+        let new_preedit_anchor = if preedit.is_empty() {
+            None
+        } else {
+            term.cursor()
+                .filter(|&(x, y)| x < view.cols && y < view.rows)
+        };
+        let preedit_changed =
+            self.last_preedit.as_str() != preedit || self.last_preedit_anchor != new_preedit_anchor;
+
+        self.dirty_rows.clear();
+        let any_blink = if full {
+            self.row_snapshots
+                .resize_with(view.rows, RowSnapshot::default);
+            let mut any_blink = false;
+            for (y, snapshot) in self.row_snapshots.iter_mut().enumerate() {
+                let row = term.row(y);
+                let cols = view.cols.min(row.cells.len());
+                snapshot.rebuild(term, &row.cells, cols, y);
+                any_blink |= snapshot.has_blink;
+            }
+            any_blink
+        } else {
+            let mut any_blink = false;
+            for (y, snapshot) in self.row_snapshots.iter_mut().enumerate() {
+                let row = term.row(y);
+                let cols = view.cols.min(row.cells.len());
+                let (same, old_blink, new_blink) = snapshot.update(term, &row.cells, cols, y);
+                any_blink |= new_blink;
+                if !same || (blink_changed && (old_blink || new_blink)) {
+                    self.dirty_rows.push(y);
+                }
+            }
+            if cursor_changed {
+                if let Some((_, _, y)) = self.last_cursor {
+                    self.dirty_rows.push(y);
+                }
+                if let Some((_, _, y)) = new_cursor {
+                    self.dirty_rows.push(y);
+                }
+            }
+            if preedit_changed {
+                if let Some((_, y)) = self.last_preedit_anchor {
+                    self.dirty_rows.push(y);
+                }
+                if let Some((_, y)) = new_preedit_anchor {
+                    self.dirty_rows.push(y);
+                }
+            }
+            self.dirty_rows.sort_unstable();
+            self.dirty_rows.dedup();
+            any_blink
+        };
+        self.has_blink = any_blink;
+
+        self.last_cursor = new_cursor;
+        self.last_blink_on = frame.blink_on;
+        self.had_graphics = graphics_active;
+        self.had_trail = trail_active;
+        self.last_origin = Some(origin);
+        self.last_term_size = Some(term.size);
+        self.last_colors = term.colors;
+        self.last_reverse = term.reverse;
+        self.last_accent = term.accent;
+        if preedit_changed {
+            self.last_preedit.clear();
+            self.last_preedit.push_str(preedit);
+            self.last_preedit_anchor = new_preedit_anchor;
+        }
+
+        self.damage.clear();
+        if full {
+            if height > 0 {
+                self.damage.push(0..height);
+            }
+        } else {
+            self.compute_damage(&view, height);
+        }
+
+        let rendered = if full {
+            self.render_full(term, view, &frame, preedit)
+        } else if self.damage.is_empty() {
+            Ok(())
+        } else {
+            self.render_rows(term, view, width, height, &frame, preedit)
+        };
+        rendered?;
+
+        self.force_full = false;
+        self.frame = Some(frame);
+        Ok(&self.surface)
+    }
+
+    fn ensure_surface(&mut self, width: u32, height: u32) -> Result<bool, Box<dyn Error>> {
+        if self.surface_size == (width, height) {
+            return Ok(false);
+        }
+        let w = i32::try_from(width).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "surface width is too large")
+        })?;
+        let h = i32::try_from(height).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "surface height is too large")
+        })?;
+        if w <= 0 || h <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "surface dimensions must be positive",
+            )
+            .into());
+        }
+        let surface = ImageSurface::create(Format::Rgb24, w, h)?;
+        let cr = Context::new(&surface)?;
+        self.surface = surface;
+        self.cr = cr;
+        self.surface_size = (width, height);
+        Ok(true)
+    }
+
+    fn compute_damage(&mut self, view: &Viewport, height: u32) {
+        self.damage.clear();
+        let cell_height = self.cell_height_px();
+        let origin_y = view.origin.1;
+        for &row in &self.dirty_rows {
+            let row_index = u32::try_from(row).unwrap_or(u32::MAX);
+            let top = origin_y.saturating_add(row_index.saturating_mul(cell_height));
+            let bottom = top.saturating_add(cell_height).min(height);
+            let top = top.min(height);
+            if top >= bottom {
+                continue;
+            }
+            if let Some(last) = self.damage.last_mut()
+                && top <= last.end
+            {
+                last.end = last.end.max(bottom);
+            } else {
+                self.damage.push(top..bottom);
+            }
+        }
+    }
+
+    fn saved(
+        &mut self,
+        draw: impl FnOnce(&mut Self) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.cr.save()?;
+        let result = draw(self);
+        let restored = self.cr.restore();
+        result?;
+        restored?;
+        Ok(())
+    }
+
+    fn render_full(
+        &mut self,
+        term: &Terminal,
+        view: Viewport,
+        frame: &Frame,
+        preedit: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let screen_bg = resolve_default(Color::Background, &term.colors, term.reverse);
+        let graphics_empty = term.graphics().is_empty();
+        let (cell_width, cell_height) = self.cell_px();
+        let grid_width = f64::from(cell_width) * view.cols as f64;
+        let grid_height = f64::from(cell_height) * view.rows as f64;
+        let origin_x = f64::from(view.origin.0);
+        let origin_y = f64::from(view.origin.1);
+
+        self.saved(|this| {
+            this.cr.new_path();
+            this.cr.set_operator(Operator::Source);
+            set_rgb(&this.cr, screen_bg);
+            this.cr.paint()?;
+            this.cr.set_operator(Operator::Over);
+            this.cr.set_antialias(Antialias::None);
+
+            this.saved(|this| {
+                this.cr.translate(origin_x, origin_y);
+                this.cr.rectangle(0.0, 0.0, grid_width, grid_height);
+                this.cr.clip();
+                if !graphics_empty {
+                    term.graphics()
+                        .paint(&this.cr, Layer::BelowBackground, term)?;
+                }
+                this.draw_backgrounds(term, view, 0..view.rows)?;
+                if !graphics_empty {
+                    term.graphics().paint(&this.cr, Layer::BelowText, term)?;
+                }
+                this.cr.set_antialias(Antialias::Default);
+                this.draw_text(term, view, 0..view.rows)?;
+                if !graphics_empty {
+                    term.graphics().paint(&this.cr, Layer::AboveText, term)?;
+                }
+                Ok(())
+            })?;
+
+            this.saved(|this| {
+                this.cr
+                    .rectangle(origin_x, origin_y, grid_width, grid_height);
+                this.cr.clip();
+                this.cr.set_antialias(Antialias::Default);
+                this.draw_overlays(term, view, frame, preedit)
+            })
+        })
+    }
+
+    fn render_rows(
+        &mut self,
+        term: &Terminal,
+        view: Viewport,
+        width: u32,
+        height: u32,
+        frame: &Frame,
+        preedit: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let screen_bg = resolve_default(Color::Background, &term.colors, term.reverse);
+        let (cell_width, cell_height) = self.cell_px();
+        let grid_width = f64::from(cell_width) * view.cols as f64;
+        let grid_height = f64::from(cell_height) * view.rows as f64;
+        let origin_x = f64::from(view.origin.0);
+        let origin_y = f64::from(view.origin.1);
+        let width_f = f64::from(width);
+        let height_f = f64::from(height);
+
+        self.saved(|this| {
+            this.cr.new_path();
+            let mut index = 0;
+            while index < this.dirty_rows.len() {
+                let start_row = this.dirty_rows[index];
+                let mut end_row = start_row + 1;
+                while index + 1 < this.dirty_rows.len() && this.dirty_rows[index + 1] == end_row {
+                    end_row += 1;
+                    index += 1;
+                }
+                index += 1;
+
+                let band_top = (origin_y + start_row as f64 * f64::from(cell_height)).min(height_f);
+                let band_bottom =
+                    (origin_y + end_row as f64 * f64::from(cell_height)).min(height_f);
+                if band_top >= band_bottom {
+                    continue;
+                }
+                let band_height = band_bottom - band_top;
+
+                this.cr.set_operator(Operator::Source);
+                set_rgb(&this.cr, screen_bg);
+                this.cr.rectangle(0.0, band_top, width_f, band_height);
+                this.cr.fill()?;
+                this.cr.set_operator(Operator::Over);
+                this.cr.set_antialias(Antialias::None);
+
+                this.saved(|this| {
+                    this.cr.rectangle(0.0, band_top, width_f, band_height);
+                    this.cr.clip();
+                    this.cr
+                        .rectangle(origin_x, origin_y, grid_width, grid_height);
+                    this.cr.clip();
+                    this.cr.translate(origin_x, origin_y);
+                    this.draw_backgrounds(term, view, start_row..end_row)?;
+                    this.cr.set_antialias(Antialias::Default);
+                    this.draw_text(term, view, start_row..end_row)
+                })?;
+            }
+
+            if !this.damage.is_empty() {
+                this.saved(|this| {
+                    for range in &this.damage {
+                        this.cr.rectangle(
+                            0.0,
+                            f64::from(range.start),
+                            width_f,
+                            f64::from(range.end - range.start),
+                        );
+                    }
+                    this.cr.clip();
+                    this.cr
+                        .rectangle(origin_x, origin_y, grid_width, grid_height);
+                    this.cr.clip();
+                    this.cr.set_antialias(Antialias::Default);
+                    this.draw_overlays(term, view, frame, preedit)
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    fn draw_backgrounds(
+        &self,
+        term: &Terminal,
+        view: Viewport,
+        rows: Range<usize>,
+    ) -> Result<(), Box<dyn Error>> {
+        let screen_bg = resolve_default(Color::Background, &term.colors, term.reverse);
+        for y in rows {
+            let row = term.row(y);
+            let cols = view.cols.min(row.cells.len());
+            let mut x = 0;
+            while x < cols {
+                let cell = &row.cells[x];
+                let selected = is_selected(term, &row.cells, x, y);
+                let (_, bg) = cell_colors(term, cell, selected);
+                let start = x;
+                x += 1;
+                while x < cols {
+                    let next = &row.cells[x];
+                    let next_selected = is_selected(term, &row.cells, x, y);
+                    let (_, next_bg) = cell_colors(term, next, next_selected);
+                    if next_bg != bg {
+                        break;
+                    }
+                    x += 1;
+                }
+                if bg != screen_bg {
+                    let left = start as f64 * self.cell_width;
+                    let top = y as f64 * self.cell_height;
+                    let width = (x - start) as f64 * self.cell_width;
+                    set_rgb(&self.cr, bg);
+                    self.fill_rect(left, top, width, self.cell_height)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_text(
+        &mut self,
+        term: &Terminal,
+        view: Viewport,
+        rows: Range<usize>,
+    ) -> Result<(), Box<dyn Error>> {
+        for y in rows {
+            let row = term.row(y);
+            let cols = view.cols.min(row.cells.len());
+            let top = y as f64 * self.cell_height;
+            let mut x = 0;
+            while x < cols {
+                let cell = &row.cells[x];
+                if cell.width == 0 {
+                    x += 1;
+                    continue;
+                }
+                let span = usize::from(cell.width.max(1)).min(cols - x);
+                if !self.cell_visible(cell) {
+                    x += span;
+                    continue;
+                }
+                let selected = is_selected(term, &row.cells, x, y);
+
+                if is_ascii_cell(cell) {
+                    let start = x;
+                    let style = cell.style;
+                    let (fg, bg) = cell_colors(term, cell, selected);
+                    let run_fg = dimmed(fg, bg, style.dim);
+                    self.text_buf.clear();
+                    self.text_buf.push(cell.ch);
+                    x += 1;
+                    while x < cols {
+                        let next = &row.cells[x];
+                        if !self.cell_visible(next)
+                            || !is_ascii_cell(next)
+                            || next.style != style
+                            || is_selected(term, &row.cells, x, y) != selected
+                        {
+                            break;
+                        }
+                        self.text_buf.push(next.ch);
+                        x += 1;
+                    }
+                    let count = x - start;
+                    let left = start as f64 * self.cell_width;
+                    let full_width = count as f64 * self.cell_width;
+                    let trimmed = self.text_buf.trim_end_matches(' ').len();
+                    set_rgb(&self.cr, run_fg);
+                    if trimmed != 0 {
+                        let text_width = trimmed as f64 * self.cell_width;
+                        self.draw_text_run(
+                            &self.text_buf[..trimmed],
+                            left,
+                            top,
+                            text_width,
+                            style,
+                        )?;
+                    }
+                    self.draw_decorations(term, left, top, full_width, style, run_fg)?;
+                    continue;
+                }
+
+                self.draw_cell(
+                    term,
+                    cell,
+                    selected,
+                    (x as f64 * self.cell_width, top),
+                    span as f64 * self.cell_width,
+                    None,
+                )?;
+                x += span;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_cell(
+        &mut self,
+        term: &Terminal,
+        cell: &Cell,
+        selected: bool,
+        pos: (f64, f64),
+        width: f64,
+        fg_override: Option<u32>,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.cell_visible(cell) {
+            return Ok(());
+        }
+        let (fg, bg) = cell_colors(term, cell, selected);
+        let fg = dimmed(fg_override.unwrap_or(fg), bg, cell.style.dim);
+
+        self.text_buf.clear();
+        self.text_buf.push(cell.ch);
+        self.text_buf.push_str(&cell.extra);
+        let has_text = !(cell.ch == ' ' && cell.extra.is_empty());
+
+        set_rgb(&self.cr, fg);
+        if has_text {
+            self.draw_text_run(&self.text_buf, pos.0, pos.1, width, cell.style)?;
+        }
+        self.draw_decorations(term, pos.0, pos.1, width, cell.style, fg)?;
+        Ok(())
+    }
+
+    fn draw_text_run(
+        &self,
+        text: &str,
+        left: f64,
+        top: f64,
+        target_width: f64,
+        style: Style,
+    ) -> Result<(), Box<dyn Error>> {
+        if text.is_empty() || target_width <= 0.0 {
+            return Ok(());
+        }
+        let variant = usize::from(style.bold) | (usize::from(style.italic) << 1);
+        self.layout.set_font_description(Some(&self.fonts[variant]));
+        self.layout.set_text(text);
+        let (measured, _) = self.layout.pixel_size();
+        self.show_layout_at(left, top, target_width, measured)
+    }
+
+    fn show_layout_at(
+        &self,
+        left: f64,
+        top: f64,
+        target_width: f64,
+        measured: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        if measured <= 0 || target_width <= 0.0 {
+            return Ok(());
+        }
+        let layout_baseline = self.layout.baseline() as f64 / f64::from(pango::SCALE);
+        let y = top + self.baseline - layout_baseline;
+        let scale_x = target_width / f64::from(measured);
+        if (scale_x - 1.0).abs() > 0.001 {
+            self.cr.save()?;
+            self.cr.translate(left, y);
+            self.cr.scale(scale_x, 1.0);
+            self.cr.move_to(0.0, 0.0);
+            pangocairo::functions::show_layout(&self.cr, &self.layout);
+            self.cr.restore()?;
+        } else {
+            self.cr.move_to(left, y);
+            pangocairo::functions::show_layout(&self.cr, &self.layout);
+        }
+        Ok(())
+    }
+
+    fn draw_decorations(
+        &self,
+        term: &Terminal,
+        left: f64,
+        top: f64,
+        width: f64,
+        style: Style,
+        fg: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        if style.strike {
+            set_rgb(&self.cr, fg);
+            let y = top + (self.cell_height / 2.0).floor();
+            self.fill_rect(left, y, width, self.line)?;
+        }
+        if style.underline {
+            let color = if style.underline_color == Color::Foreground {
+                fg
+            } else {
+                resolve_default(style.underline_color, &term.colors, term.reverse)
+            };
+            set_rgb(&self.cr, color);
+            let bottom = top + self.cell_height;
+            let height = self.line.min(self.cell_height);
+            let y = (bottom - self.gap).max(top);
+            self.fill_rect(left, y, width, height)?;
+        }
+        Ok(())
+    }
+
+    fn draw_overlays(
+        &mut self,
+        term: &Terminal,
+        view: Viewport,
+        frame: &Frame,
+        preedit: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let cursor_color = palette::resolve(Color::Cursor, &term.colors);
+        if frame.has_trail() {
+            let shape = frame.shape.unwrap_or(term.cursor_shape);
+            if let Some(geometry) = self.cursor_geometry(term, view, shape) {
+                let head = (geometry.x, geometry.y, geometry.width, geometry.height);
+                frame.draw_trail(
+                    &self.cr,
+                    head,
+                    (self.cell_width, self.cell_height),
+                    cursor_color,
+                )?;
+            }
+        }
+        if let Some(shape) = frame.shape
+            && let Some(geometry) = self.cursor_geometry(term, view, shape)
+        {
+            self.draw_cursor_shape(term, geometry, shape)?;
+        }
+        if !preedit.is_empty() {
+            self.draw_preedit(term, view, preedit)?;
+        }
+        Ok(())
+    }
+
+    fn cursor_geometry(
+        &self,
+        term: &Terminal,
+        view: Viewport,
+        shape: CursorShape,
+    ) -> Option<CursorGeometry> {
+        let (mut col, row) = term.cursor()?;
+        if row >= view.rows || col >= view.cols {
+            return None;
+        }
+        let row_data = term.row(row);
+        let cols = view.cols.min(row_data.cells.len());
+        if col >= cols {
+            return None;
+        }
+        if matches!(shape, CursorShape::Block) && row_data.cells[col].width == 0 && col > 0 {
+            col -= 1;
+        }
+        let cell = &row_data.cells[col];
+        let left = f64::from(view.origin.0) + col as f64 * self.cell_width;
+        let top = f64::from(view.origin.1) + row as f64 * self.cell_height;
+        let (x, y, width, height) = match shape {
+            CursorShape::Block => {
+                let span = usize::from(cell.width.max(1)).min(cols - col);
+                (left, top, span as f64 * self.cell_width, self.cell_height)
+            }
+            CursorShape::Underline => {
+                let height = self.cursor_size.min(self.cell_height);
+                (
+                    left,
+                    top + self.cell_height - height,
+                    self.cell_width,
+                    height,
+                )
+            }
+            CursorShape::Beam => {
+                let width = (f64::from(self.cursor_opts.beam_width) * self.scale)
+                    .round()
+                    .max(1.0)
+                    .min(self.cell_width);
+                let height = (self.cell_height * f64::from(self.cursor_opts.beam_height_percent)
+                    / 100.0)
+                    .round()
+                    .max(1.0)
+                    .min(self.cell_height);
+                let y = top + ((self.cell_height - height) / 2.0).floor();
+                (left, y, width, height)
+            }
+            CursorShape::Hollow => (left, top, self.cell_width, self.cell_height),
+        };
+        Some(CursorGeometry {
+            col,
+            row,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn draw_cursor_shape(
+        &mut self,
+        term: &Terminal,
+        geometry: CursorGeometry,
+        shape: CursorShape,
+    ) -> Result<(), Box<dyn Error>> {
+        set_rgb(&self.cr, palette::resolve(Color::Cursor, &term.colors));
+        match shape {
+            CursorShape::Block => {
+                self.fill_rect(geometry.x, geometry.y, geometry.width, geometry.height)?;
+                let row = term.row(geometry.row);
+                let cell = &row.cells[geometry.col];
+                let selected = is_selected(term, &row.cells, geometry.col, geometry.row);
+                let actual_bg = palette::resolve(Color::Background, &term.colors);
+                self.draw_cell(
+                    term,
+                    cell,
+                    selected,
+                    (geometry.x, geometry.y),
+                    geometry.width,
+                    Some(actual_bg),
+                )?;
+            }
+            CursorShape::Underline | CursorShape::Beam => {
+                self.fill_rect(geometry.x, geometry.y, geometry.width, geometry.height)?;
+            }
+            CursorShape::Hollow => {
+                if geometry.width > self.line && geometry.height > self.line {
+                    self.cr.set_line_width(self.line);
+                    self.cr.rectangle(
+                        geometry.x + self.line / 2.0,
+                        geometry.y + self.line / 2.0,
+                        geometry.width - self.line,
+                        geometry.height - self.line,
+                    );
+                    self.cr.stroke()?;
+                } else {
+                    self.fill_rect(geometry.x, geometry.y, geometry.width, geometry.height)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_preedit(
+        &self,
+        term: &Terminal,
+        view: Viewport,
+        preedit: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some((x, y)) = term.cursor() else {
+            return Ok(());
+        };
+        if y >= view.rows || x >= view.cols {
+            return Ok(());
+        }
+
+        self.layout.set_font_description(Some(&self.fonts[0]));
+        self.layout.set_text(preedit);
+        let (measured, _) = self.layout.pixel_size();
+        if measured <= 0 {
+            return Ok(());
+        }
+        let width = f64::from(measured);
+        let grid_width = view.cols as f64 * self.cell_width;
+        let left = f64::from(view.origin.0)
+            + (x as f64 * self.cell_width).min((grid_width - width).max(0.0));
+        let top = f64::from(view.origin.1) + y as f64 * self.cell_height;
+
+        let fg = palette::resolve(Color::Foreground, &term.colors);
+        let bg = palette::resolve(Color::Background, &term.colors);
+        set_rgb(&self.cr, fg);
+        self.fill_rect(left, top, width, self.cell_height)?;
+
+        set_rgb(&self.cr, bg);
+        self.show_layout_at(left, top, width, measured)?;
+        let height = self.line.min(self.cell_height);
+        let underline_y = (top + self.cell_height - self.gap).max(top);
+        self.fill_rect(left, underline_y, width, height)?;
+        Ok(())
+    }
+
+    fn fill_rect(&self, x: f64, y: f64, width: f64, height: f64) -> Result<(), Box<dyn Error>> {
+        if width <= 0.0 || height <= 0.0 {
+            return Ok(());
+        }
+        self.cr.rectangle(x, y, width, height);
+        self.cr.fill()?;
+        Ok(())
+    }
+
+    fn cell_px(&self) -> (u32, u32) {
+        (
+            self.cell_width.round() as u32,
+            self.cell_height.round() as u32,
+        )
+    }
+
+    fn cell_height_px(&self) -> u32 {
+        self.cell_height.round() as u32
+    }
+
+    fn cell_visible(&self, cell: &Cell) -> bool {
+        !cell.style.hidden && cell.ch != PLACEHOLDER && !(cell.style.blink && !self.blink_on)
+    }
+}
+
+fn clamp_u16(value: f64) -> u16 {
+    u16::try_from(value.round().max(1.0) as u32).unwrap_or(u16::MAX)
+}
+
+fn set_rgb(cr: &Context, hex: u32) {
+    let r = f64::from((hex >> 16) & 0xff) / 255.0;
+    let g = f64::from((hex >> 8) & 0xff) / 255.0;
+    let b = f64::from(hex & 0xff) / 255.0;
+    cr.set_source_rgb(r, g, b);
+}
+
+fn resolve_default(color: Color, colors: &Colors, reverse: bool) -> u32 {
+    if reverse {
+        match color {
+            Color::Foreground => palette::resolve(Color::Background, colors),
+            Color::Background => palette::resolve(Color::Foreground, colors),
+            _ => palette::resolve(color, colors),
+        }
+    } else {
+        palette::resolve(color, colors)
+    }
+}
+
+fn cell_colors(term: &Terminal, cell: &Cell, selected: bool) -> (u32, u32) {
+    if selected {
+        let fg = palette::resolve(Color::Background, &term.colors);
+        return (fg, term.accent);
+    }
+    let mut fg = resolve_default(cell.style.fg, &term.colors, term.reverse);
+    let mut bg = resolve_default(cell.style.bg, &term.colors, term.reverse);
+    if cell.style.inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg)
+}
+
+fn is_selected(term: &Terminal, cells: &[Cell], x: usize, y: usize) -> bool {
+    let mut selected = term.selected(x, y);
+    if cells[x].width == 2 {
+        if let Some(spacer) = cells.get(x + 1)
+            && spacer.width == 0
+        {
+            selected |= term.selected(x + 1, y);
+        }
+    } else if cells[x].width == 0 && x > 0 && cells[x - 1].width == 2 {
+        selected |= term.selected(x - 1, y);
+    }
+    selected
+}
+
+fn dimmed(fg: u32, bg: u32, dim: bool) -> u32 {
+    if !dim {
+        return fg;
+    }
+    let blend = |shift: u32| {
+        let f = (fg >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        ((f + b) / 2) << shift
+    };
+    blend(16) | blend(8) | blend(0)
+}
+
+fn is_ascii_cell(cell: &Cell) -> bool {
+    cell.width == 1
+        && cell.extra.is_empty()
+        && cell.ch.is_ascii()
+        && !cell.ch.is_ascii_control()
+        && !cell.style.hidden
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn setup(cols: u16, rows: u16, scale: f64, input: &[u8]) -> (Renderer, Terminal, (u16, u16)) {
+        let renderer = Renderer::new("Monospace 12", scale).unwrap();
+        let cell = renderer.cell_size();
+        let mut term = Terminal::new(WindowSize {
+            num_cols: cols,
+            num_lines: rows,
+            cell_width: cell.0,
+            cell_height: cell.1,
+        });
+        term.feed(input);
+        (renderer, term, cell)
+    }
+
+    fn pixel(data: &[u8], stride: usize, x: usize, y: usize) -> u32 {
+        let offset = y * stride + x * 4;
+        let bytes = [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ];
+        u32::from_ne_bytes(bytes) & 0x00ff_ffff
+    }
+
+    fn surface_bytes(image: &ImageSurface) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image.with_data(|data| bytes = data.to_vec()).unwrap();
+        bytes
+    }
+
+    fn pixel_at(image: &ImageSurface, x: usize, y: usize) -> u32 {
+        let stride = image.stride() as usize;
+        let mut value = 0;
+        image
+            .with_data(|data| value = pixel(data, stride, x, y))
+            .unwrap();
+        value
+    }
+
+    fn color_count(image: &ImageSurface, width: usize, height: usize, rgb: u32) -> usize {
+        let stride = image.stride() as usize;
+        let mut count = 0;
+        image
+            .with_data(|data| {
+                for y in 0..height {
+                    for x in 0..width {
+                        if pixel(data, stride, x, y) == rgb {
+                            count += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    fn luma(rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        299 * r + 587 * g + 114 * b
+    }
+
+    fn draw_frame(
+        renderer: &mut Renderer,
+        term: &Terminal,
+        width: u32,
+        height: u32,
+        origin: (u32, u32),
+        focused: bool,
+        preedit: &str,
+    ) -> (Vec<Range<u32>>, ImageSurface) {
+        let image = renderer
+            .draw(term, width, height, origin, focused, preedit)
+            .unwrap()
+            .clone();
+        let damage = renderer.damage().to_vec();
+        (damage, image)
+    }
+
+    #[test]
+    fn text_draws_visible_foreground_pixels() {
+        let (mut renderer, term, cell) = setup(4, 2, 1.0, b"A");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let bg = palette::resolve(Color::Background, &term.colors);
+        let fg = palette::resolve(Color::Foreground, &term.colors);
+        let (_, surface) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        let stride = surface.stride() as usize;
+        let mut ink = 0usize;
+        let mut background = 0usize;
+        surface
+            .with_data(|data| {
+                for y in 0..usize::from(cell.1) {
+                    for x in 0..usize::from(cell.0) {
+                        match pixel(data, stride, x, y) {
+                            p if p == fg => ink += 1,
+                            p if p == bg => background += 1,
+                            _ => ink += 1,
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        assert!(ink > 0, "glyph should draw non-background pixels");
+        assert!(background > 0, "cell should keep background pixels");
+    }
+
+    #[test]
+    fn selection_draws_accent_and_inverted_text_pixels() {
+        let (mut renderer, mut term, cell) = setup(5, 2, 1.0, b"AAAA");
+        term.start_selection(0, 0);
+        term.update_selection(1, 0);
+        let width = u32::from(cell.0) * 5;
+        let height = u32::from(cell.1) * 2;
+        let accent = term.accent;
+        let bg = palette::resolve(Color::Background, &term.colors);
+        let (_, surface) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        let stride = surface.stride() as usize;
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        surface
+            .with_data(|data| {
+                for col in 0..2 {
+                    assert_eq!(
+                        pixel(data, stride, col * cw, ch - 1),
+                        accent,
+                        "selected cell {col} background"
+                    );
+                    assert_eq!(
+                        pixel(data, stride, col * cw, 2 * ch - 1),
+                        bg,
+                        "row below selection at column {col}"
+                    );
+                }
+                for col in 2..4 {
+                    assert_eq!(
+                        pixel(data, stride, col * cw, ch - 1),
+                        bg,
+                        "unselected cell {col} background"
+                    );
+                }
+                let accent_luma = luma(accent);
+                let dark_drop = accent_luma.saturating_sub(luma(bg)) / 4;
+                let dark = (0..ch)
+                    .flat_map(|y| (0..cw).map(move |x| (x, y)))
+                    .filter(|&(x, y)| luma(pixel(data, stride, x, y)) + dark_drop < accent_luma)
+                    .count();
+                assert!(
+                    dark > 4,
+                    "selected glyph should noticeably darken several pixels, got {dark}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn zoom_scale_enlarges_cells_and_selection_fill() {
+        let small_cell = Renderer::new("Monospace 12", 1.0).unwrap().cell_size();
+        let (mut large, mut term, large_cell) = setup(4, 2, 2.0, b"\x1b[?25l   ");
+        term.start_selection(0, 0);
+        term.update_selection(2, 0);
+        for (actual, base) in [(large_cell.0, small_cell.0), (large_cell.1, small_cell.1)] {
+            let ratio = f64::from(actual) / f64::from(base);
+            assert!(
+                ratio > 1.5 && ratio < 2.5,
+                "zoom ratio {ratio} for {actual}/{base}"
+            );
+        }
+        let width = u32::from(large_cell.0) * 4;
+        let height = u32::from(large_cell.1) * 2;
+        let accent = term.accent;
+        let bg = palette::resolve(Color::Background, &term.colors);
+        let (_, surface) = draw_frame(&mut large, &term, width, height, (0, 0), false, "");
+        let stride = surface.stride() as usize;
+        let selected_width = usize::from(large_cell.0) * 3;
+        let selected_height = usize::from(large_cell.1);
+        let width_px = width as usize;
+        let height_px = height as usize;
+        surface
+            .with_data(|data| {
+                for y in 0..height_px {
+                    for x in 0..width_px {
+                        let expected = if x < selected_width && y < selected_height {
+                            accent
+                        } else {
+                            bg
+                        };
+                        assert_eq!(
+                            pixel(data, stride, x, y),
+                            expected,
+                            "pixel at ({x}, {y}) outside first-row selection"
+                        );
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unchanged_frames_report_no_damage_and_keep_pixels() {
+        let (mut renderer, term, cell) = setup(5, 2, 1.0, b"\x1b[?12l\x1b[?25lABC");
+        let width = u32::from(cell.0) * 5 + 6;
+        let height = u32::from(cell.1) * 2 + 8;
+        let origin = (3, 4);
+        let (damage, first) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+        let before = surface_bytes(&first);
+
+        let (damage, second) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert!(damage.is_empty(), "unchanged frame damaged: {damage:?}");
+        assert_eq!(before, surface_bytes(&second));
+    }
+
+    #[test]
+    fn single_row_change_damages_only_that_row() {
+        let (mut renderer, mut term, cell) = setup(5, 3, 1.0, b"\x1b[?12l\x1b[?25lABC");
+        let width = u32::from(cell.0) * 5 + 6;
+        let height = u32::from(cell.1) * 3 + 8;
+        let origin = (3, 4);
+        let (damage, first) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+        let before = surface_bytes(&first);
+
+        term.feed(b"\x1b[2;1HX");
+        let (damage, second) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        let row_top = origin.1 + u32::from(cell.1);
+        let row_bottom = row_top + u32::from(cell.1);
+        assert_eq!(damage, vec![row_top..row_bottom]);
+
+        let after = surface_bytes(&second);
+        let stride = first.stride() as usize;
+        let row_top = row_top as usize;
+        let row_bottom = row_bottom as usize;
+        let changed = before[row_top * stride..row_bottom * stride]
+            != after[row_top * stride..row_bottom * stride];
+        assert!(changed, "damaged row should change pixels");
+        for y in 0..height as usize {
+            if y >= row_top && y < row_bottom {
+                continue;
+            }
+            let start = y * stride;
+            let end = start + stride;
+            assert_eq!(
+                &before[start..end],
+                &after[start..end],
+                "row {y} outside damage changed"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_change_damages_selected_rows_only() {
+        let (mut renderer, mut term, cell) = setup(5, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA");
+        let width = u32::from(cell.0) * 5;
+        let height = u32::from(cell.1) * 2;
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.start_selection(0, 0);
+        term.update_selection(1, 0);
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        let row_height = u32::from(cell.1);
+        assert_eq!(damage, vec![0..row_height]);
+        let accent = term.accent;
+        let bg = palette::resolve(Color::Background, &term.colors);
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        assert_eq!(pixel_at(&image, 0, ch - 1), accent);
+        assert_eq!(pixel_at(&image, 3 * cw, ch - 1), bg);
+    }
+
+    #[test]
+    fn cursor_moves_redraw_old_and_new_rows_without_residue() {
+        let (mut renderer, mut term, cell) = setup(4, 3, 1.0, b"\x1b[?12l");
+        renderer.configure(CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 3;
+        let cursor_color = palette::resolve(Color::Cursor, &term.colors);
+        let bg = palette::resolve(Color::Background, &term.colors);
+
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(pixel_at(&image, 0, ch / 2), cursor_color);
+
+        term.feed(b"\x1b[1;3H");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..u32::from(cell.1)]);
+        assert_eq!(pixel_at(&image, 0, ch / 2), bg, "old cursor residue");
+        assert_eq!(pixel_at(&image, 2 * cw, ch / 2), cursor_color);
+
+        term.feed(b"\x1b[3;1H");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        let row_height = u32::from(cell.1);
+        assert_eq!(damage, vec![0..row_height, 2 * row_height..3 * row_height]);
+        assert_eq!(pixel_at(&image, 2 * cw, ch / 2), bg);
+        assert_eq!(pixel_at(&image, 0, 2 * ch + ch / 2), cursor_color);
+
+        let (mut fresh, fresh_term, _) = setup(4, 3, 1.0, b"\x1b[?12l\x1b[3;1H");
+        fresh.configure(CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let (_, fresh_image) = draw_frame(&mut fresh, &fresh_term, width, height, (0, 0), true, "");
+        assert_eq!(surface_bytes(&image), surface_bytes(&fresh_image));
+
+        term.feed(b"\x1b[?25l");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![2 * row_height..3 * row_height]);
+        assert_eq!(pixel_at(&image, 0, 2 * ch + ch / 2), bg);
+    }
+
+    #[test]
+    fn preedit_changes_invalidate_old_and_new_rows() {
+        let (mut renderer, term, cell) = setup(4, 2, 1.0, b"\x1b[?12l");
+        renderer.configure(CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let row_height = u32::from(cell.1);
+        let fg = palette::resolve(Color::Foreground, &term.colors);
+
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..height]);
+
+        let (damage, preedit) =
+            draw_frame(&mut renderer, &term, width, height, (0, 0), true, "abcdef");
+        assert_eq!(damage, vec![0..row_height]);
+        let fg_pixels = color_count(&preedit, width as usize, ch, fg);
+        assert!(fg_pixels > cw * ch / 2, "preedit background missing");
+
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "abcdef");
+        assert!(damage.is_empty(), "unchanged preedit damaged: {damage:?}");
+
+        let (damage, cleared) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..row_height]);
+        assert_eq!(color_count(&cleared, width as usize, ch, fg), 0);
+    }
+
+    #[test]
+    fn sgr_blink_toggles_damage_and_next_frame() {
+        let (mut renderer, term, cell) = setup(4, 1, 1.0, b"\x1b[?12l\x1b[?25l\x1b[5mX");
+        renderer.configure(CursorConfig {
+            blink_rate: 50,
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1);
+        let (damage, first) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        let first_bytes = surface_bytes(&first);
+        let deadline = renderer.next_frame().expect("blink deadline");
+        let now = std::time::Instant::now();
+        if deadline > now {
+            std::thread::sleep(deadline - now + Duration::from_millis(2));
+        }
+
+        let (damage, second) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_ne!(first_bytes, surface_bytes(&second));
+        assert!(renderer.next_frame().is_some());
+    }
+
+    #[test]
+    fn palette_and_size_changes_force_full_redraw() {
+        let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lA");
+        let width = u32::from(cell.0) * 4 + 2;
+        let height = u32::from(cell.1) * 2 + 2;
+        let origin = (1, 1);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.colors[257] = Some(0x10_20_30);
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(pixel_at(&image, 0, 0), 0x10_20_30);
+
+        term.resize(WindowSize {
+            num_cols: 3,
+            num_lines: 2,
+            cell_width: cell.0,
+            cell_height: cell.1,
+        });
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        let (damage, _) = draw_frame(&mut renderer, &term, width + 1, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+    }
+
+    #[test]
+    fn full_and_incremental_frames_match_pixels() {
+        let (mut incremental, mut incremental_term, cell) =
+            setup(5, 2, 1.0, b"\x1b[?12l\x1b[?25lABC");
+        let (mut full, full_term, _) = setup(5, 2, 1.0, b"\x1b[?12l\x1b[?25lXYZ");
+        let width = u32::from(cell.0) * 5 + 4;
+        let height = u32::from(cell.1) * 2 + 6;
+        let origin = (2, 3);
+
+        let (damage, _) = draw_frame(
+            &mut incremental,
+            &incremental_term,
+            width,
+            height,
+            origin,
+            false,
+            "",
+        );
+        assert_eq!(damage, vec![0..height]);
+
+        incremental_term.feed(b"\x1b[1;1HXYZ");
+        let (damage, incremental_image) = draw_frame(
+            &mut incremental,
+            &incremental_term,
+            width,
+            height,
+            origin,
+            false,
+            "",
+        );
+        let row_height = u32::from(cell.1);
+        assert_eq!(damage, vec![origin.1..origin.1 + row_height]);
+
+        let (_, full_image) = draw_frame(&mut full, &full_term, width, height, origin, false, "");
+        assert_eq!(
+            surface_bytes(&incremental_image),
+            surface_bytes(&full_image)
+        );
+    }
+
+    #[test]
+    fn cursor_osc_color_change_and_reset_repaint() {
+        let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l");
+        renderer.configure(CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        });
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let ch = usize::from(cell.1);
+        let default_cursor = palette::resolve(Color::Cursor, &term.colors);
+
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(pixel_at(&image, 0, ch / 2), default_cursor);
+
+        term.feed(b"\x1b]12;#ff0080\x07");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(pixel_at(&image, 0, ch / 2), 0xff_0080);
+
+        term.feed(b"\x1b]112\x07");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(
+            pixel_at(&image, 0, ch / 2),
+            palette::resolve(Color::Cursor, &term.colors)
+        );
+    }
+
+    #[test]
+    fn graphics_appearance_and_disappearance_force_full_redraw() {
+        let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25l");
+        let width = u32::from(cell.0) * 4;
+        let height = u32::from(cell.1) * 2;
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(damage.is_empty());
+
+        term.feed(b"\x1b_Ga=T,f=24,i=42,s=1,v=1,C=1;/wAA\x1b\\");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
+
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(
+            pixel_at(&image, 0, 0),
+            palette::resolve(Color::Background, &term.colors)
+        );
+
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(damage.is_empty());
+    }
+}

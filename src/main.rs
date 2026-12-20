@@ -10,6 +10,7 @@ pub mod mouse;
 pub mod palette;
 pub mod parser;
 pub mod paste;
+pub mod render;
 pub mod session;
 pub mod terminal;
 
