@@ -12,6 +12,7 @@ use crate::parser::{Event, Parser};
 const NORMAL_HISTORY: usize = 5000;
 const ALTERNATE_HISTORY: usize = 0;
 const PLACEHOLDER: char = '\u{10eeee}';
+const WIDE_BATCH: usize = 64;
 
 type PasteHandler<'a> = dyn FnMut(Option<&[u8]>, bool, &mut Vec<u8>) + 'a;
 
@@ -327,6 +328,7 @@ impl Terminal {
     fn handle_event(&mut self, event: Event<'_>, handler: &mut PasteHandler<'_>) {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
+            Event::Text(text) => self.print_text(text),
             Event::Print(ch) => self.print_char(ch),
             Event::Control(byte) => self.control(byte),
             Event::Escape {
@@ -697,6 +699,66 @@ impl Terminal {
             }
         }
         self.clear_selection();
+    }
+
+    fn wide_batch_capacity(&self) -> usize {
+        if self.insert || self.single_shift.is_some() {
+            return 0;
+        }
+        let screen = self.screen();
+        if screen.cursor.wrap {
+            return 0;
+        }
+        (screen.grid.cols.saturating_sub(screen.cursor.x) / 2).min(WIDE_BATCH)
+    }
+
+    fn print_text(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        let mut batch = ['\0'; WIDE_BATCH];
+        while let Some(&ch) = chars.peek() {
+            if wide_two(ch as u32) {
+                let limit = self.wide_batch_capacity();
+                if limit > 0 {
+                    let mut len = 0;
+                    while len < limit {
+                        let Some(next) = chars.next_if(|&ch| wide_two(ch as u32)) else {
+                            break;
+                        };
+                        batch[len] = next;
+                        len += 1;
+                    }
+                    self.write_wide_run(&batch[..len]);
+                    continue;
+                }
+            }
+            let Some(ch) = chars.next() else {
+                break;
+            };
+            self.print_char(ch);
+        }
+    }
+
+    fn write_wide_run(&mut self, chars: &[char]) {
+        if chars.is_empty() {
+            return;
+        }
+        let (cols, x, y, style) = {
+            let screen = self.screen();
+            (
+                screen.grid.cols,
+                screen.cursor.x,
+                screen.cursor.y,
+                screen.cursor.style,
+            )
+        };
+        self.screen_mut().grid.write_wide(y, x, chars, style);
+        self.clear_selection();
+        let wrap = self.wrap;
+        let cursor = &mut self.screen_mut().cursor;
+        cursor.x = x + chars.len() * 2;
+        cursor.wrap = cursor.x == cols && wrap;
+        cursor.x = cursor.x.min(cols - 1);
+        self.last_printed = chars.last().copied();
     }
 
     fn write_scalar(&mut self, ch: char, width: u8) {
@@ -1591,10 +1653,33 @@ fn cell_width(ch: char) -> u8 {
     if cp < 0x80 || ch == PLACEHOLDER || cp == 0xad {
         return 1;
     }
+    if wide_two(cp) {
+        return 2;
+    }
     match ch.width() {
         Some(width) => width.min(2) as u8,
         None => 0,
     }
+}
+
+/// Common width-2 characters (CJK, kana, Hangul, fullwidth/CJK punctuation).
+///
+/// These ranges match `unicode_width::UnicodeWidthChar::width() == Some(2)`
+/// for the pinned unicode-width version; the exhaustive test below guards it.
+#[inline]
+fn wide_two(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3000..=0x3002
+            | 0x3008..=0x3011
+            | 0x3014..=0x301B
+            | 0x3041..=0x3096
+            | 0x30A1..=0x30FA
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xFF01..=0xFF60
+    )
 }
 
 fn caret_mode(shape: CursorShape, blink: bool) -> u8 {
@@ -2684,5 +2769,139 @@ mod tests {
         assert_eq!(line(&fixed, 0), "abcde");
         assert!(fixed.row(0).wrapped);
         assert_eq!(line(&fixed, 1), "fgh");
+    }
+
+    #[test]
+    fn cell_width_matches_unicode_width_for_all_scalars() {
+        for cp in 0..=0x10FFFFu32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let expected = if cp < 0x80 || ch == PLACEHOLDER || cp == 0xad {
+                1
+            } else {
+                match ch.width() {
+                    Some(width) => width.min(2) as u8,
+                    None => 0,
+                }
+            };
+            let actual = cell_width(ch);
+            if actual != expected {
+                panic!("U+{cp:04X}: cell_width={actual}, expected={expected}");
+            }
+        }
+        for ch in [
+            '你', '好', '，', '。', '「', '」', '【', '】', '！', '？', 'Ａ', 'あ', 'ア', '한',
+        ] {
+            assert_eq!(cell_width(ch), 2, "U+{:04X}", ch as u32);
+            assert!(wide_two(ch as u32), "U+{:04X}", ch as u32);
+        }
+    }
+
+    fn assert_same_terminal(a: &mut Terminal, b: &mut Terminal, rows: usize) {
+        assert_eq!(a.mode, b.mode);
+        assert_eq!(a.cursor(), b.cursor());
+        assert_eq!(a.cursor_shape, b.cursor_shape);
+        assert_eq!(a.cursor_blink, b.cursor_blink);
+        assert_eq!(a.reverse, b.reverse);
+        assert_eq!(a.title, b.title);
+        assert_eq!(a.colors, b.colors);
+        assert_eq!(a.accent, b.accent);
+        assert_eq!(a.keyboard_flags(), b.keyboard_flags());
+        assert_eq!(a.modify_other_keys, b.modify_other_keys);
+        assert_eq!(a.paste_events, b.paste_events);
+        assert_eq!(a.view(), b.view());
+        assert_eq!(a.screen().grid.history_len(), b.screen().grid.history_len());
+        for y in 0..rows {
+            assert_eq!(a.row(y), b.row(y), "visible row {y}");
+        }
+        a.scroll(i32::MAX);
+        b.scroll(i32::MAX);
+        assert_eq!(a.view(), b.view());
+        for y in 0..rows {
+            assert_eq!(a.row(y), b.row(y), "top row {y}");
+        }
+        a.scroll(i32::MIN);
+        b.scroll(i32::MIN);
+        assert_eq!(a.view(), b.view());
+        assert_eq!(a.take_replies(), b.take_replies());
+    }
+
+    #[test]
+    fn text_batch_matches_byte_feed_across_modes() {
+        const LONG: &str = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸，。！？「」【】\
+            一二三四五六七八九十甲乙丙丁戊己庚辛壬癸，。！？「」【】\
+            一二三四五六七八九十甲乙丙丁戊己庚辛壬癸，。！？「」【】\
+            一二三四五六七八九十甲乙丙丁戊己庚辛壬癸，。！？「」【】";
+        let samples = [
+            "你好，世界。",
+            "中文标点：！？「」【】〔〕《》〈〉",
+            "abcdef中文123",
+            "a中b文c，d。e",
+            "😀👨‍👩‍👧‍👦👍🏽🇺🇸",
+            "e\u{301}\u{302}界\u{3099}\u{915}\u{93e}",
+            "\u{10eeee}\u{305}\u{10eeee}",
+            LONG,
+        ];
+        let prefixes = [
+            "",
+            "\x1b[?7l",
+            "\x1b[4h",
+            "\x1b(0",
+            "\x1bN",
+            "\x1b[2;3r\x1b[?6h",
+            "\x1b[1;4H",
+            "\x1b[1;5H",
+            "中\x1b[1;2H",
+            "中\x1b[1;2H\x1b[?7l",
+        ];
+        let tail = "\x1b[2b\x1b[6n";
+        for prefix in prefixes {
+            for sample in samples {
+                let mut whole = terminal(5, 3);
+                let mut split = terminal(5, 3);
+                whole.feed(prefix.as_bytes());
+                split.feed(prefix.as_bytes());
+                whole.feed(sample.as_bytes());
+                for byte in sample.as_bytes() {
+                    split.feed(std::slice::from_ref(byte));
+                }
+                whole.feed(tail.as_bytes());
+                for byte in tail.as_bytes() {
+                    split.feed(std::slice::from_ref(byte));
+                }
+                assert_same_terminal(&mut whole, &mut split, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_and_byte_feed_match_through_resize_and_history() {
+        let stream = concat!(
+            "主屏一行\r\n主屏二行，标点。\r\n主屏三行\r\n",
+            "主屏四行\r\n主屏五行😀\r\n主屏六行「结束」\r\n",
+            "\x1b[?1049h\x1b[2J\x1b[H",
+            "\x1b[31m你好，世界。\x1b[0m",
+            "abc中文标点：！？「」【】",
+            "\r\n😀👨‍👩‍👧‍👦👍🏽🇺🇸",
+            "e\u{301}\u{302}界\u{3099}\x1b[?7lABC中文",
+            "\x1b[?7h\x1b[4h插入\x1b[4l",
+            "\x1b[2;3H\x1b[1;32m重叠中\x1b[0m\x1b[2K\x1b[2J",
+            "\x1b[2;4r\x1b[2;1H\n\n\n",
+            "\x1b[r\x1b[?1049l",
+            "主屏尾部，中文😀\x1b[6n\x1b[?2004$p",
+        );
+        let mut whole = terminal(16, 4);
+        let mut split = terminal(16, 4);
+        whole.feed(stream.as_bytes());
+        for byte in stream.as_bytes() {
+            split.feed(std::slice::from_ref(byte));
+        }
+        assert_same_terminal(&mut whole, &mut split, 4);
+        for (cols, rows) in [(11, 4), (7, 3), (18, 5), (9, 2), (16, 4)] {
+            whole.resize(window(cols, rows));
+            split.resize(window(cols, rows));
+            assert_same_terminal(&mut whole, &mut split, usize::from(rows));
+        }
     }
 }

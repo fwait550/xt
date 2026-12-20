@@ -14,11 +14,13 @@ const OSC_LIMIT: usize = 8192;
 const APC_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_LIMIT: usize = 32;
 const BUFFER_RETAIN_LIMIT: usize = 64 * 1024;
+const TEXT_LIMIT: usize = 4 * 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
     Print(char),
     Ascii(&'a [u8]),
+    Text(&'a str),
     Control(u8),
     Escape { intermediate: u8, final_byte: u8 },
     Csi { params: &'a [u8], final_byte: u8 },
@@ -243,24 +245,23 @@ impl Parser {
                 State::Ground => {
                     if b < 0x80 {
                         let rest = &bytes[i..];
-                        let len = rest
-                            .iter()
-                            .position(|&c| !(0x20..=0x7e).contains(&c))
-                            .unwrap_or(rest.len());
+                        let len = ascii_run(rest);
                         emit(Event::Ascii(&rest[..len]));
                         i += len;
                     } else if self.have == 0 {
-                        match utf8_len(b) {
-                            Some(need) => {
-                                self.utf8[0] = b;
-                                self.have = 1;
-                                self.need = need;
-                                i += 1;
+                        if let Some(text) = text_run(&bytes[i..]) {
+                            emit(Event::Text(text));
+                            i += text.len();
+                        } else {
+                            match utf8_len(b) {
+                                Some(need) => {
+                                    self.utf8[0] = b;
+                                    self.have = 1;
+                                    self.need = need;
+                                }
+                                None => emit(Event::Print('\u{fffd}')),
                             }
-                            None => {
-                                emit(Event::Print('\u{fffd}'));
-                                i += 1;
-                            }
+                            i += 1;
                         }
                     } else {
                         // The loop entry check guarantees a continuation byte.
@@ -388,6 +389,66 @@ fn utf8_len(first: u8) -> Option<u8> {
     }
 }
 
+fn is_printable(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+fn printable_word(word: u64) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const SPACE: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+
+    // High-bit bytes are always rejected. Subtraction can borrow into higher
+    // lanes for a byte below 0x20, but that byte still sets its own flag, so
+    // spurious flags elsewhere cannot hide a violation. Adding one flags 0x7f;
+    // a carry into the next lane only happens for 0xff, already rejected above.
+    let high = word & HIGH;
+    let below_space = word.wrapping_sub(SPACE) & !word & HIGH;
+    let above_tilde = word.wrapping_add(ONE) & HIGH;
+    high | below_space | above_tilde == 0
+}
+
+fn ascii_run(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut i = 0;
+    for &chunk in chunks {
+        if !printable_word(u64::from_le_bytes(chunk)) {
+            let rest = &bytes[i..];
+            return i + rest
+                .iter()
+                .position(|&b| !is_printable(b))
+                .unwrap_or(rest.len());
+        }
+        i += 8;
+    }
+    i + tail
+        .iter()
+        .position(|&b| !is_printable(b))
+        .unwrap_or(tail.len())
+}
+
+fn text_run(bytes: &[u8]) -> Option<&str> {
+    let first = *bytes.first()?;
+    utf8_len(first)?;
+    let window = &bytes[..bytes.len().min(TEXT_LIMIT)];
+    let end = window
+        .iter()
+        .position(|byte| byte.is_ascii())
+        .unwrap_or(window.len());
+    let candidate = &window[..end];
+    match std::str::from_utf8(candidate) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            let valid = error.valid_up_to();
+            if valid == 0 {
+                None
+            } else {
+                std::str::from_utf8(&candidate[..valid]).ok()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +470,9 @@ mod tests {
             Event::Print(c) => events.push(OwnedEvent::Print(c)),
             Event::Ascii(bytes) => {
                 events.extend(bytes.iter().map(|&byte| OwnedEvent::Print(byte as char)));
+            }
+            Event::Text(text) => {
+                events.extend(text.chars().map(OwnedEvent::Print));
             }
             Event::Control(byte) => events.push(OwnedEvent::Control(byte)),
             Event::Escape {
@@ -447,7 +511,11 @@ mod tests {
     fn every_byte_matches_whole_and_every_split() {
         let mut stream = Vec::new();
         stream.extend_from_slice(b"plain ASCII\x07\x00\x7f\x01");
+        stream.extend_from_slice(
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!~\x1f\x7f\x80",
+        );
         stream.extend_from_slice("中文测试🙂".as_bytes());
+        stream.extend_from_slice("中🙂".repeat(40).as_bytes());
         stream.extend_from_slice(b"\x1b7\x1b(B\x1b #8");
         stream.extend_from_slice(b"\x1b[38:2::10:\x0720;30m");
         stream.extend_from_slice(b"\x1b]0;");
@@ -807,7 +875,7 @@ mod tests {
                     0 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"a b~")),
                     1 => assert!(matches!(event, Event::Control(7))),
                     2 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"cd")),
-                    3 => assert!(matches!(event, Event::Print('中'))),
+                    3 => assert!(matches!(event, Event::Text(text) if text == "中")),
                     4 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"!ef")),
                     5 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"gh")),
                     6 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"ij")),
@@ -1016,5 +1084,183 @@ mod tests {
                 final_byte: b'n',
             }]
         );
+    }
+
+    #[test]
+    fn ascii_swar_covers_boundaries_and_short_runs() {
+        for byte in 0u8..=0xff {
+            for lane in 0..8 {
+                let mut word = [b' '; 8];
+                word[lane] = byte;
+                let expected = (0x20..=0x7e).contains(&byte);
+                assert_eq!(
+                    printable_word(u64::from_le_bytes(word)),
+                    expected,
+                    "byte {byte:#x} at lane {lane}"
+                );
+            }
+        }
+        for bad in [0x00, 0x1f, 0x7f, 0x80, 0x81, 0xff] {
+            for pos in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 63] {
+                let mut data = vec![b'A'; 64];
+                data[pos] = bad;
+                assert_eq!(ascii_run(&data), pos, "bad {bad:#x} at {pos}");
+            }
+            assert!(!printable_word(u64::from_le_bytes([bad; 8])));
+        }
+        for byte in [0x20, 0x7e] {
+            let data = vec![byte; 20];
+            assert_eq!(ascii_run(&data), 20);
+            assert!(printable_word(u64::from_le_bytes([byte; 8])));
+        }
+        assert_eq!(ascii_run(b"abc\x1bdef"), 3);
+        assert_eq!(ascii_run(b"abcdefgh\x7f"), 8);
+        assert_eq!(ascii_run(b"abcdefghij\x80"), 10);
+
+        let input = b"0123456789abcdefghijklmnopqrstuvwxyz\x7f!";
+        let mut parser = Parser::default();
+        let mut step = 0;
+        parser.advance(input, |event| {
+            match step {
+                0 => assert!(matches!(
+                    event,
+                    Event::Ascii(bytes)
+                        if bytes == b"0123456789abcdefghijklmnopqrstuvwxyz"
+                )),
+                1 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"!")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 2);
+    }
+
+    #[test]
+    fn text_batches_utf8_and_print_is_fallback() {
+        let mut step = 0;
+        Parser::default().advance("ab中文🙂cd".as_bytes(), |event| {
+            match step {
+                0 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"ab")),
+                1 => assert!(matches!(event, Event::Text(text) if text == "中文🙂")),
+                2 => assert!(matches!(event, Event::Ascii(bytes) if bytes == b"cd")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 3);
+
+        let mut step = 0;
+        Parser::default().advance("中文\x07🙂\x7f文".as_bytes(), |event| {
+            match step {
+                0 => assert!(matches!(event, Event::Text(text) if text == "中文")),
+                1 => assert!(matches!(event, Event::Control(7))),
+                2 => assert!(matches!(event, Event::Text(text) if text == "🙂")),
+                3 => assert!(matches!(event, Event::Text(text) if text == "文")),
+                _ => panic!("unexpected event {event:?}"),
+            }
+            step += 1;
+        });
+        assert_eq!(step, 4);
+
+        let mut parser = Parser::default();
+        parser.advance(b"\xe4\xb8", |event| panic!("unexpected event {event:?}"));
+        let mut seen = 0;
+        parser.advance(b"\xad", |event| {
+            assert!(matches!(event, Event::Print('中')));
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+
+        let mut seen = 0;
+        Parser::default().advance(b"\xff", |event| {
+            assert!(matches!(event, Event::Print('\u{fffd}')));
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn text_limit_preserves_chunks_and_character_boundaries() {
+        let text = "中🙂".repeat(120);
+        let mut parser = Parser::default();
+        let mut rebuilt = String::new();
+        let mut events = 0;
+        parser.advance(text.as_bytes(), |event| {
+            let Event::Text(part) = event else {
+                panic!("unexpected event {event:?}");
+            };
+            assert!(part.len() <= TEXT_LIMIT);
+            rebuilt.push_str(part);
+            events += 1;
+        });
+        assert_eq!(rebuilt, text);
+        assert!(events > 1);
+
+        let whole = feed(&mut Parser::default(), text.as_bytes());
+        assert_eq!(whole.len(), text.chars().count());
+        let mut parser = Parser::default();
+        let mut bytewise = Vec::new();
+        for byte in text.as_bytes() {
+            bytewise.extend(feed(&mut parser, std::slice::from_ref(byte)));
+        }
+        assert_eq!(whole, bytewise);
+    }
+
+    #[test]
+    fn large_invalid_utf8_is_linear_and_preserves_fallback() {
+        let input = vec![0xff_u8; 200_000];
+        let mut parser = Parser::default();
+        let mut errors = 0usize;
+        parser.advance(&input, |event| {
+            assert!(matches!(event, Event::Print('\u{fffd}')));
+            errors += 1;
+        });
+        assert_eq!(errors, input.len());
+
+        let input = b"\xe4\xb8\xad\xff".repeat(50_000);
+        let mut parser = Parser::default();
+        let mut texts = 0usize;
+        let mut errors = 0usize;
+        parser.advance(&input, |event| match event {
+            Event::Text(text) => {
+                assert_eq!(text, "中");
+                texts += 1;
+            }
+            Event::Print('\u{fffd}') => errors += 1,
+            other => panic!("unexpected event {other:?}"),
+        });
+        assert_eq!(texts, 50_000);
+        assert_eq!(errors, 50_000);
+
+        let mut input = "中".repeat(50_000).into_bytes();
+        input.push(0xff);
+        let mut parser = Parser::default();
+        let mut chars = 0usize;
+        let mut errors = 0usize;
+        parser.advance(&input, |event| match event {
+            Event::Text(text) => chars += text.chars().count(),
+            Event::Print('\u{fffd}') => errors += 1,
+            other => panic!("unexpected event {other:?}"),
+        });
+        assert_eq!(chars, 50_000);
+        assert_eq!(errors, 1);
+
+        let input = "中a".repeat(50_000);
+        let mut parser = Parser::default();
+        let mut texts = 0usize;
+        let mut asciis = 0usize;
+        parser.advance(input.as_bytes(), |event| match event {
+            Event::Text(text) => {
+                assert_eq!(text, "中");
+                texts += 1;
+            }
+            Event::Ascii(bytes) => {
+                assert_eq!(bytes, b"a");
+                asciis += 1;
+            }
+            other => panic!("unexpected event {other:?}"),
+        });
+        assert_eq!(texts, 50_000);
+        assert_eq!(asciis, 50_000);
     }
 }

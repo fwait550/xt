@@ -1033,6 +1033,50 @@ impl Grid {
         write_ascii_rich(row, cols, x, bytes, count, style);
     }
 
+    /// Write a run of two-column glyphs on live row `y` starting at column `x`.
+    ///
+    /// The caller guarantees the run fits in the row; overflowing glyphs are
+    /// ignored. Wide glyph halves cut at either edge are blanked with `style`.
+    pub fn write_wide(&mut self, y: usize, x: usize, chars: &[char], style: Style) {
+        assert!(y < self.rows, "row index out of bounds");
+        if x >= self.cols || chars.is_empty() {
+            return;
+        }
+        let cols = self.cols;
+        let count = chars.len().min((cols - x) / 2);
+        debug_assert_eq!(count, chars.len(), "write_wide must fit within one row");
+        if count == 0 {
+            return;
+        }
+        let end = x + count * 2;
+        let row = self.visible[y].row_mut_to(cols, end);
+        if x > 0 && row.cells[x].width == 0 {
+            row.cells[x - 1] = blank_cell(style);
+        }
+        if end < cols && row.cells[end].width == 0 {
+            row.cells[end] = blank_cell(style);
+        }
+        for (i, &ch) in chars[..count].iter().enumerate() {
+            let col = x + i * 2;
+            {
+                let lead = &mut row.cells[col];
+                lead.ch = ch;
+                lead.extra.clear();
+                lead.width = 2;
+                lead.style = style;
+                lead.explicit_space = ch == ' ';
+            }
+            {
+                let spacer = &mut row.cells[col + 1];
+                spacer.ch = ' ';
+                spacer.extra.clear();
+                spacer.width = 0;
+                spacer.style = style;
+                spacer.explicit_space = false;
+            }
+        }
+    }
+
     /// Resize the grid, returning the clamped cursor position `(x, y)`.
     ///
     /// On the main screen a width change reflows logical lines according to
@@ -2685,8 +2729,7 @@ mod tests {
     fn cleared_rich_rows_return_to_deferred_ascii_and_reuse_buffers() {
         let colored = colored();
         let mut g = Grid::new(8, 2, 8);
-        g.put(0, 0, '界', 2, colored);
-        g.put(0, 2, '中', 2, colored);
+        g.write_wide(0, 0, &['界', '中'], colored);
         g.put(1, 0, 'X', 1, colored);
         g.scroll(0, 2, 2, Style::default());
         assert_eq!(g.history_len(), 2);
@@ -2789,7 +2832,9 @@ mod tests {
         check_invalidates(&mut a, 0, &mut |g| {
             g.write_ascii(0, 1, b"ab", Style::default())
         });
-        check_invalidates(&mut a, 0, &mut |g| g.put(0, 0, '界', 2, Style::default()));
+        check_invalidates(&mut a, 0, &mut |g| {
+            g.write_wide(0, 0, &['界'], Style::default())
+        });
         check_invalidates(&mut a, 0, &mut |g| g.erase(0, 0, 1, Style::default()));
         check_invalidates(&mut a, 0, &mut |g| g.insert(0, 0, 1, Style::default()));
         check_invalidates(&mut a, 0, &mut |g| g.delete(0, 0, 1, Style::default()));
@@ -2835,6 +2880,53 @@ mod tests {
             let new = r.row_stamp(y).unwrap();
             assert!(!old2.contains(&new));
         }
+    }
+
+    #[test]
+    fn write_wide_batches_match_individual_puts() {
+        let colored = colored();
+        let mut batch = Grid::new(8, 2, 0);
+        let mut single = Grid::new(8, 2, 0);
+        for g in [&mut batch, &mut single] {
+            g.put(0, 0, '甲', 2, Style::default());
+            g.put(0, 2, '乙', 2, Style::default());
+            g.put(0, 4, '丙', 2, Style::default());
+            g.put(0, 6, '丁', 2, Style::default());
+            g.live_mut(0).cells[2].extra.push('\u{301}');
+            g.live_mut(0).cells[4].extra.push('\u{302}');
+            g.write_ascii(1, 0, b"abcdef", Style::default());
+        }
+        let chars = ['界', '中', '文'];
+        batch.write_wide(0, 1, &chars, colored);
+        for (i, &ch) in chars.iter().enumerate() {
+            single.put(0, 1 + i * 2, ch, 2, colored);
+        }
+        assert_eq!(batch.live(0), single.live(0));
+        assert_eq!(batch.live(0).cells[0].ch, ' ');
+        assert_eq!(batch.live(0).cells[0].style, colored);
+        assert_eq!(batch.live(0).cells[0].width, 1);
+        assert_eq!(batch.live(0).cells[1].ch, '界');
+        assert_eq!(batch.live(0).cells[1].style, colored);
+        assert!(batch.live(0).cells[1].extra.is_empty());
+        assert_eq!(batch.live(0).cells[2].width, 0);
+        assert_eq!(batch.live(0).cells[7].width, 1);
+        assert_eq!(batch.live(0).cells[7].style, colored);
+
+        assert!(matches!(batch.visible[1], LiveRow::Ascii { .. }));
+        let chars = ['戊', '己'];
+        batch.write_wide(1, 1, &chars, colored);
+        for (i, &ch) in chars.iter().enumerate() {
+            single.put(1, 1 + i * 2, ch, 2, colored);
+        }
+        assert_eq!(batch.live(1), single.live(1));
+        assert!(matches!(batch.visible[1], LiveRow::Rich { .. }));
+        assert_eq!(batch.live(1).cells[0].ch, 'a');
+        assert_eq!(batch.live(1).cells[1].ch, '戊');
+        assert_eq!(batch.live(1).cells[1].width, 2);
+        assert_eq!(batch.live(1).cells[2].width, 0);
+        assert_eq!(batch.live(1).cells[3].ch, '己');
+        assert_eq!(batch.live(1).cells[4].width, 0);
+        assert_eq!(batch.live(1).cells[5].ch, 'f');
     }
 
     #[test]
@@ -2929,9 +3021,7 @@ mod tests {
     fn dirty_end_wide_truncation_resize_and_complex_edits() {
         let colored = colored();
         let mut g = Grid::new(6, 2, 4);
-        g.put(0, 0, '界', 2, colored);
-        g.put(0, 2, '中', 2, colored);
-        g.put(0, 4, '文', 2, colored);
+        g.write_wide(0, 0, &['界', '中', '文'], colored);
         match &g.visible[0] {
             LiveRow::Rich { dirty_end, .. } => assert_eq!(*dirty_end, 6),
             _ => unreachable!(),
@@ -2960,7 +3050,7 @@ mod tests {
 
         // History restored via resize gets the full-width fallback bound.
         let mut g = Grid::new(8, 1, 4);
-        g.put(0, 1, '界', 2, colored);
+        g.write_wide(0, 1, &['界'], colored);
         g.scroll(0, 1, 1, Style::default());
         assert_eq!(g.history_len(), 1);
         let ((_, _), _) = g.resize_fixed(8, 2, (0, 0));
@@ -3013,8 +3103,7 @@ mod tests {
 
         // Reflowed rich rows also carry the full-width fallback bound.
         let mut g = Grid::new(4, 2, 4);
-        g.put(0, 0, '界', 2, colored);
-        g.put(0, 2, '中', 2, colored);
+        g.write_wide(0, 0, &['界', '中'], colored);
         g.mark_wrapped(0);
         let _ = g.resize(3, 2, (0, 0));
         match &g.visible[0] {
