@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::cli::Options;
-use crate::input::{BRACKETED_PASTE_MARKER_BYTES, MAX_PASTE_BYTES};
+use crate::input::{BRACKETED_PASTE_MARKER_BYTES, MAX_DEFERRED_INPUT_BYTES, MAX_PASTE_BYTES};
 use crate::model::WindowSize;
 
 const TERMINAL_ENV_TO_CLEAR: [&str; 12] = [
@@ -29,8 +29,10 @@ const TERMINAL_ENV_TO_CLEAR: [&str; 12] = [
     "COLUMNS",
     "LINES",
 ];
-/// Maximum queued PTY bytes, allowing one maximum bracketed paste and its markers.
-const MAX_WRITE_QUEUE_BYTES: usize = MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES;
+/// Maximum queued PTY bytes, allowing one maximum bracketed paste and its
+/// markers plus deferred keyboard input.
+const MAX_WRITE_QUEUE_BYTES: usize =
+    MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES + MAX_DEFERRED_INPUT_BYTES;
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 
 /// Events emitted by a running session.
@@ -870,6 +872,18 @@ mod tests {
         assert!(reserve_write(&pending, MAX_WRITE_QUEUE_BYTES - 5));
         assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
         assert!(!reserve_write(&pending, MAX_WRITE_QUEUE_BYTES + 1));
+        assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn queue_limit_covers_paste_plus_deferred_keyboard_input() {
+        let pending = AtomicUsize::new(0);
+        assert!(reserve_write(
+            &pending,
+            MAX_PASTE_BYTES + BRACKETED_PASTE_MARKER_BYTES
+        ));
+        assert!(reserve_write(&pending, MAX_DEFERRED_INPUT_BYTES));
+        assert!(!reserve_write(&pending, 1));
         assert_eq!(pending.load(Ordering::Acquire), MAX_WRITE_QUEUE_BYTES);
     }
 

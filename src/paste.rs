@@ -14,9 +14,13 @@ use base64::engine::general_purpose::STANDARD;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
+use smithay_clipboard::Clipboard;
 use wl_clipboard_rs::paste::{
     ClipboardType, Error as ClipboardError, MimeType, Seat, get_contents, get_mime_types_ordered,
 };
+
+mod worker;
+pub(crate) use worker::{ClipboardWorker, WorkerResult};
 
 const PREFIX: &[u8] = b"\x1b]5522;type=read:status=";
 const ST: &[u8] = b"\x1b\\";
@@ -34,7 +38,13 @@ const MAX_DATA_BYTES: usize = 8 * 1024 * 1024;
 const DATA_CHUNK: usize = 4095;
 const BATCH_TARGET: usize = 32 * 1024;
 const GRANT_TTL: Duration = Duration::from_secs(5);
-const READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// Monotonic capture/read deadline for OSC 5522 snapshot acquisition.
+pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_millis(500);
+/// UI deadline for accepting the worker result; slightly after the read
+/// deadline so a partially captured (e.g. text-only) snapshot can still win.
+pub(crate) const CAPTURE_UI_TIMEOUT: Duration = Duration::from_millis(750);
+/// Monotonic deadline for the plain-text clipboard fallback request.
+pub(crate) const PLAIN_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Keep the exact spelling advertised by the source, in preference order.
 const TEXT_TYPES: [&str; 8] = [
@@ -51,7 +61,7 @@ const TEXT_TYPES: [&str; 8] = [
 type Mask = u8;
 
 #[derive(Default)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     primary: bool,
     data: [Option<Vec<u8>>; TYPES.len()],
 }
@@ -286,27 +296,14 @@ pub struct Paste {
 }
 
 impl Paste {
-    /// Snapshot the selection for one explicit paste gesture and return the
-    /// unsolicited OSC 5522 list response with its single-use password.
-    ///
-    /// `png_only` is used by the default Ctrl+V shortcut: it reads only the
-    /// PNG format and returns `None` when no PNG is available, without reading
-    /// text or calling `fallback`.
-    pub fn begin(
-        &mut self,
-        primary: bool,
-        png_only: bool,
-        fallback: impl FnOnce() -> std::io::Result<String>,
-    ) -> Option<Vec<u8>> {
-        if self.reply.is_some() {
-            return None;
-        }
-        self.revoke();
-        let snapshot = capture(primary, png_only, fallback)?;
-        self.install(snapshot)
+    pub(crate) fn busy(&self) -> bool {
+        self.reply.is_some()
     }
 
-    fn install(&mut self, snapshot: Snapshot) -> Option<Vec<u8>> {
+    /// Install a capture produced by the background clipboard worker and
+    /// return the unsolicited OSC 5522 list response with its single-use
+    /// password. Authorization and install stay on the UI thread.
+    pub(crate) fn install(&mut self, snapshot: Snapshot) -> Option<Vec<u8>> {
         if self.reply.is_some() {
             return None;
         }
@@ -503,18 +500,33 @@ fn capture_order(png_only: bool) -> &'static [usize] {
     }
 }
 
+/// Capture an immutable selection snapshot on the clipboard worker thread.
+///
+/// The caller supplies an absolute monotonic deadline and an activity check.
+/// `None` means cancelled/expired or a PNG-only request with no PNG;
+/// non-PNG-only failures fall back to text when data-control is unavailable.
 fn capture(
+    clipboard: &Clipboard,
     primary: bool,
     png_only: bool,
-    fallback: impl FnOnce() -> std::io::Result<String>,
+    deadline: Instant,
+    active: impl Fn() -> bool,
 ) -> Option<Snapshot> {
-    let clipboard = if primary {
+    if !active() || Instant::now() >= deadline {
+        return None;
+    }
+    let clipboard_type = if primary {
         ClipboardType::Primary
     } else {
         ClipboardType::Regular
     };
-    let offered = match get_mime_types_ordered(clipboard, Seat::Unspecified) {
-        Ok(offered) => offered,
+    let offered = match get_mime_types_ordered(clipboard_type, Seat::Unspecified) {
+        Ok(offered) => {
+            if !active() || Instant::now() >= deadline {
+                return None;
+            }
+            offered
+        }
         Err(error) => {
             if png_only {
                 return None;
@@ -522,7 +534,15 @@ fn capture(
             let snapshot = match error {
                 ClipboardError::MissingProtocol { .. }
                 | ClipboardError::PrimarySelectionUnsupported => {
-                    fallback_snapshot(primary, fallback())
+                    let result = if primary {
+                        clipboard.load_primary()
+                    } else {
+                        clipboard.load()
+                    };
+                    if !active() || Instant::now() >= deadline {
+                        return None;
+                    }
+                    fallback_snapshot(primary, result)
                 }
                 _ => Snapshot::default(),
             };
@@ -531,7 +551,14 @@ fn capture(
             return Some(snapshot);
         }
     };
-    capture_offered(clipboard, primary, png_only, &offered)
+    capture_offered(
+        clipboard_type,
+        primary,
+        png_only,
+        &offered,
+        deadline,
+        &active,
+    )
 }
 
 fn fallback_snapshot(primary: bool, result: io::Result<String>) -> Snapshot {
@@ -548,23 +575,24 @@ fn fallback_snapshot(primary: bool, result: io::Result<String>) -> Snapshot {
     snapshot
 }
 
-fn capture_offered(
-    clipboard: ClipboardType,
+fn capture_offered<F: Fn() -> bool>(
+    clipboard_type: ClipboardType,
     primary: bool,
     png_only: bool,
     offered: &[String],
+    deadline: Instant,
+    active: &F,
 ) -> Option<Snapshot> {
     let has_png = offered.iter().any(|mime| mime == TYPES[PNG_INDEX]);
     if png_only && !has_png {
         return None;
     }
-    let deadline = Instant::now() + READ_TIMEOUT;
     let mut snapshot = Snapshot {
         primary,
         ..Snapshot::default()
     };
     for &index in capture_order(png_only) {
-        if Instant::now() >= deadline {
+        if !active() || Instant::now() >= deadline {
             break;
         }
         let spelling = if index == 0 {
@@ -578,10 +606,22 @@ fn capture_offered(
             }
             TYPES[index]
         };
-        let data = match get_contents(clipboard, Seat::Unspecified, MimeType::Specific(spelling)) {
-            Ok((pipe, _)) => read_limited(pipe, deadline, MAX_DATA_BYTES),
+        let data = match get_contents(
+            clipboard_type,
+            Seat::Unspecified,
+            MimeType::Specific(spelling),
+        ) {
+            Ok((pipe, _)) => {
+                if !active() {
+                    return None;
+                }
+                read_limited_if(pipe, deadline, MAX_DATA_BYTES, active)
+            }
             Err(_) => None,
         };
+        if !active() {
+            return None;
+        }
         match data {
             Some(data) if !data.is_empty() => snapshot.data[index] = Some(data),
             _ if png_only && index == PNG_INDEX => return None,
@@ -594,12 +634,25 @@ fn capture_offered(
     Some(snapshot)
 }
 
-fn read_limited<R: Read + AsFd>(mut reader: R, deadline: Instant, limit: usize) -> Option<Vec<u8>> {
+#[cfg(test)]
+fn read_limited<R: Read + AsFd>(reader: R, deadline: Instant, limit: usize) -> Option<Vec<u8>> {
+    read_limited_if(reader, deadline, limit, &|| true)
+}
+
+fn read_limited_if<R: Read + AsFd, F: Fn() -> bool>(
+    mut reader: R,
+    deadline: Instant,
+    limit: usize,
+    active: &F,
+) -> Option<Vec<u8>> {
     let flags = fcntl_getfl(&reader).ok()?;
     fcntl_setfl(&reader, flags | OFlags::NONBLOCK).ok()?;
     let mut data = Vec::with_capacity(limit.min(64 * 1024));
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        if !active() || Instant::now() >= deadline {
+            return None;
+        }
         match reader.read(&mut buffer) {
             Ok(0) => return Some(data),
             Ok(count) => {
@@ -611,7 +664,7 @@ fn read_limited<R: Read + AsFd>(mut reader: R, deadline: Instant, limit: usize) 
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let now = Instant::now();
-                if now >= deadline {
+                if now >= deadline || !active() {
                     return None;
                 }
                 let wait = (deadline - now).min(Duration::from_millis(50));
@@ -624,7 +677,11 @@ fn read_limited<R: Read + AsFd>(mut reader: R, deadline: Instant, limit: usize) 
                     PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL,
                 )];
                 match poll(&mut fds, Some(&timeout)) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if !active() {
+                            return None;
+                        }
+                    }
                     Err(Errno::INTR) => {}
                     Err(_) => return None,
                 }
@@ -1151,6 +1208,7 @@ mod tests {
 
         assert_eq!(MAX_DATA_BYTES, 8 * 1024 * 1024);
         assert_eq!(DATA_CHUNK, 4095);
+        assert!(CAPTURE_UI_TIMEOUT > CAPTURE_TIMEOUT);
 
         let (_writer, reader) = UnixStream::pair().unwrap();
         let start = Instant::now();

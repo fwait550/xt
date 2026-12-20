@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use pangocairo::cairo::ImageSurface;
 use pangocairo::pango::{self, FontDescription};
-use smithay_clipboard::Clipboard;
 use softbuffer::{Context, Rect, Surface};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
@@ -19,6 +18,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes};
 use crate::cli::Options;
 use crate::config::CursorConfig;
 use crate::model::WindowSize;
+use crate::paste::{ClipboardWorker, WorkerResult};
 use crate::render::Renderer;
 use crate::terminal::Terminal;
 
@@ -36,11 +36,10 @@ const DEFAULT_FONT_SIZE: i32 = 12;
 
 /// A terminal window with its renderer, softbuffer surface, and clipboard.
 pub struct View {
-    /// Drop order is significant: `clipboard` holds a raw Wayland display
-    /// pointer borrowed from the window/event loop, so it is declared first
-    /// and therefore dropped before `window` and the softbuffer surface (which
-    /// also keeps the window alive through cloned `Arc`s).
-    clipboard: Clipboard,
+    /// Background clipboard worker. It owns the smithay clipboard together
+    /// with a persistent owned display handle, and drops the clipboard before
+    /// that display handle when its thread exits.
+    clipboard: ClipboardWorker,
     pub window: Arc<Window>,
     pub size: WindowSize,
     pub origin: (u32, u32),
@@ -68,7 +67,11 @@ pub struct View {
 
 impl View {
     /// Create the terminal window and its rendering resources.
-    pub fn new(event_loop: &ActiveEventLoop, options: &Options) -> Result<Self, Error> {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        options: &Options,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, Error> {
         let (base_font, base_font_size) = parse_font(&options.font);
         let cols = options.cols.clamp(MIN_COLS, MAX_COLS);
         let rows = options.rows.clamp(MIN_ROWS, MAX_ROWS);
@@ -113,7 +116,8 @@ impl View {
         let context = Context::new(window.clone())?;
         let surface = Surface::new(&context, window.clone())?;
 
-        let display = match window.display_handle()?.as_raw() {
+        let display_handle = event_loop.owned_display_handle();
+        let display = match display_handle.display_handle()?.as_raw() {
             RawDisplayHandle::Wayland(handle) => handle.display.as_ptr(),
             _ => {
                 return Err(io::Error::new(
@@ -124,11 +128,17 @@ impl View {
             }
         };
         // SAFETY: `Clipboard::new` requires the `wl_display` pointer to remain
-        // valid for the lifetime of the clipboard. The display is owned by the
-        // winit event loop and kept alive by the window; `clipboard` is the
-        // first field of `View`, so it is dropped before `window` and the
-        // softbuffer surface (which holds additional `Arc<Window>` clones).
-        let clipboard = unsafe { Clipboard::new(display) };
+        // valid for the lifetime of the clipboard. `display_handle` is moved
+        // together with `clipboard` into the clipboard worker; the worker
+        // drops the clipboard before its owned display handle, so the display
+        // stays alive until the clipboard thread has exited.
+        let clipboard = unsafe { smithay_clipboard::Clipboard::new(display) };
+        let clipboard = ClipboardWorker::spawn(clipboard, display_handle, wake).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed to start clipboard worker: {err}"),
+            )
+        })?;
 
         Ok(Self {
             clipboard,
@@ -244,20 +254,32 @@ impl View {
 
     /// Store text on the Wayland clipboard or primary selection.
     pub fn copy(&self, text: String, primary: bool) {
-        if primary {
-            self.clipboard.store_primary(text);
-        } else {
-            self.clipboard.store(text);
+        if !self.clipboard.store(text, primary) {
+            eprintln!("xt: clipboard copy failed: clipboard worker queue is full or stopped");
         }
     }
 
-    /// Load text from the Wayland clipboard or primary selection.
-    pub fn paste(&self, primary: bool) -> io::Result<String> {
-        if primary {
-            self.clipboard.load_primary()
-        } else {
-            self.clipboard.load()
-        }
+    pub fn request_capture(
+        &self,
+        id: u64,
+        primary: bool,
+        png_only: bool,
+        deadline: Instant,
+    ) -> bool {
+        self.clipboard
+            .request_capture(id, primary, png_only, deadline)
+    }
+
+    pub fn request_text(&self, id: u64, primary: bool, deadline: Instant) -> bool {
+        self.clipboard.request_text(id, primary, deadline)
+    }
+
+    pub fn cancel_paste_worker(&self, id: u64) {
+        self.clipboard.cancel(id);
+    }
+
+    pub fn poll_worker(&self) -> Option<WorkerResult> {
+        self.clipboard.poll()
     }
 
     fn reset_presentation(&mut self) {

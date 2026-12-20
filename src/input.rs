@@ -9,6 +9,9 @@ use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, Physi
 const ESC: u8 = 0x1b;
 /// Maximum raw text size accepted for one explicit paste.
 pub(crate) const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded input deferred while an asynchronous paste request is pending.
+pub(crate) const MAX_DEFERRED_INPUT_ENTRIES: usize = 64;
+pub(crate) const MAX_DEFERRED_INPUT_BYTES: usize = 64 * 1024;
 /// Bracketed paste markers wrapped around encoded text.
 const BRACKETED_PASTE_OPEN: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
