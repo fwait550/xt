@@ -1,0 +1,110 @@
+# xt
+
+xt 是面向 Linux Wayland 的终端模拟器，使用 Rust stable 与 2024 edition，解析器、状态机、网格、历史、输入编码、Kitty graphics 与 OSC 5522 均为自研。`portable-pty` 负责系统 PTY，PangoCairo 与 softbuffer 负责绘制呈现，剪贴板通过 Wayland 协议读写。
+
+## 前提与运行
+
+需要 Linux Wayland 会话，目前只启用 Wayland 后端，Rust 工具链见 `rust-toolchain.toml`。构建需 `pkg-config`、C 编译器、PangoCairo/Cairo 开发包与 Wayland client 开发包，运行需 Wayland client 运行库、libxkbcommon 与可用字体。
+
+```sh
+cargo build --locked
+cargo run --locked
+cargo run --locked -- -W 100x30 -f "Monospace 12" -T demo
+cargo run --locked -- -c xt.ini -W 100x30 -H sh -c 'printf "hello\n"; sleep 1'
+```
+
+默认运行 `$SHELL`，为空时回退 `/bin/sh`。子进程设置 `TERM`（默认 `xterm-256color`）、`COLORTERM=truecolor`、`TERM_PROGRAM=xt`、`TERM_PROGRAM_VERSION` 并清除冲突终端标识，`-D/--working-directory DIR` 校验目录后作为工作目录。
+
+| 选项 | 说明 |
+| --- | --- |
+| `-W, --window-size-chars COLSxROWS` | 初始网格，默认 `90x28`，CLI 列 `1..=1024`、行 `1..=512` |
+| `-c, --config FILE` | 指定配置文件替代默认 `xt.ini` |
+| `-f, --font FONT`、`-T, --title TITLE` | 字体（默认 `Monospace 12`，覆盖配置）、标题（默认 `xt`） |
+| `-D, --working-directory DIR`、`-t, --term TERM` | 启动目录、`TERM`（默认 `xterm-256color`） |
+| `-H, --hold`、`-m, --maximized`、`-F, --fullscreen` | 保留窗口、最大化或全屏（`-m` 与 `-F` 同时给出时后出现的生效） |
+| `-h, --help`、`-v, --version` | 帮助与版本 |
+
+第一个非选项参数起视为命令，后续参数原样透传，即使以 `-` 开头。`-c` 只消费自身文件值，不需要额外分隔命令。也可用 `-e` 或 `--` 明确分隔，例如 `cargo run --locked -- sh -c 'echo hello'`、`cargo run --locked -- -c xt.ini sh -c 'echo hello'` 与 `cargo run --locked -- -e sh -c 'echo --help'`。
+
+## 配置与 xt.ini
+
+配置是 `key=value` 的 UTF-8 文本，最大 64 KiB，`#` 或 `;` 开头为注释，错误按 `文件:行号` 报告并以状态 2 退出。`-c FILE` 显式指定文件，不存在或无法读取即报错。未给 `-c` 时，绝对路径的 `XDG_CONFIG_HOME` 使用 `$XDG_CONFIG_HOME/xt/xt.ini`，否则使用 `$HOME/.config/xt/xt.ini`，默认文件不存在时静默用内置默认值。仓库 `xt.ini` 是完整注释示例。
+
+```sh
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/xt"
+cp -n xt.ini "${XDG_CONFIG_HOME:-$HOME/.config}/xt/xt.ini"
+cargo run --locked
+```
+
+`[main]` 支持 `font`（默认 `Monospace 12`）、`theme` 四选一（`catppuccin-mocha` 默认、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`）与 `accent`（Catppuccin 强调色名如 `blue` 或 `#RRGGBB`）。
+
+`[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=#RRGGBB`（默认 `#ffffff`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
+
+`[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先，只有 `paste` 保持默认时启用 Ctrl+V 的 PNG 优先行为。
+
+## 快捷键与鼠标
+
+- 默认快捷键同 `[key-bindings]`，可在配置中改写或关闭。
+- 左键拖动在移动到新格后建立选区，释放时复制文本到主选区，单击不拖动不复制。启用鼠标上报时按住 `Shift` 拖动可本地选择。
+- 中键粘贴主选区。滚轮在鼠标上报且未按 `Shift` 时上报，否则备用屏在 `ALTERNATE_SCROLL`（默认开启）下每格发三次上下方向键，普通屏滚动历史每格三行。鼠标上报支持 SGR 优先及 UTF-8/legacy，覆盖 `1000/1002/1003` 的点击、释放、拖动和滚轮，手势按下后改变 Shift 不改归属。
+- 复制快捷键写入普通剪贴板，显式粘贴从 Wayland 读取。括号粘贴 `?2004h` 使用 `ESC[200~`/`ESC[201~`，粘贴文本过滤 C0 与 DEL 并限 8 MiB。
+
+## 终端与渲染
+
+- 自研 VT 解析与网格支持 UTF-8、宽字符、组合字符、滚动区域、备用屏、制表位、DEC 线条字符、常用 ANSI 编辑/光标操作、查询回复（`CSI 6n`、DA1/DA2、DECRQM、DECRQSS）、尺寸重排和带样式滚动填充。
+- **压缩历史**普通屏最多 5000 行、备用屏无历史。纯 ASCII 默认样式行只存字节，富行只存已用前缀，视口只解码当前行。
+- **SGR** 支持粗体、暗显、斜体、下划线、闪烁、反显、隐藏、删除线及重置，16/256 色与 truecolor，`38/48/58/59`、`39/49`，空参数与 `0` 重置。`OSC 0/2` 设置标题，`4/104` 查询/设置/重置索引色，`10/11/12` 与 `110/111/112` 处理前/背景和光标色。
+- **增量绘制**按行比较内容、样式、选区、光标与闪烁快照，只复制并提交受损行，窗口层按 softbuffer buffer age 合并相邻帧行范围。窗口缩放、渲染器重建、字体/主题/颜色/反显/accent/原点变化会绘制完整画面，存在 Kitty 图片或光标拖尾活跃/刚结束时也会绘制完整画面。
+
+## 键盘协议
+
+- 传统路径支持 ANSI/SS3、应用光标/小键盘、`LINE_FEED_NEW_LINE`、括号粘贴、焦点事件与 IME 预编辑/提交。
+- **Kitty Keyboard** 每屏维护深度 8 的标志栈，支持 `CSI > flags u` 压栈、`CSI < n u` 弹栈、`CSI = flags;mode u` 设置/按位或/按位清除、`CSI ? u` 查询，重置清空。标志位 `1` 消除歧义、`2` 报告事件类型、`4` 报告替换键、`8` 报告所有键、`16` 关联文本，按协商标志编码，未要求转义的普通文本仍发送 UTF-8。
+- **modifyOtherKeys** `CSI > 4 ; N m`（N 为 0/1/2，单参数视为 1）配置，仅 N=2 在传统路径启用 `CSI 27 ; modifier ; code ~`，`CSI > 4 n` 重置 1，`CSI ? 4 m` 查询，软/硬重置恢复 1。
+
+## Kitty graphics
+
+支持 APC `ESC _ G <control>;<payload> ESC \`，普通屏和备用屏各有独立图像库，支持分片 `m=1`、OK/错误回复、`q=0/1/2` 静默。动作有 `a=t`/`T` 传输或传输显示、`a=p` 放置、`a=d` 删除、`a=f` 动画帧、`a=a` 动画控制、`a=c` 帧合成、`a=q` 查询。
+
+- **文件媒介**默认 `t=d` 直接 base64，另有 `t=f` 普通文件、`t=t` 临时文件、`t=s` `/dev/shm` 共享内存。文件经 `openat2`/`NOFOLLOW` 固定 inode，只接受普通文件以及受支持的文件系统类型（包含部分网络/FUSE 挂载），不承诺覆盖所有挂载类型，拒绝 magic link、目录和 procfs/sysfs 等内核文件系统。临时文件只在受信任目录清理，共享内存检查属主和链接数。支持 `o=z` zlib 压缩、PNG（不限 RGBA 输入，解码后展开为 8 位 RGBA/灰度带 alpha）及原始数组 32 位 RGBA、24 位 RGB、8/16 位索引色。
+- **动画与合成** `a=f` 新增或修补帧，`X=1` 控制替换合成，`z` 为延迟毫秒（默认 40）。`a=a` 控制停止/加载/运行（`s=1/2/3`）、循环（`v`）、当前帧（`c`）和延迟。`a=c` 支持帧间复制/合成，`C=1` 控制替换合成。计时器驱动播放，加载态停在末帧，零延迟循环不忙等，索引色图像不能作动画帧或参与合成。
+- **占位符与放置**支持绝对放置、相对父放置（`P`/`Q`、`H`/`V`）和 `U=1` 虚拟放置。`U+10EEEE` 配合 SGR 前景/下划线色与 297 个组合变音符编码图像/放置 ID 与行列，按单元格裁剪平铺，支持层次、裁剪、滚动、窗口尺寸变化和清屏生命周期。
+- 资源上限为每屏 4096 张图像、8192 个放置、每图 4096 帧，单次解码像素数据/传输各限 128 MiB，每屏图像库存配额 320 MiB（不是进程总占用）。
+
+## OSC 5522
+
+默认关闭，需启用 `CSI ? 5522 h`（`l` 关闭，`$p` 查询，重置清除）。启用后，聚焦窗口的显式粘贴（粘贴快捷键或中键）才为普通/主选区建立快照并发送一次性列表响应，包含 MIME 与随机 `pw=`。授权 5 秒内有效、仅能读取一次并绑定选区类型，失焦、再次粘贴、过期、关闭模式或重置会撤销。
+
+- 应用读取需发送 `type=read`、匹配 `pw=`、`name=`（base64 UTF-8 名称）及主选区时的 `loc=primary`，负载为 base64 MIME 列表（`.` 求列表）。一次授权读取后失效，错误/过期返回 `EPERM`，并发返回 `EBUSY`。支持 `text/plain`、`image/png`、`image/jpeg`、`image/webp`、`image/gif`，每种格式最多 8 MiB，分块 base64 返回直到 `DONE`。
+- 多格式及图片依赖 Wayland data-control，缺协议或主选区不支持时回退 `smithay-clipboard` 文本（仅 `text/plain`），PNG-only 不回退。`Ctrl+V` 的 PNG 优先仅在 `paste` 为默认绑定、`?5522` 已启用、窗口聚焦、严格 `Ctrl+V` 且剪贴板含 PNG 时生效，无 PNG 可读时退回普通按键路径。未启用 `?5522` 时显式粘贴只走文本路径。
+
+## 主要局限
+
+- 仅 Wayland 后端，OSC 8 超链接与 OSC 52 剪贴板读写未实现，OSC 52 按策略忽略。
+- SGR 下划线只区分开关和颜色，不区分双线/点线/波浪等样式。
+- 选区不冻结画面，新输出、滚动、备用屏切换或尺寸变化可能更新或清除选区。
+- winit 0.30 不暴露 CapsLock/NumLock 锁状态和基础键盘布局组，无法生成 Kitty 锁修饰位及基础布局替换键码，也不提供已消费修饰键状态，Shift 消耗采用近似判断。
+- Kitty graphics 仅支持 Kitty APC 协议，不含 Sixel/iTerm2，文件媒介受文件类型/路径/权限检查限制，远程 URL 不支持，索引色图像不参与动画/合成，未知或不支持的命令返回 Kitty 图形错误。
+- 存在 Kitty 图片或光标拖尾期间会绘制完整画面。
+
+## 测试与性能
+
+无显示环境运行单元测试和无显示 CLI 测试不需要 Wayland，命令为 `cargo test --locked`。三个 Wayland CLI 测试需隔离合成器，分别是 PTY 验收、光标查询回环和 Python3 协议回环，串行运行。
+
+```sh
+cargo test --locked --test cli -- --include-ignored --test-threads=1
+```
+
+PTY 吞吐基准用 `python3 scripts/bench-pty.py EXE [EXE...]` 在真实 PTY 比较一个或多个终端，先 `cargo build --locked --release` 后运行 `python3 scripts/bench-pty.py target/release/xt`，说明与结果见 [性能记录](PERFORMANCE.md)。
+
+## 更新依赖
+
+新增依赖用 `cargo add <crate>` 获取最新稳定版。在项目根目录执行以下命令更新已有依赖。
+
+```sh
+./scripts/update-deps.sh
+```
+
+脚本把 `cargo-upgrade` 安装到 `target/tools`，更新 `Cargo.toml` 中的直接依赖（包括跨主版本和固定版本），再用 `cargo update` 将间接依赖更新到约束允许的最新版本。最后用新的 `Cargo.lock` 运行测试和 Clippy。若新版 API 需要适配，脚本会在检查失败时停止，保留改动供修复。
+
+日常构建使用 `cargo build --locked`。将 `Cargo.lock` 与依赖声明一起纳入版本控制，确保构建可复现。项目托管到 GitHub 并启用 Dependabot 后，它会按 `daily` 计划检查 Cargo 更新并提出合并请求。
