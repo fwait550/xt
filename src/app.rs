@@ -69,6 +69,23 @@ fn wayland_configured() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// Claim the single UI user-event wake and notify only the winning caller.
+///
+/// Producers enqueue their work before calling this, and `drain_events`
+/// clears `pending` before `try_recv`; a producer racing with a drain either
+/// relies on the wake already queued or publishes exactly one new wake.
+fn request_wake(pending: &AtomicBool, notify: impl FnOnce()) {
+    if !pending.swap(true, Ordering::AcqRel) {
+        notify();
+    }
+}
+
+fn wake_event_loop(pending: &AtomicBool, proxy: &EventLoopProxy<()>) {
+    request_wake(pending, || {
+        let _ = proxy.send_event(());
+    });
+}
+
 struct App {
     options: Options,
     proxy: EventLoopProxy<()>,
@@ -137,9 +154,7 @@ impl App {
             if tx.send(event).is_err() {
                 return;
             }
-            if !pending.swap(true, Ordering::AcqRel) {
-                let _ = proxy.send_event(());
-            }
+            wake_event_loop(&pending, &proxy);
         };
         let session = Session::spawn(&self.options, size, emit)
             .map_err(|err| spawn_failure(&self.options, err))?;
@@ -308,13 +323,18 @@ impl App {
     }
 
     fn drain_events(&mut self, event_loop: &ActiveEventLoop) {
+        // Clear before try_recv so events queued during this drain can claim
+        // a fresh wake instead of being hidden by the wake being consumed.
         self.pending.store(false, Ordering::Release);
         let start = Instant::now();
         let mut processed = 0usize;
         loop {
             if processed >= EVENT_BUDGET || start.elapsed() >= TIME_BUDGET {
+                // Share the pending claim with producers: if one already
+                // queued a wake, the next drain will consume it. Otherwise,
+                // schedule the wake needed to drain the remaining channel.
                 if self.receiver.is_some() {
-                    let _ = self.proxy.send_event(());
+                    wake_event_loop(&self.pending, &self.proxy);
                 }
                 break;
             }
@@ -1159,5 +1179,41 @@ mod tests {
         assert_eq!(page(0), 1);
         assert_eq!(page(1), 1);
         assert_eq!(page(24), 23);
+    }
+
+    #[test]
+    fn wake_claim_coalesces_and_rearms_budget_tail() {
+        let pending = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<usize>(EVENT_CAPACITY);
+        let mut wakes = 0usize;
+        for event in 0..EVENT_BUDGET {
+            tx.send(event).unwrap();
+            request_wake(&pending, || wakes += 1);
+        }
+        assert_eq!(wakes, 1);
+        assert!(pending.load(Ordering::Acquire));
+
+        // A producer wake during a drain overlaps the budget yield.
+        pending.store(false, Ordering::Release);
+        for expected in 0..EVENT_BUDGET {
+            assert_eq!(rx.try_recv().unwrap(), expected);
+            if expected == 4 {
+                tx.send(100).unwrap();
+                request_wake(&pending, || wakes += 1);
+            }
+        }
+        request_wake(&pending, || wakes += 1);
+        assert_eq!(wakes, 2);
+
+        // The next drain clears first and collects the tail.
+        pending.store(false, Ordering::Release);
+        assert_eq!(rx.try_recv().unwrap(), 100);
+        assert!(rx.try_recv().is_err());
+        assert!(!pending.load(Ordering::Acquire));
+
+        // Without a producer wake, the budget yield re-arms once.
+        request_wake(&pending, || wakes += 1);
+        assert_eq!(wakes, 3);
+        assert!(pending.load(Ordering::Acquire));
     }
 }
