@@ -114,7 +114,13 @@ cargo test --locked --test cli -- --include-ignored --test-threads=1
 cargo test --release --locked --bin xt bench:: -- --ignored --nocapture
 ```
 
-PTY 吞吐基准用 `python3 scripts/bench-pty.py EXE [EXE...]` 在真实 PTY 比较一个或多个终端，先 `cargo build --locked --release` 后运行 `python3 scripts/bench-pty.py target/release/xt`，说明与结果见 [性能记录](PERFORMANCE.md)。
+PTY 吞吐基准在真实 PTY 比较一个或多个终端，先 `cargo build --locked --release` 后运行。
+
+```sh
+python3 scripts/bench-pty.py target/release/xt
+```
+
+默认仍运行 ascii、ansi、unicode 三组原始数据，其中 unicode 使用整行中文。加 `--extended` 会追加 short、mixed、emoji、rich、wrap 五组固定语料，分别覆盖短行、中英文与数字混合日志、emoji 与组合符及中文、多种 SGR 与 truecolor 的中英文交替文本、超过一屏宽的长行，每组约 1 MiB 并以 CRLF 收尾。也支持同时比较多个终端 `python3 scripts/bench-pty.py [--extended] EXE [EXE...]`，说明与结果见 [性能记录](PERFORMANCE.md)。
 
 ## 更新依赖
 

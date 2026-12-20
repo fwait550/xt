@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 可复现 PTY 吞吐基准，用法: python3 scripts/bench-pty.py EXE [EXE...]
+# 可复现 PTY 吞吐基准，用法: python3 scripts/bench-pty.py [--extended] EXE [EXE...]
 # 可用 taskset -c 2 绑定 CPU。每个 EXE 以 -W 120x36 -e 启动本脚本自身作为子进程，
 # 在真实 PTY 中跑 1 次预热 + 9 次实测，取中位数 MiB/s 与每轮字节数。
 # 只依赖标准库；隔离 XDG_CONFIG_HOME 与结果文件，不读取用户环境中的配置。
@@ -23,10 +23,39 @@ QUERY, REPLY = b"\x1b[6n", b"\x1b[36;1R"
 ROUND_TIMEOUT = 10.0   # 单次（单轮）超时，包含写入与等待查询回复
 TOTAL_TIMEOUT = 120.0  # worker 总超时
 PARENT_TIMEOUT = TOTAL_TIMEOUT + 30.0
+# 原有 unicode 数据使用整行中文。
 DATASETS = (
     ("ascii", b"2026-01-01T01:23:45Z INFO worker completed request /index.html in 14ms\r\n"),
     ("ansi", b"\x1b[32mINFO\x1b[0m GET \x1b[1;34m/api/test\x1b[0m 200 128 bytes\r\n"),
     ("unicode", "终端输出测试，快速滚动中英文混合日志和宽字符。\r\n".encode()),
+)
+
+
+def text_lines(*lines):
+    return b"".join((line + "\r\n").encode("utf-8") for line in lines)
+
+
+EXTENDED = (
+    ("short", text_lines("ok", "12", "ready", "idle", "0", "done")),
+    ("mixed", text_lines(
+        "2026-01-01 12:00:01 INFO 中文日志 mixed 42 items",
+        "构建完成 build ok retry=3 耗时 128ms",
+        "用户 user_42 访问 /api/v1/status 返回 200",
+    )),
+    ("emoji", text_lines(
+        "启动完成 🚀 状态正常 👍🏽 中文输出",
+        "组合 e\u0301 a\u0308\u0323 表情 🙂👍🏽👩‍💻 混合",
+        "进度 80% ✅ 文件 📁 日志 📝 检查完毕",
+    )),
+    ("rich", text_lines(
+        "\x1b[1;31m错误\x1b[0m ERROR \x1b[38;2;80;160;240mtruecolor 蓝色文本\x1b[0m ok",
+        "\x1b[3;4;38;5;208mitalic underline 中文 English\x1b[0m \x1b[7minverse\x1b[0m 123",
+        "\x1b[1;32m成功\x1b[0m done \x1b[38;2;250;200;120m暖色中文\x1b[0m 中英交替",
+    )),
+    ("wrap", text_lines(
+        "WIDE-LINE " + "0123456789abcdef" * 6 + " 中文混合超宽行 abc def ghi 1234567890 " + "中文宽字符" * 8,
+        "wrap-2 " + "English中文" * 14 + " 0123456789 " + "abcdefghij" * 4,
+    )),
 )
 
 
@@ -84,7 +113,7 @@ def save(path, obj):
         json.dump(obj, f, ensure_ascii=False)
 
 
-def worker(result_path):
+def worker(result_path, extended=False):
     try:
         if not os.isatty(0):
             raise RuntimeError("stdin 不是 PTY")
@@ -94,7 +123,8 @@ def worker(result_path):
         xpix, ypix = check_size()
         total_deadline = time.monotonic() + TOTAL_TIMEOUT
         datasets = []
-        for name, line in DATASETS:
+        entries = DATASETS + EXTENDED if extended else DATASETS
+        for name, line in entries:
             data = line * (1048576 // len(line))
             payload = data + QUERY
             samples = []
@@ -141,7 +171,7 @@ def stop(proc):
         proc.wait()
 
 
-def run_one(exe):
+def run_one(exe, extended=False):
     with tempfile.TemporaryDirectory(prefix="xt-bench-") as tmp:
         config = os.path.abspath(os.path.join(tmp, "config"))
         os.mkdir(config)
@@ -150,6 +180,8 @@ def run_one(exe):
         env["XDG_CONFIG_HOME"] = config  # 隔离用户配置，避免读取 zoot.ini 等
         python = sys.executable or "python3"
         cmd = [exe, "-W", f"{COLS}x{ROWS}", "-e", python, "-I", os.path.abspath(__file__), "--worker", result]
+        if extended:
+            cmd.append("--extended")
         proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             _, err = proc.communicate(timeout=PARENT_TIMEOUT)
@@ -177,19 +209,25 @@ def run_one(exe):
 
 
 def main():
+    usage = "用法: python3 scripts/bench-pty.py [--extended] EXE [EXE...]"
     if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
-        if len(sys.argv) != 3:
-            print("用法: python3 scripts/bench-pty.py EXE [EXE...]", file=sys.stderr)
+        args = sys.argv[2:]
+        extended = "--extended" in args
+        args = [arg for arg in args if arg != "--extended"]
+        if len(args) != 1:
+            print(usage, file=sys.stderr)
             return 2
-        return worker(sys.argv[2])
-    exes = sys.argv[1:]
+        return worker(args[0], extended)
+    args = sys.argv[1:]
+    extended = "--extended" in args
+    exes = [arg for arg in args if arg != "--extended"]
     if not exes:
-        print("用法: python3 scripts/bench-pty.py EXE [EXE...]", file=sys.stderr)
+        print(usage, file=sys.stderr)
         return 2
     status = 0
     for exe in exes:
         try:
-            data = run_one(exe)
+            data = run_one(exe, extended)
         except Exception as exc:
             print(f"bench-pty: {exe}: {exc}", file=sys.stderr)
             status = 1
