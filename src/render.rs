@@ -179,6 +179,7 @@ pub struct Renderer {
     damage: Vec<Range<u32>>,
     dirty_rows: Vec<usize>,
     row_snapshots: Vec<RowSnapshot>,
+    scroll_reuse: Option<usize>,
 
     last_preedit: String,
     last_preedit_anchor: Option<(usize, usize)>,
@@ -283,6 +284,7 @@ impl Renderer {
             damage: Vec::new(),
             dirty_rows: Vec::new(),
             row_snapshots: Vec::new(),
+            scroll_reuse: None,
             last_preedit: String::new(),
             last_preedit_anchor: None,
             last_cursor: None,
@@ -407,6 +409,26 @@ impl Renderer {
         let preedit_changed =
             self.last_preedit.as_str() != preedit || self.last_preedit_anchor != new_preedit_anchor;
 
+        self.scroll_reuse = None;
+        if !full
+            && !term.mode.contains(crate::model::TermMode::ALT_SCREEN)
+            && graphics.is_empty()
+            && preedit.is_empty()
+            && self.last_preedit.is_empty()
+            && selection_bounds.is_none()
+            && self.last_selection_bounds.is_none()
+            && !self.has_blink
+            && let Some(shift) = self.reusable_scroll_shift(term, &view)
+            && self.shift_surface_rows(view.origin.1, shift, view.rows, self.cell_height_px())?
+        {
+            self.row_snapshots.rotate_left(shift);
+            for snapshot in &mut self.row_snapshots[view.rows - shift..] {
+                snapshot.cells.clear();
+                snapshot.stamp = None;
+            }
+            self.scroll_reuse = Some(shift);
+        }
+
         self.dirty_rows.clear();
         if self.row_snapshots.len() != view.rows {
             self.row_snapshots
@@ -441,7 +463,9 @@ impl Renderer {
         }
         if !full {
             if cursor_changed {
-                if let Some((_, _, y)) = self.last_cursor {
+                if self.scroll_reuse.is_none()
+                    && let Some((_, _, y)) = self.last_cursor
+                {
                     self.dirty_rows.push(y);
                 }
                 if let Some((_, _, y)) = new_cursor {
@@ -455,6 +479,18 @@ impl Renderer {
                 if let Some((_, y)) = new_preedit_anchor {
                     self.dirty_rows.push(y);
                 }
+            }
+            // Redraw boundary rows so glyph overflow from discarded or new rows cannot leak.
+            if let Some(shift) = self.scroll_reuse {
+                let moved = view.rows - shift;
+                self.dirty_rows.extend([0, moved - 1]);
+                self.dirty_rows.extend((moved > 1).then_some(1));
+                self.dirty_rows.extend(
+                    self.last_cursor
+                        .filter(|(_, _, y)| *y >= shift)
+                        .map(|(_, _, y)| y - shift),
+                );
+                self.dirty_rows.extend(new_cursor.map(|(_, _, y)| y));
             }
             self.dirty_rows.sort_unstable();
             self.dirty_rows.dedup();
@@ -488,6 +524,14 @@ impl Renderer {
         if full {
             if height > 0 {
                 self.damage.push(0..height);
+            }
+        } else if self.scroll_reuse.is_some() {
+            let start = view.origin.1;
+            let end = start
+                .saturating_add((view.rows as u32).saturating_mul(self.cell_height_px()))
+                .min(height);
+            if start < end {
+                self.damage.push(start..end);
             }
         } else {
             self.compute_damage(&view, height);
@@ -530,6 +574,86 @@ impl Renderer {
         self.cr = cr;
         self.surface_size = (width, height);
         Ok(true)
+    }
+
+    fn reusable_scroll_shift(&self, term: &Terminal, view: &Viewport) -> Option<usize> {
+        let first = term.row_stamp(0)?;
+        let shift = self
+            .row_snapshots
+            .iter()
+            .position(|snapshot| snapshot.stamp == Some(first))?;
+        let moved = view
+            .rows
+            .checked_sub(shift)
+            .filter(|&moved| shift != 0 && moved != 0)?;
+        for (y, snapshot) in self.row_snapshots[shift..].iter().enumerate() {
+            if snapshot.stamp != Some(term.row_stamp(y)?) || snapshot.cells.len() != view.cols {
+                return None;
+            }
+        }
+        // Matching first/last anchors may mean an unchanged repeated screen; fall back instead of scanning every cell.
+        if self.row_matches_snapshot(term, 0, view.cols)
+            && self.row_matches_snapshot(term, view.rows - 1, view.cols)
+        {
+            return None;
+        }
+        if (moved..view.rows).any(|y| row_has_blink(term, y, view.cols)) {
+            return None;
+        }
+        Some(shift)
+    }
+
+    fn row_matches_snapshot(&self, term: &Terminal, y: usize, cols: usize) -> bool {
+        let row = term.row(y);
+        let cols = cols.min(row.cells.len());
+        let snapshot = &self.row_snapshots[y];
+        snapshot.cells.len() == cols
+            && snapshot
+                .cells
+                .iter()
+                .take(cols)
+                .enumerate()
+                .all(|(x, old)| *old == CellSnapshot::new(term, &row.cells, x, y))
+    }
+
+    fn shift_surface_rows(
+        &mut self,
+        origin_y: u32,
+        shift: usize,
+        rows: usize,
+        cell_height: u32,
+    ) -> Result<bool, Box<dyn Error>> {
+        let stride = self.surface.stride() as usize;
+        let surface_height = self.surface.height() as usize;
+        let cell_height = cell_height as usize;
+        let origin_y = origin_y as usize;
+        let moved = rows.saturating_sub(shift);
+        let grid_end = rows
+            .checked_mul(cell_height)
+            .and_then(|height| origin_y.checked_add(height))
+            .unwrap_or(usize::MAX);
+        if moved == 0 || cell_height == 0 || stride == 0 || grid_end > surface_height {
+            return Ok(false);
+        }
+        let Some(src_end) = grid_end.checked_mul(stride) else {
+            return Ok(false);
+        };
+        let src_start = (origin_y + shift * cell_height) * stride;
+        let dst_start = origin_y * stride;
+        let dst_end = dst_start + (src_end - src_start);
+        // Drop the old context so the surface is exclusive for pixel access; recreate it after.
+        let scratch = Context::new(&ImageSurface::create(Format::Rgb24, 1, 1)?)?;
+        drop(std::mem::replace(&mut self.cr, scratch));
+        let copied = self.surface.data().ok().is_some_and(|mut data| {
+            let bytes: &mut [u8] = &mut data;
+            if bytes.get(src_start..src_end).is_none() || bytes.get(dst_start..dst_end).is_none() {
+                return false;
+            }
+            bytes.copy_within(src_start..src_end, dst_start);
+            true
+        });
+        self.cr = Context::new(&self.surface)?;
+        Ok(copied)
     }
 
     fn compute_damage(&mut self, view: &Viewport, height: u32) {
@@ -1258,6 +1382,15 @@ fn is_ascii_cell(cell: &Cell) -> bool {
         && !cell.style.flags.contains(StyleFlags::HIDDEN)
 }
 
+fn row_has_blink(term: &Terminal, y: usize, cols: usize) -> bool {
+    let row = term.row(y);
+    row.cells
+        .iter()
+        .take(cols)
+        .enumerate()
+        .any(|(x, _)| CellSnapshot::new(term, &row.cells, x, y).has_blink())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1413,6 +1546,23 @@ mod tests {
             .clone();
         let damage = renderer.damage().to_vec();
         (damage, image)
+    }
+
+    fn draw_bytes(
+        renderer: &mut Renderer,
+        term: &Terminal,
+        width: u32,
+        height: u32,
+        origin: (u32, u32),
+        focused: bool,
+        preedit: &str,
+    ) -> (Vec<Range<u32>>, Vec<u8>) {
+        let image = renderer
+            .draw(term, width, height, origin, focused, preedit)
+            .unwrap()
+            .clone();
+        let damage = renderer.damage().to_vec();
+        (damage, surface_bytes(&image))
     }
 
     #[test]
@@ -2000,6 +2150,135 @@ mod tests {
 
         let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
         assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn scroll_reuses_shifted_rows_and_matches_fresh() {
+        let scale = 1.25;
+        let (mut renderer, mut term, cell) = setup(
+            8,
+            8,
+            scale,
+            b"\x1b[?12l\x1b[?25l0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7",
+        );
+        let width = u32::from(cell.0) * 8 + 4;
+        let height = u32::from(cell.1) * 8 + 6;
+        let origin = (2, 3);
+        let row_height = u32::from(cell.1);
+        let (damage, _) = draw_bytes(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(damage, vec![0..height]);
+
+        term.feed(b"\n\n");
+        let (damage, bytes) = draw_bytes(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(renderer.scroll_reuse, Some(2));
+        assert_eq!(damage, vec![origin.1..origin.1 + 8 * row_height]);
+        assert_eq!(
+            bytes,
+            fresh_surface_bytes(scale, &term, width, height, origin, false, "")
+        );
+
+        let (damage, _) = draw_bytes(&mut renderer, &term, width, height, origin, false, "");
+        assert_eq!(renderer.scroll_reuse, None);
+        assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn repeated_blank_rows_scroll_without_copy_or_damage() {
+        let (mut renderer, mut term, cell) = setup(6, 4, 1.0, b"\x1b[?12l\x1b[?25l");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 4;
+        let (_, before) = draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        let first_stamp = term.row_stamp(0);
+
+        term.feed(b"\x1b[4;1H\n");
+        assert_ne!(term.row_stamp(0), first_stamp);
+        let (damage, after) = draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(renderer.scroll_reuse, None);
+        assert!(damage.is_empty());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn scroll_reuse_redraws_cursor_rows_and_matches_fresh() {
+        let (mut renderer, mut term, cell) =
+            setup(8, 6, 1.0, b"\x1b[?12l0\r\n1\r\n2\r\n3\r\n4\r\n5");
+        let cursor = CursorConfig {
+            trail_duration: 0,
+            ..CursorConfig::default()
+        };
+        renderer.configure(cursor);
+        let width = u32::from(cell.0) * 8;
+        let height = u32::from(cell.1) * 6;
+        let row_height = u32::from(cell.1);
+        let (_, _) = draw_bytes(&mut renderer, &term, width, height, (0, 0), true, "");
+
+        term.feed(b"\n");
+        let (damage, bytes) = draw_bytes(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(renderer.scroll_reuse, Some(1));
+        assert_eq!(damage, vec![0..6 * row_height]);
+
+        let mut fresh = Renderer::new("Monospace 12", 1.0).unwrap();
+        fresh.configure(cursor);
+        let (_, fresh_bytes) = draw_bytes(&mut fresh, &term, width, height, (0, 0), true, "");
+        assert_eq!(bytes, fresh_bytes);
+    }
+
+    #[test]
+    fn scroll_reuse_falls_back_when_surface_is_cloned() {
+        let (mut renderer, mut term, cell) =
+            setup(8, 6, 1.0, b"\x1b[?12l\x1b[?25lA\r\nB\r\nC\r\nD\r\nE\r\nF");
+        let width = u32::from(cell.0) * 8;
+        let height = u32::from(cell.1) * 6;
+        let (_, held) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+
+        term.feed(b"\n");
+        let (_, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(renderer.scroll_reuse, None);
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), false, "")
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn scroll_reuse_is_disabled_for_restricted_states() {
+        let (mut renderer, mut term, cell) =
+            setup(6, 4, 1.0, b"\x1b[?12l\x1b[?25lA\r\nB\r\nC\r\nD");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 4;
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        term.feed(b"\n");
+        term.start_selection(0, 0);
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(renderer.scroll_reuse, None);
+
+        let (mut renderer, mut term, cell) =
+            setup(6, 4, 1.0, b"\x1b[?12l\x1b[?25lA\r\nB\r\nC\r\nD");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 4;
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        term.feed(b"\n");
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "x");
+        assert_eq!(renderer.scroll_reuse, None);
+
+        let (mut renderer, mut term, cell) =
+            setup(6, 4, 1.0, b"\x1b[?12l\x1b[?25l\x1b[5mA\r\nB\r\nC\r\nD");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 4;
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        term.feed(b"\n");
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(renderer.scroll_reuse, None);
+
+        let (mut renderer, mut term, cell) =
+            setup(6, 4, 1.0, b"\x1b[?12l\x1b[?25l\x1b[?1049hA\r\nB\r\nC\r\nD");
+        let width = u32::from(cell.0) * 6;
+        let height = u32::from(cell.1) * 4;
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        term.feed(b"\n");
+        draw_bytes(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(renderer.scroll_reuse, None);
     }
 
     #[test]
