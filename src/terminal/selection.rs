@@ -24,22 +24,36 @@ fn glyph_is_word(grid: &Grid, row_idx: usize, row: &Row, lead: usize, total: usi
     if cell.ch != ':' {
         return false;
     }
-    let first = row.cells.get(lead + 1).map(|cell| cell.ch);
-    let second = row.cells.get(lead + 2).map(|cell| cell.ch);
-    if first == Some('/') && second == Some('/') {
-        return true;
-    }
-    if !row.wrapped || row_idx + 1 >= total {
-        return false;
-    }
-    let mut extra = Row::default();
-    let next = grid.absolute_row(row_idx + 1, &mut extra);
-    let next_first = next.cells.first().map(|cell| cell.ch);
-    let next_second = next.cells.get(1).map(|cell| cell.ch);
-    match (first, second) {
-        (Some('/'), None) => next_first == Some('/'),
-        (None, _) => next_first == Some('/') && next_second == Some('/'),
-        _ => false,
+    // Check the two physical cells after ':' in reading order. A one-column
+    // window can require crossing two wrapped boundaries for "://".
+    let mut y = row_idx;
+    let mut start = lead + 1;
+    let mut need = 2usize;
+    let mut scratch = Row::default();
+    loop {
+        let wrapped = {
+            let current = if y == row_idx {
+                row
+            } else {
+                grid.absolute_row(y, &mut scratch)
+            };
+            while start < current.cells.len() {
+                if current.cells[start].ch != '/' {
+                    return false;
+                }
+                need -= 1;
+                if need == 0 {
+                    return true;
+                }
+                start += 1;
+            }
+            current.wrapped
+        };
+        if !wrapped || y + 1 >= total {
+            return false;
+        }
+        y += 1;
+        start = 0;
     }
 }
 
@@ -185,5 +199,36 @@ pub(super) fn word_unit(grid: &Grid, point: Point) -> Option<(Point, Point)> {
                 y: point.y,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::WindowSize;
+    use crate::terminal::Terminal;
+
+    fn terminal() -> Terminal {
+        Terminal::new(WindowSize {
+            num_cols: 1,
+            num_lines: 5,
+            cell_width: 8,
+            cell_height: 16,
+        })
+    }
+
+    #[test]
+    fn colon_url_crosses_one_column_wraps() {
+        let mut term = terminal();
+        term.feed(b"a://b");
+        term.start_word_selection(0, 1);
+        assert_eq!(term.selection_text().as_deref(), Some("a://b"));
+    }
+
+    #[test]
+    fn colon_url_rejects_hard_line_break() {
+        let mut term = terminal();
+        term.feed(b"a:/\r\n/b");
+        term.start_word_selection(0, 1);
+        assert_eq!(term.selection_text().as_deref(), Some(":"));
     }
 }
