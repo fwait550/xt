@@ -116,6 +116,8 @@ fn open_pty() -> (Box<dyn Read + Send>, Box<dyn Write + Send>, Proc) {
         pixel_height: WINDOW.num_lines * WINDOW.cell_height,
     };
     let PtyPair { slave, master } = native_pty_system().openpty(size).expect("openpty");
+    #[cfg(target_os = "linux")]
+    session::enable_utf8_input(master.as_ref()).expect("enable UTF-8 pty input");
     let reader = master.try_clone_reader().expect("pty reader");
     let writer = master.take_writer().expect("pty writer");
     let mut command = CommandBuilder::new(ARGS[0]);

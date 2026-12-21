@@ -5,6 +5,8 @@ use portable_pty::{
 };
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -136,6 +138,9 @@ impl Session {
         let PtyPair { slave, master } = pty_system
             .openpty(pty_size(size))
             .map_err(|error| boxed_error(format!("failed to open pty: {error}")))?;
+        #[cfg(target_os = "linux")]
+        enable_utf8_input(master.as_ref())
+            .map_err(|error| boxed_error(format!("failed to enable UTF-8 pty input: {error}")))?;
 
         let reader = master
             .try_clone_reader()
@@ -500,6 +505,22 @@ fn pty_size(size: WindowSize) -> PtySize {
     }
 }
 
+/// Enable UTF-8 aware canonical erase on the PTY slave before starting the
+/// child so backspace removes a whole multibyte character.
+#[cfg(target_os = "linux")]
+pub(crate) fn enable_utf8_input(master: &dyn MasterPty) -> io::Result<()> {
+    let raw = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("pty master has no file descriptor"))?;
+    // SAFETY: `master` owns `raw` for this call and the borrowed descriptor is
+    // only used for the immediately following termios calls; it is not closed.
+    let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+    let mut termios = rustix::termios::tcgetattr(fd)?;
+    termios.input_modes |= rustix::termios::InputModes::IUTF8;
+    rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, &termios)?;
+    Ok(())
+}
+
 fn exit_code(status: &ExitStatus) -> u8 {
     u8::try_from(status.exit_code()).unwrap_or(1)
 }
@@ -679,6 +700,34 @@ mod tests {
             String::from_utf8_lossy(&output)
         );
         assert_eq!(code, 7);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn utf8_backspace_erases_whole_character() {
+        let options =
+            shell_options("printf 'ready'; IFS= read -r line; printf 'got:<%s>' \"$line\"; exit 0");
+        let (emit, receiver) = event_channel();
+        let session = Session::spawn(&options, WindowSize::default(), emit).expect("spawn shell");
+
+        let mut sent = false;
+        let (output, code) = wait_for_exit(&receiver, &session, |output, session| {
+            if !sent && contains(output, b"ready") {
+                sent = session.send(b"A\xe4\xb8\xad\x7f\n".to_vec());
+            }
+        });
+
+        assert!(
+            sent,
+            "never sent test input; output: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            contains(&output, b"got:<A>"),
+            "expected UTF-8 erase to leave only A; output: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(code, 0);
     }
 
     #[test]
