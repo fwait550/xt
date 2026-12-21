@@ -544,6 +544,13 @@ impl Terminal {
 
     #[inline]
     fn clear_selection_on_change(&mut self) {
+        if self.selection.is_some() {
+            self.selection_changed();
+        }
+    }
+
+    #[cold]
+    fn selection_changed(&mut self) {
         if !self.selection_dragging {
             self.selection = None;
         } else if let Some(word) = self
@@ -702,36 +709,40 @@ impl Terminal {
             ..Style::default()
         };
         let size = self.size;
-        let old = (self.selection_dragging && self.selection.is_some()).then(|| {
-            let grid = &self.screen().grid;
-            (grid.view(), grid.history_len())
-        });
+        let full = top == 0 && bottom == rows && signed > 0;
+        let old_view = self.screen().grid.view();
+        let old_history = self.screen().grid.history_len();
         {
             let screen = self.screen_mut();
             screen.grid.scroll(top, bottom, signed, style);
             if !screen.graphics.is_empty() {
                 let history = screen.grid.history_len();
-                let full = top == 0 && bottom == rows && signed > 0;
                 screen
                     .graphics
                     .scroll(top, bottom, signed, full, history, size);
             }
         }
-        let Some((old_view, old_history)) = old else {
+        if self.selection.is_some() {
+            self.selection_after_scroll(old_history, old_view, if full { count } else { 0 });
+        }
+    }
+
+    #[cold]
+    fn selection_after_scroll(&mut self, old_history: usize, old_view: usize, history_delta: i32) {
+        if !self.selection_dragging {
             self.clear_selection();
             return;
-        };
+        }
         let new_history = self.screen().grid.history_len();
-        let history_scroll = signed > 0 && top == 0 && bottom == rows && !self.using_alt();
-        if !history_scroll || new_history == 0 {
-            self.clear_selection_on_change();
+        if history_delta == 0 || self.using_alt() || new_history == 0 {
+            self.selection_changed();
             return;
         }
         if old_view == 0 {
-            self.screen_mut().grid.scroll_view(count);
+            self.screen_mut().grid.scroll_view(history_delta);
         }
         let evicted = old_history
-            .saturating_add(count as usize)
+            .saturating_add(history_delta as usize)
             .saturating_sub(new_history);
         if evicted > 0
             && !self
