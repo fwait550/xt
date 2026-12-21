@@ -17,3 +17,22 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["wayland
 unicode-width = "0.2.3"
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 wl-clipboard-rs = "0.9.5"
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+
+[profile.release.package."wayland-backend"]
+opt-level = "s"
+
+[profile.release.package."wayland-client"]
+opt-level = "s"
+
+[profile.release.package."wayland-protocols"]
+opt-level = "s"
+
+[profile.release.package."smithay-client-toolkit"]
+opt-level = "s"
+
+[profile.release.package."winit"]
+opt-level = "s"
