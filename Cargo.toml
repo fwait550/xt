@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2024"
 
 [dependencies]
-base64 = "0.23.1"
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bitflags = "2.13.2"
 flate2 = "1.1.11"
 getrandom = "0.4.4"
@@ -12,7 +12,7 @@ pangocairo = "0.22.9"
 png = "0.18.1"
 portable-pty = "0.9.0"
 rustix = { version = "1.1.6", features = ["fs", "shm", "process", "event"] }
-smithay-clipboard = "0.7.3"
+smithay-clipboard = { version = "0.7.3", default-features = false }
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland"] }
 unicode-width = "0.2.3"
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
