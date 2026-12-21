@@ -584,3 +584,131 @@ fn benchmark_symbols() {
     assert_eq!(checksum, baseline);
     report("symbols_halfcircle_120x36", ns, checksum);
 }
+
+fn varied_text(shift: bool) -> (String, Vec<String>) {
+    let colors = [(240, 90, 90), (90, 200, 130), (100, 160, 255)];
+    let offset = usize::from(shift);
+    let mut ansi = String::from("\x1b[?12l\x1b[?25l\x1b[0m\x1b[2J");
+    let (mut rows, mut index) = (Vec::new(), 0usize);
+    for row in 0..usize::from(ROWS) {
+        ansi.push_str(&format!("\x1b[{};1H", row + 1));
+        let mut plain = String::new();
+        for group in 0..5 {
+            let (r, g, b) = colors[(row * 5 + group + offset) % colors.len()];
+            let weight = (((row + group) % 2 == 0) ^ shift) as u8;
+            ansi.push_str(&format!("\x1b[{weight};38;2;{r};{g};{b}m"));
+            for _ in 0..5 {
+                let ch = char::from_u32(0x4e00 + ((index + offset * 450) % 900) as u32).unwrap();
+                ansi.push(ch);
+                plain.push(ch);
+                index += 1;
+            }
+            ansi.push_str(&format!(" {:04} \x1b[0m", (index * 7 + row * 17) % 10000));
+            plain.push_str(&format!(" {:04} ", (index * 7 + row * 17) % 10000));
+        }
+        rows.push(plain.trim_end().to_owned());
+    }
+    (ansi, rows)
+}
+
+fn check_varied(term: &Terminal, rows: &[String]) {
+    assert_eq!(row_text(term.row(0)), rows[0]);
+    assert!(term.cursor().is_none());
+    let unique: std::collections::BTreeSet<char> = (0..usize::from(ROWS))
+        .flat_map(|y| term.row(y).cells.iter().map(|c| c.ch))
+        .filter(|c| ('\u{4e00}'..='\u{5183}').contains(c))
+        .collect();
+    assert_eq!(unique.len(), 900);
+}
+
+fn run_scroll(name: &str, frame: &str, rows: &[String], appended: &[String], payloads: &[Vec<u8>]) {
+    let (mut renderer, mut term, width, height, _) = render_setup_at(1.1);
+    term.feed(frame.as_bytes());
+    term.feed(b"\x1b[36;1H");
+    assert_eq!(term.ime_anchor(), Some((0, usize::from(ROWS) - 1)));
+    assert_eq!(row_text(term.row(0)), rows[0]);
+    assert!(term.cursor().is_none());
+    let (total, last) = ((WARMUP + ROUNDS) * 2, usize::from(ROWS) - 1);
+    assert!(appended.windows(2).all(|p| p[0] != p[1]) && appended[0] != rows[last]);
+    let mut index = 0usize;
+    let ns = measure(2, || {
+        term.feed(black_box(payloads[index].as_slice()));
+        index += 1;
+        draw(&mut renderer, &term, width, height);
+    });
+    assert_eq!(index, total);
+    let split = last - total;
+    assert_eq!(row_text(term.row(0)), rows[total]);
+    assert_eq!(row_text(term.row(split)), rows[last]);
+    assert_eq!(row_text(term.row(split + 2)), appended[1]);
+    assert_eq!(row_text(term.row(last)), appended[total - 1]);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_ne!(checksum, 0);
+    report(name, ns, checksum);
+}
+
+fn scroll_frame(base: &str) -> (String, Vec<String>) {
+    let rows: Vec<_> = (0..ROWS as usize)
+        .map(|i| format!("{base} {i:04}"))
+        .collect();
+    let mut frame = String::from("\x1b[?12l\x1b[?25l");
+    frame.push_str(&rows.join("\r\n"));
+    (frame, rows)
+}
+
+fn run_scroll_case(name: &str, base: Option<&str>) {
+    let total = (WARMUP + ROUNDS) * 2;
+    let (frame, rows) = match base {
+        Some(base) => scroll_frame(base),
+        None => varied_text(false),
+    };
+    let (mut appended, mut payloads): (Vec<String>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+    for i in 0..total {
+        if let Some(base) = base {
+            let line = format!("{base} p{i:04}");
+            payloads.push(format!("\r\n{line}").into_bytes());
+            appended.push(line);
+        } else {
+            let ch = char::from_u32(0x4e00 + ((900 + i * 37) % 900) as u32).unwrap();
+            let text = format!("滚动{i:02} {ch} 数字{:04} 文本", i * 13);
+            let (r, g, b) = [(240, 90, 90), (90, 200, 130)][i % 2];
+            let w = if i % 2 == 0 { 1 } else { 0 };
+            payloads.push(format!("\r\n\x1b[{w};38;2;{r};{g};{b}m{text}\x1b[0m").into_bytes());
+            appended.push(text);
+        }
+    }
+    run_scroll(name, &frame, &rows, &appended, &payloads);
+}
+
+fn run_varied_frames() {
+    let (mut renderer, mut term, width, height, _) = render_setup_at(1.1);
+    let (frame_a, rows_a) = varied_text(false);
+    let (frame_b, rows_b) = varied_text(true);
+    term.feed(frame_a.as_bytes());
+    check_varied(&term, &rows_a);
+    let (baseline, _) = draw_frame(&mut renderer, &term, width, height);
+    let mut flip = false;
+    let ns = measure(2, || {
+        flip = !flip;
+        let frame = if flip { &frame_b } else { &frame_a };
+        term.feed(black_box(frame.as_bytes()));
+        draw(&mut renderer, &term, width, height);
+    });
+    assert!(!flip);
+    assert!(rows_a.iter().zip(&rows_b).all(|(a, b)| a != b));
+    assert_eq!(row_text(term.row(0)), rows_a[0]);
+    assert_eq!(renderer.damage(), std::slice::from_ref(&(0..height)));
+    let (checksum, _) = draw_frame(&mut renderer, &term, width, height);
+    assert_eq!(checksum, baseline);
+    report("text_cjk_frames_120x36", ns, checksum);
+}
+
+#[test]
+#[ignore = "manual text rendering benchmark"]
+fn benchmark_text() {
+    run_scroll_case("text_cjk_scroll_120x36", None);
+    run_varied_frames();
+    run_scroll_case("text_plain_scroll_120x36", Some(ASCII_TEXT));
+    run_scroll_case("text_emoji_scroll_120x36", Some(EMOJI_TEXT));
+}

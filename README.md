@@ -142,7 +142,8 @@ cargo test --locked --test cli -- --include-ignored --test-threads=1
 `bench::benchmark` 共 14 项，含 7 项日志（含 rich 真彩色）、1 项连续调整宽度和 6 项绘制（含图片强制重绘、静止帧与编辑帧）。
 `bench::benchmark_copy_xrgb8888` 另有 5 项像素复制测试。
 `bench::benchmark_symbols` 另有 3 项符号绘制测试，覆盖 Yazi 类界面高亮在两行间移动、同界面整帧重绘和密集半圆全帧重绘。
-三者均标记为 ignored，需要手动以 release 运行并输出各场景耗时与校验和。
+`bench::benchmark_text` 另有 4 项文本绘制测试，基于 1.1 倍缩放 120×36 网格与约 900 个不同 CJK 码点，覆盖复杂中文逐行滚动、整屏双帧强制重绘、普通单行文本滚动以及组合符/Emoji 混合滚动，均禁用光标并校验文本、整屏 damage 与校验和。
+四者均标记为 ignored，需要手动以 release 运行并输出各场景耗时与校验和。
 
 ```sh
 # 只测 bench::benchmark
@@ -151,7 +152,9 @@ cargo test --release --locked --bin xt bench::benchmark -- --exact --ignored --n
 cargo test --release --locked --bin xt bench::benchmark_copy_xrgb8888 -- --exact --ignored --nocapture --test-threads=1
 # 只测 bench::benchmark_symbols
 cargo test --release --locked --bin xt bench::benchmark_symbols -- --exact --ignored --nocapture --test-threads=1
-# 整组 22 项单线程
+# 只测 bench::benchmark_text
+cargo test --release --locked --bin xt bench::benchmark_text -- --exact --ignored --nocapture --test-threads=1
+# 整组 26 项单线程
 cargo test --release --locked --bin xt bench:: -- --ignored --nocapture --test-threads=1
 ```
 
