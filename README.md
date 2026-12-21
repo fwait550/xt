@@ -181,3 +181,18 @@ python3 scripts/bench-pty.py target/release/xt
 脚本把 `cargo-upgrade` 安装到 `target/tools`，更新 `Cargo.toml` 中的直接依赖（包括跨主版本和固定版本），再用 `cargo update` 将间接依赖更新到约束允许的最新版本。最后用新的 `Cargo.lock` 运行测试和 Clippy。若新版 API 需要适配，脚本会在检查失败时停止，保留改动供修复。
 
 日常构建使用 `cargo build --locked`。将 `Cargo.lock` 与依赖声明一起纳入版本控制，确保构建可复现。项目托管到 GitHub 并启用 Dependabot 后，它会按 `daily` 计划检查 Cargo 更新并提出合并请求。
+
+## 发布流程
+
+日常开发在 `dev` 分支进行。需要发版时，先将包含 `.github/workflows/release.yml` 以及目标 `Cargo.toml`、`Cargo.lock` 版本的提交合入 `main` 并推送，再推送指向 `main` 上该提交的稳定版本标签 `vX.Y.Z`。仅向 `main` 推送不会触发打包。工作流会检查标签，检查失败时不会发布。
+
+工作流使用内置 `GITHUB_TOKEN`，构建 job 只读，发布 job 拥有写 `Contents` 权限。它分别在原生 `ubuntu-24.04` 与 `ubuntu-24.04-arm` 上构建 Linux `x86_64` 与 `aarch64` 产物，生成 `xt-vX.Y.Z-linux-ARCH.tar.gz` 与 `xt-vX.Y.Z-linux-ARCH.tar.gz.sha256`。压缩包包含 `bin/xt` 与 `share/xt/xt.ini`。
+
+下载后先校验再解压。
+
+```sh
+sha256sum -c xt-vX.Y.Z-linux-ARCH.tar.gz.sha256
+tar -xzf xt-vX.Y.Z-linux-ARCH.tar.gz
+```
+
+运行需要 Wayland 会话、Wayland client 运行时库、libxkbcommon 以及 PangoCairo/Cairo 等动态库。发版前可在独立 headless Weston 中执行 `bash scripts/test-wayland.sh`，该脚本运行 Release 全部测试并包含手动基准。
