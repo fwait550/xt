@@ -9,6 +9,8 @@ use crate::grid::Grid;
 use crate::model::{Colors, CursorShape, Row, Style, TermMode, WindowSize};
 use crate::parser::{Event, Parser, WIDE_BATCH, wide_two};
 
+mod selection;
+
 const NORMAL_HISTORY: usize = 5000;
 const ALTERNATE_HISTORY: usize = 0;
 const PLACEHOLDER: char = '\u{10eeee}';
@@ -159,6 +161,13 @@ impl Point {
 struct Selection {
     anchor: Point,
     end: Point,
+    word: Option<WordSelection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WordSelection {
+    initial: (Point, Point),
+    target: (Point, Point),
 }
 
 impl Selection {
@@ -430,20 +439,60 @@ impl Terminal {
         self.selection = Some(Selection {
             anchor: point,
             end: point,
+            word: None,
+        });
+    }
+
+    pub(crate) fn start_word_selection(&mut self, x: usize, y: usize) {
+        let point = self.selection_point(x, y);
+        let Some(range) = selection::word_unit(&self.screen().grid, point) else {
+            self.selection = None;
+            return;
+        };
+        self.selection = Some(Selection {
+            anchor: range.0,
+            end: range.1,
+            word: Some(WordSelection {
+                initial: range,
+                target: range,
+            }),
         });
     }
 
     pub fn update_selection(&mut self, x: usize, y: usize) {
         let point = self.selection_point(x, y);
-        match &mut self.selection {
-            Some(selection) => selection.end = point,
-            None => {
-                self.selection = Some(Selection {
-                    anchor: point,
-                    end: point,
-                });
-            }
-        }
+        let Some(selection) = self.selection else {
+            self.selection = Some(Selection {
+                anchor: point,
+                end: point,
+                word: None,
+            });
+            return;
+        };
+        let Some(word) = selection.word else {
+            self.selection = Some(Selection {
+                anchor: selection.anchor,
+                end: point,
+                word: None,
+            });
+            return;
+        };
+        let target = if selection::point_in_range(point, word.initial) {
+            word.initial
+        } else if selection::point_in_range(point, word.target) {
+            word.target
+        } else {
+            selection::word_unit(&self.screen().grid, point).unwrap_or((point, point))
+        };
+        let (anchor, end) = selection::union_ranges(word.initial, target);
+        self.selection = Some(Selection {
+            anchor,
+            end,
+            word: Some(WordSelection {
+                initial: word.initial,
+                target,
+            }),
+        });
     }
 
     pub fn clear_selection(&mut self) {
@@ -2394,6 +2443,123 @@ mod tests {
         alt.start_selection(0, 0);
         assert!(!alt.can_scroll_selection(1));
         assert!(!alt.scroll_selection(1, 0, 0));
+    }
+
+    #[test]
+    fn word_selection_extends_reverses_and_breaks() {
+        let mut term = terminal(40, 2);
+        term.feed(b"foo bar-baz:key https://x/y?z=1 !");
+        term.start_word_selection(1, 0);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 2, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("foo"));
+        term.update_selection(24, 0);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 30, 0)));
+        assert_eq!(
+            term.selection_text().as_deref(),
+            Some("foo bar-baz:key https://x/y?z=1")
+        );
+        term.update_selection(1, 0);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 2, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("foo"));
+        term.start_word_selection(5, 0);
+        assert_eq!(term.selection_bounds(), Some((4, 0, 10, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("bar-baz"));
+        term.update_selection(13, 0);
+        assert_eq!(term.selection_bounds(), Some((4, 0, 14, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("bar-baz:key"));
+        term.update_selection(5, 0);
+        assert_eq!(term.selection_bounds(), Some((4, 0, 10, 0)));
+        term.start_word_selection(13, 0);
+        assert_eq!(term.selection_bounds(), Some((12, 0, 14, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("key"));
+        term.start_word_selection(11, 0);
+        assert_eq!(term.selection_bounds(), Some((11, 0, 11, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some(":"));
+        term.update_selection(13, 0);
+        assert_eq!(term.selection_bounds(), Some((11, 0, 14, 0)));
+        term.start_word_selection(17, 0);
+        assert_eq!(term.selection_bounds(), Some((16, 0, 30, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("https://x/y?z=1"));
+        term.start_word_selection(3, 0);
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+        term.start_word_selection(32, 0);
+        assert_eq!(term.selection_bounds(), Some((32, 0, 32, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("!"));
+        term.start_selection(1, 0);
+        term.update_selection(4, 0);
+        assert_eq!(term.selection_bounds(), Some((1, 0, 4, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("oo b"));
+
+        let mut url = terminal(5, 2);
+        url.feed(b"abcd://ef");
+        url.start_word_selection(4, 0);
+        assert_eq!(url.selection_bounds(), Some((0, 0, 3, 1)));
+        assert_eq!(url.selection_text().as_deref(), Some("abcd://ef"));
+    }
+
+    #[test]
+    fn word_selection_wraps_history_and_scrolls() {
+        let mut wrap = terminal(4, 2);
+        wrap.feed(b"abcdefghij");
+        wrap.start_word_selection(0, 1);
+        assert_eq!(wrap.selection_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(wrap.selection_text().as_deref(), Some("abcdefghij"));
+        wrap.update_selection(1, 1);
+        assert_eq!(wrap.selection_text().as_deref(), Some("abcdefghij"));
+
+        let mut hard = terminal(4, 2);
+        hard.feed(b"abcd\r\nefgh\r\nij");
+        hard.start_word_selection(0, 1);
+        assert_eq!(hard.selection_bounds(), Some((0, 1, 1, 1)));
+        assert_eq!(hard.selection_text().as_deref(), Some("ij"));
+
+        let mut scroll = terminal(5, 2);
+        scroll.feed(b"aa bb\r\ncc dd\r\nee ff");
+        scroll.start_word_selection(4, 1);
+        assert_eq!(scroll.selection_bounds(), Some((3, 1, 4, 1)));
+        assert_eq!(scroll.selection_text().as_deref(), Some("ff"));
+        assert!(scroll.scroll_selection(1, 0, 0));
+        assert_eq!(scroll.selection_bounds(), Some((0, 0, 4, 1)));
+        assert_eq!(
+            scroll.selection_text().as_deref(),
+            Some("aa bb\ncc dd\nee ff")
+        );
+        assert!(scroll.scroll_selection(-1, 4, 1));
+        assert_eq!(scroll.selection_bounds(), Some((3, 1, 4, 1)));
+        assert_eq!(scroll.selection_text().as_deref(), Some("ff"));
+    }
+
+    #[test]
+    fn word_selection_wide_emoji_placeholder_and_blank() {
+        let mut wide = terminal(18, 2);
+        wide.feed("中文\u{301}测试 😀! next".as_bytes());
+        wide.start_word_selection(2, 0);
+        assert_eq!(wide.selection_bounds(), Some((0, 0, 7, 0)));
+        assert_eq!(wide.selection_text().as_deref(), Some("中文\u{301}测试"));
+        assert!(wide.selected(7, 0));
+        wide.start_word_selection(10, 0);
+        assert_eq!(wide.selection_bounds(), Some((9, 0, 10, 0)));
+        assert_eq!(wide.selection_text().as_deref(), Some("😀"));
+        wide.start_word_selection(11, 0);
+        assert_eq!(wide.selection_bounds(), Some((11, 0, 11, 0)));
+        assert_eq!(wide.selection_text().as_deref(), Some("!"));
+        wide.start_word_selection(8, 0);
+        assert_eq!(wide.selection_bounds(), None);
+        wide.start_word_selection(13, 0);
+        assert_eq!(wide.selection_text().as_deref(), Some("next"));
+
+        let mut placeholder = terminal(4, 2);
+        placeholder.feed("\u{10eeee}\u{305}".as_bytes());
+        placeholder.start_word_selection(0, 0);
+        assert_eq!(placeholder.selection_bounds(), Some((0, 0, 0, 0)));
+        assert_eq!(
+            placeholder.selection_text().as_deref(),
+            Some("\u{10eeee}\u{305}")
+        );
+        let mut blank = terminal(4, 2);
+        blank.start_word_selection(99, 99);
+        assert_eq!(blank.selection_bounds(), None);
     }
 
     #[test]
