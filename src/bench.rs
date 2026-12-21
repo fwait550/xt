@@ -1,6 +1,6 @@
 //! Lightweight headless performance benchmark for manual release runs.
 use crate::config::Config;
-use crate::model::{Color, Row, WindowSize};
+use crate::model::{Color, Row, StyleFlags, WindowSize};
 use crate::render::Renderer;
 use crate::terminal::Terminal;
 use crate::window::{copy_xrgb8888, copy_xrgb8888_rows};
@@ -29,6 +29,9 @@ const MIXED_LINE: &str = "2026-01-01 12:00:01 INFO 中文日志 mixed 42 items\r
 const MIXED_TEXT: &str = "2026-01-01 12:00:01 INFO 中文日志 mixed 42 items";
 const EMOJI_LINE: &str = "组合 e\u{301} a\u{308}\u{323} 表情 🙂👍🏽👩‍💻 混合\r\n";
 const EMOJI_TEXT: &str = "组合 e\u{301} a\u{308}\u{323} 表情 🙂👍🏽👩‍💻 混合";
+const RICH_LINE: &str =
+    "\x1b[1;31m错误\x1b[0m ERROR \x1b[38;2;80;160;240mtruecolor 蓝色文本\x1b[0m ok\r\n";
+const RICH_TEXT: &str = "错误 ERROR truecolor 蓝色文本 ok";
 const WRAP_TEXT: &str = concat!(
     "WIDE-LINE ",
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -167,6 +170,17 @@ fn run_log(name: &str, line: &[u8], expected: &str) {
         assert_eq!(row_text(term.row(BOTTOM - 1)), expected);
         if name == "log_ansi_256" {
             assert_eq!(term.row(BOTTOM - 1).cells[0].style.fg, Color::Indexed(2));
+        }
+        if name == "log_rich_256" {
+            let row = term.row(BOTTOM - 1);
+            assert_eq!(row.cells[0].style.fg, Color::Indexed(1));
+            assert!(row.cells[0].style.flags.contains(StyleFlags::BOLD));
+            let blue = row
+                .cells
+                .iter()
+                .find(|cell| cell.ch == 't')
+                .expect("truecolor cell");
+            assert_eq!(blue.style.fg, Color::Rgb(80, 160, 240));
         }
         check_history(&mut term, expected);
     }
@@ -456,6 +470,7 @@ fn benchmark() {
     run_log("log_unicode_256", UNICODE_LINE.as_bytes(), UNICODE_TEXT);
     run_log("log_mixed_256", MIXED_LINE.as_bytes(), MIXED_TEXT);
     run_log("log_emoji_256", EMOJI_LINE.as_bytes(), EMOJI_TEXT);
+    run_log("log_rich_256", RICH_LINE.as_bytes(), RICH_TEXT);
     let wrap_line = format!("{WRAP_TEXT}\r\n");
     run_log("log_wrap_256", wrap_line.as_bytes(), WRAP_TEXT);
     run_resize();

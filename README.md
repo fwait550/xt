@@ -139,7 +139,7 @@ cargo test --locked --test cli -- --include-ignored --test-threads=1
 ```
 
 独立无窗口基准在进程内直接驱动终端与渲染器，不创建窗口。
-`bench::benchmark` 共 13 项，含 6 项日志、1 项连续调整宽度和 6 项绘制（含图片强制重绘、静止帧与编辑帧）。
+`bench::benchmark` 共 14 项，含 7 项日志（含 rich 真彩色）、1 项连续调整宽度和 6 项绘制（含图片强制重绘、静止帧与编辑帧）。
 `bench::benchmark_copy_xrgb8888` 另有 5 项像素复制测试。
 `bench::benchmark_symbols` 另有 3 项符号绘制测试，覆盖 Yazi 类界面高亮在两行间移动、同界面整帧重绘和密集半圆全帧重绘。
 三者均标记为 ignored，需要手动以 release 运行并输出各场景耗时与校验和。
@@ -151,7 +151,7 @@ cargo test --release --locked --bin xt bench::benchmark -- --exact --ignored --n
 cargo test --release --locked --bin xt bench::benchmark_copy_xrgb8888 -- --exact --ignored --nocapture --test-threads=1
 # 只测 bench::benchmark_symbols
 cargo test --release --locked --bin xt bench::benchmark_symbols -- --exact --ignored --nocapture --test-threads=1
-# 整组 21 项单线程
+# 整组 22 项单线程
 cargo test --release --locked --bin xt bench:: -- --ignored --nocapture --test-threads=1
 ```
 
