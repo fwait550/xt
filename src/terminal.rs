@@ -152,11 +152,22 @@ impl Point {
     fn before(self, other: Point) -> bool {
         self.y < other.y || (self.y == other.y && self.x < other.x)
     }
+
+    fn evict_row(self, evicted: usize) -> Point {
+        if self.y < evicted {
+            Point { x: 0, y: 0 }
+        } else {
+            Point {
+                x: self.x,
+                y: self.y - evicted,
+            }
+        }
+    }
 }
 
 /// Selection points use absolute buffer rows (oldest history is 0, visible
-/// start is `grid.view_start()`). Normal scrolling, output, resizing, and
-/// screen switches clear them before those rows can become invalid.
+/// start is `grid.view_start()`). While dragging, history eviction shifts and
+/// clamps them; resizes, screen switches, and non-drag edits clear them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Selection {
     anchor: Point,
@@ -185,6 +196,31 @@ impl Selection {
         } else {
             (self.anchor, self.end)
         }
+    }
+
+    /// Shift absolute rows after `evicted` oldest buffer rows are removed.
+    /// Each endpoint with an evicted row is clamped to the oldest remaining
+    /// cell. Returns false when every selected row was evicted.
+    fn evict_rows(&mut self, evicted: usize) -> bool {
+        if evicted == 0 {
+            return true;
+        }
+        if self.anchor.y.max(self.end.y) < evicted {
+            return false;
+        }
+        self.anchor = self.anchor.evict_row(evicted);
+        self.end = self.end.evict_row(evicted);
+        if let Some(word) = self.word.as_mut() {
+            word.initial = (
+                word.initial.0.evict_row(evicted),
+                word.initial.1.evict_row(evicted),
+            );
+            word.target = (
+                word.target.0.evict_row(evicted),
+                word.target.1.evict_row(evicted),
+            );
+        }
+        true
     }
 }
 
@@ -220,6 +256,7 @@ pub struct Terminal {
     last_printed: Option<char>,
     single_shift: Option<usize>,
     selection: Option<Selection>,
+    selection_dragging: bool,
 }
 
 impl Terminal {
@@ -259,6 +296,7 @@ impl Terminal {
             last_printed: None,
             single_shift: None,
             selection: None,
+            selection_dragging: false,
         }
     }
 
@@ -430,7 +468,7 @@ impl Terminal {
         let before = self.screen().grid.view();
         self.screen_mut().grid.scroll_view(delta);
         if self.screen().grid.view() != before {
-            self.clear_selection();
+            self.clear_selection_on_change();
         }
     }
 
@@ -446,7 +484,7 @@ impl Terminal {
     pub(crate) fn start_word_selection(&mut self, x: usize, y: usize) {
         let point = self.selection_point(x, y);
         let Some(range) = selection::word_unit(&self.screen().grid, point) else {
-            self.selection = None;
+            self.clear_selection();
             return;
         };
         self.selection = Some(Selection {
@@ -497,6 +535,24 @@ impl Terminal {
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_dragging = false;
+    }
+
+    pub(crate) fn set_selection_dragging(&mut self, dragging: bool) {
+        self.selection_dragging = dragging;
+    }
+
+    #[inline]
+    fn clear_selection_on_change(&mut self) {
+        if !self.selection_dragging {
+            self.selection = None;
+        } else if let Some(word) = self
+            .selection
+            .as_mut()
+            .and_then(|selection| selection.word.as_mut())
+        {
+            word.target = word.initial;
+        }
     }
 
     pub fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
@@ -646,6 +702,10 @@ impl Terminal {
             ..Style::default()
         };
         let size = self.size;
+        let old = (self.selection_dragging && self.selection.is_some()).then(|| {
+            let grid = &self.screen().grid;
+            (grid.view(), grid.history_len())
+        });
         {
             let screen = self.screen_mut();
             screen.grid.scroll(top, bottom, signed, style);
@@ -657,7 +717,30 @@ impl Terminal {
                     .scroll(top, bottom, signed, full, history, size);
             }
         }
-        self.clear_selection();
+        let Some((old_view, old_history)) = old else {
+            self.clear_selection();
+            return;
+        };
+        let new_history = self.screen().grid.history_len();
+        let history_scroll = signed > 0 && top == 0 && bottom == rows && !self.using_alt();
+        if !history_scroll || new_history == 0 {
+            self.clear_selection_on_change();
+            return;
+        }
+        if old_view == 0 {
+            self.screen_mut().grid.scroll_view(count);
+        }
+        let evicted = old_history
+            .saturating_add(count as usize)
+            .saturating_sub(new_history);
+        if evicted > 0
+            && !self
+                .selection
+                .as_mut()
+                .is_some_and(|selection| selection.evict_rows(evicted))
+        {
+            self.clear_selection();
+        }
     }
 
     fn advance(&mut self, n: usize) {
@@ -826,7 +909,7 @@ impl Terminal {
                 self.screen_mut().cursor.wrap = false;
             }
         }
-        self.clear_selection();
+        self.clear_selection_on_change();
     }
 
     fn print_ascii_line(&mut self, bytes: &[u8]) {
@@ -846,7 +929,7 @@ impl Terminal {
                 screen.grid.write_ascii(y, x, bytes, style);
             }
             self.last_printed = bytes.last().map(|&byte| byte as char);
-            self.clear_selection();
+            self.clear_selection_on_change();
         } else {
             self.print_ascii(bytes);
         }
@@ -912,7 +995,7 @@ impl Terminal {
             )
         };
         self.screen_mut().grid.write_wide(y, x, chars, style);
-        self.clear_selection();
+        self.clear_selection_on_change();
         let wrap = self.wrap;
         let cursor = &mut self.screen_mut().cursor;
         cursor.x = x + chars.len() * 2;
@@ -944,7 +1027,7 @@ impl Terminal {
                 {
                     if !extra.is_full() {
                         self.screen_mut().grid.append_extra(cur_y, x, ch);
-                        self.clear_selection();
+                        self.clear_selection_on_change();
                     }
                     return;
                 }
@@ -980,7 +1063,7 @@ impl Terminal {
         self.screen_mut()
             .grid
             .put(y, x, ch, cell_width as u8, style);
-        self.clear_selection();
+        self.clear_selection_on_change();
         let wrap = self.wrap;
         let cursor = &mut self.screen_mut().cursor;
         cursor.x = x + cell_width;
@@ -1054,7 +1137,7 @@ impl Terminal {
                         self.screen_mut().grid.put(y, x, 'E', 1, Style::default());
                     }
                 }
-                self.clear_selection();
+                self.clear_selection_on_change();
             }
             return;
         }
@@ -1379,14 +1462,14 @@ impl Terminal {
                 let count = n.min(cols.saturating_sub(cur_x));
                 if count > 0 {
                     self.screen_mut().grid.insert(cur_y, cur_x, count, style);
-                    self.clear_selection();
+                    self.clear_selection_on_change();
                 }
             }
             b'P' => {
                 let count = n.min(cols.saturating_sub(cur_x));
                 if count > 0 {
                     self.screen_mut().grid.delete(cur_y, cur_x, count, style);
-                    self.clear_selection();
+                    self.clear_selection_on_change();
                 }
             }
             b'L' | b'M' | b'S' | b'T' => {
@@ -1509,12 +1592,12 @@ impl Terminal {
                 }
             }
         }
-        self.clear_selection();
+        self.clear_selection_on_change();
     }
 
     fn erase_live_row(&mut self, y: usize, from: usize, to: usize, style: Style) {
         self.screen_mut().grid.erase(y, from, to, style);
-        self.clear_selection();
+        self.clear_selection_on_change();
     }
 
     fn rep(&mut self, n: usize) {
@@ -1859,6 +1942,13 @@ mod tests {
 
     fn terminal(cols: u16, rows: u16) -> Terminal {
         Terminal::new(window(cols, rows))
+    }
+
+    fn terminal_with_history(cols: u16, rows: u16, history: usize) -> Terminal {
+        let mut term = terminal(cols, rows);
+        term.normal.grid =
+            crate::grid::Grid::new(usize::from(cols).max(1), usize::from(rows).max(1), history);
+        term
     }
 
     /// Visible row text without trailing default blank cells.
@@ -2446,6 +2536,325 @@ mod tests {
     }
 
     #[test]
+    fn selection_eviction_translates_clamps_and_clears() {
+        let mut selection = Selection {
+            anchor: Point { x: 2, y: 5 },
+            end: Point { x: 1, y: 3 },
+            word: Some(WordSelection {
+                initial: (Point { x: 0, y: 1 }, Point { x: 2, y: 2 }),
+                target: (Point { x: 1, y: 3 }, Point { x: 3, y: 4 }),
+            }),
+        };
+        assert!(selection.evict_rows(2));
+        assert_eq!(
+            selection,
+            Selection {
+                anchor: Point { x: 2, y: 3 },
+                end: Point { x: 1, y: 1 },
+                word: Some(WordSelection {
+                    initial: (Point { x: 0, y: 0 }, Point { x: 2, y: 0 }),
+                    target: (Point { x: 1, y: 1 }, Point { x: 3, y: 2 }),
+                }),
+            }
+        );
+        let mut clamped = Selection {
+            anchor: Point { x: 1, y: 2 },
+            end: Point { x: 3, y: 4 },
+            word: None,
+        };
+        assert!(clamped.evict_rows(3));
+        assert_eq!(
+            clamped,
+            Selection {
+                anchor: Point { x: 0, y: 0 },
+                end: Point { x: 3, y: 1 },
+                word: None,
+            }
+        );
+        let mut crossed = Selection {
+            anchor: Point { x: 3, y: 2 },
+            end: Point { x: 1, y: 3 },
+            word: None,
+        };
+        assert!(crossed.evict_rows(3));
+        assert_eq!(
+            crossed,
+            Selection {
+                anchor: Point { x: 0, y: 0 },
+                end: Point { x: 1, y: 0 },
+                word: None,
+            }
+        );
+        let mut reversed = Selection {
+            anchor: Point { x: 1, y: 3 },
+            end: Point { x: 3, y: 2 },
+            word: Some(WordSelection {
+                initial: (Point { x: 0, y: 2 }, Point { x: 0, y: 2 }),
+                target: (Point { x: 2, y: 3 }, Point { x: 3, y: 3 }),
+            }),
+        };
+        assert!(reversed.evict_rows(3));
+        assert_eq!(
+            reversed,
+            Selection {
+                anchor: Point { x: 1, y: 0 },
+                end: Point { x: 0, y: 0 },
+                word: Some(WordSelection {
+                    initial: (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }),
+                    target: (Point { x: 2, y: 0 }, Point { x: 3, y: 0 }),
+                }),
+            }
+        );
+        let mut gone = Selection {
+            anchor: Point { x: 0, y: 1 },
+            end: Point { x: 4, y: 2 },
+            word: Some(WordSelection {
+                initial: (Point { x: 0, y: 1 }, Point { x: 4, y: 2 }),
+                target: (Point { x: 0, y: 1 }, Point { x: 4, y: 2 }),
+            }),
+        };
+        assert!(!gone.evict_rows(3));
+    }
+
+    #[test]
+    fn dragging_selection_survives_refresh_erase_and_redraw() {
+        let mut term = terminal(8, 3);
+        term.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+        term.start_selection(1, 0);
+        term.update_selection(3, 1);
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("bcdef\nghij"));
+        term.set_selection_dragging(true);
+
+        term.feed(b"\x1b[1;2HXY");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("XYdef\nghij"));
+        term.feed(b"\x1b[1;1H\x1b[K");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        term.feed(b"\x1b[1;1H\x1b[2@");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        term.feed(b"\x1b[1;1H\x1b[2P");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        term.feed(b"\x1b[1;1H\x1b[2X");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        term.feed(b"\x1b#8");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+
+        term.feed(b"\x1b[2J\x1b[Hfinal\r\nsecond\r\nthird");
+        assert_eq!(term.selection_bounds(), Some((1, 0, 3, 1)));
+        assert!(term.selected(1, 0));
+        assert!(term.selected(3, 1));
+        assert_eq!(term.selection_text().as_deref(), Some("inal\nseco"));
+
+        term.set_selection_dragging(false);
+        assert_eq!(term.selection_text().as_deref(), Some("inal\nseco"));
+        term.feed(b"\x1b[1;1Hx");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn dragging_selection_history_growth_keeps_view() {
+        let mut term = terminal(4, 3);
+        term.feed(b"000\r\n111\r\n222");
+        term.start_selection(0, 1);
+        term.update_selection(3, 2);
+        assert_eq!(term.selection_bounds(), Some((0, 1, 3, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("111\n222"));
+        term.set_selection_dragging(true);
+
+        term.feed(b"\r\n333");
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_bounds(), Some((0, 1, 3, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("111\n222"));
+        assert_eq!(line(&term, 0), "000");
+        assert_eq!(line(&term, 1), "111");
+        assert_eq!(line(&term, 2), "222");
+
+        term.feed(b"\r\n444");
+        assert_eq!(term.view(), 2);
+        assert_eq!(term.selection_bounds(), Some((0, 1, 3, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("111\n222"));
+        assert_eq!(line(&term, 0), "000");
+        assert_eq!(line(&term, 1), "111");
+        assert_eq!(line(&term, 2), "222");
+
+        term.set_selection_dragging(false);
+        assert_eq!(term.selection_text().as_deref(), Some("111\n222"));
+        term.feed(b"\r\n555");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn dragging_selection_history_eviction_translates_and_clears() {
+        let mut term = terminal_with_history(4, 2, 2);
+        term.feed(b"000\r\n111\r\n222\r\n333");
+        assert_eq!(term.screen().grid.history_len(), 2);
+        assert_eq!(line(&term, 0), "222");
+        assert_eq!(line(&term, 1), "333");
+        term.start_selection(0, 0);
+        term.update_selection(3, 1);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 3, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("222\n333"));
+        term.set_selection_dragging(true);
+
+        term.feed(b"\r\n444");
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 3, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("222\n333"));
+        assert_eq!(line(&term, 0), "222");
+        assert_eq!(line(&term, 1), "333");
+
+        term.feed(b"\r\n555");
+        assert_eq!(term.view(), 2);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 3, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("222\n333"));
+        assert_eq!(line(&term, 0), "222");
+        assert_eq!(line(&term, 1), "333");
+
+        term.feed(b"\r\n666");
+        assert_eq!(term.view(), 2);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 3, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("333"));
+        assert_eq!(line(&term, 0), "333");
+        assert_eq!(line(&term, 1), "444");
+
+        term.feed(b"\r\n777");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+        assert!(!term.selection_dragging);
+    }
+
+    #[test]
+    fn dragging_selection_local_and_alt_scroll_preserve_screen_coords() {
+        let mut term = terminal(5, 3);
+        term.feed(b"a\r\nb\r\nc");
+        term.feed(b"\x1b[2;3r\x1b[2;1H");
+        term.start_selection(0, 1);
+        term.update_selection(0, 2);
+        assert_eq!(term.selection_bounds(), Some((0, 1, 0, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("b\nc"));
+        term.set_selection_dragging(true);
+        term.feed(b"\r\n\r\nx");
+        assert_eq!(term.view(), 0);
+        assert_eq!(term.selection_bounds(), Some((0, 1, 0, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("c\nx"));
+        assert_eq!(line(&term, 0), "a");
+        assert_eq!(line(&term, 1), "c");
+        assert_eq!(line(&term, 2), "x");
+
+        let mut alt = terminal(5, 2);
+        alt.feed(b"\x1b[?1049h0\r\n1\r\n2\r\n3");
+        assert_eq!(line(&alt, 0), "2");
+        assert_eq!(line(&alt, 1), "3");
+        alt.start_selection(0, 0);
+        alt.update_selection(0, 1);
+        assert_eq!(alt.selection_bounds(), Some((0, 0, 0, 1)));
+        assert_eq!(alt.selection_text().as_deref(), Some("2\n3"));
+        alt.set_selection_dragging(true);
+        alt.feed(b"\r\n4");
+        assert_eq!(alt.view(), 0);
+        assert_eq!(alt.selection_bounds(), Some((0, 0, 0, 1)));
+        assert_eq!(alt.selection_text().as_deref(), Some("3\n4"));
+        alt.feed(b"\x1b[?1049l");
+        assert_eq!(alt.selection_bounds(), None);
+        alt.feed(b"\x1b[?1049h");
+        assert_eq!(alt.selection_bounds(), None);
+    }
+
+    #[test]
+    fn dragging_selection_explicit_clears() {
+        let mut term = terminal(5, 2);
+        term.feed(b"hello\r\nworld");
+        let select = |term: &mut Terminal| {
+            term.start_selection(0, 0);
+            term.update_selection(2, 0);
+            term.set_selection_dragging(true);
+        };
+
+        select(&mut term);
+        term.feed(b"\x1b[3J");
+        assert_eq!(term.selection_bounds(), None);
+        assert!(!term.selection_dragging);
+
+        select(&mut term);
+        term.feed(b"\x1bc");
+        assert_eq!(term.selection_bounds(), None);
+        assert!(!term.selection_dragging);
+
+        select(&mut term);
+        term.resize(window(6, 2));
+        assert_eq!(term.selection_bounds(), None);
+        assert!(!term.selection_dragging);
+
+        select(&mut term);
+        term.feed(b"\x1b[?1049h");
+        assert_eq!(term.selection_bounds(), None);
+        assert!(!term.selection_dragging);
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.selection_bounds(), None);
+
+        select(&mut term);
+        term.clear_selection();
+        assert_eq!(term.selection_bounds(), None);
+        assert!(!term.selection_dragging);
+    }
+
+    #[test]
+    fn dragging_wide_selection_survives_history_growth() {
+        let mut term = terminal(4, 3);
+        term.feed("ab中\u{301}D\r\nE".as_bytes());
+        term.start_selection(1, 2);
+        term.update_selection(3, 0);
+        assert_eq!(term.selection_bounds(), Some((3, 0, 1, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("中\u{301}D\nE"));
+        term.set_selection_dragging(true);
+        term.feed(b"\r\nF");
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_bounds(), Some((3, 0, 1, 2)));
+        assert_eq!(term.selection_text().as_deref(), Some("中\u{301}D\nE"));
+        assert!(term.selected(3, 0));
+        assert!(term.selected(1, 2));
+        term.set_selection_dragging(false);
+        term.feed(b"\r\nG");
+        assert_eq!(term.selection_bounds(), None);
+    }
+
+    #[test]
+    fn dragging_selection_preserves_existing_view() {
+        let mut term = terminal(4, 3);
+        term.feed(b"000\r\n111\r\n222\r\n333");
+        term.scroll(1);
+        assert_eq!(term.view(), 1);
+        term.start_selection(0, 0);
+        term.update_selection(3, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("000"));
+        term.set_selection_dragging(true);
+        term.feed(b"\r\n444");
+        assert_eq!(term.view(), 2);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 3, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("000"));
+    }
+
+    #[test]
+    fn dragging_selection_survives_viewport_scroll() {
+        let mut term = terminal(4, 3);
+        term.feed(b"000\r\n111\r\n222\r\n333");
+        term.start_selection(0, 0);
+        term.update_selection(3, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("111"));
+        term.set_selection_dragging(true);
+        term.scroll(1);
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_text().as_deref(), Some("111"));
+        term.set_selection_dragging(false);
+        term.scroll(-1);
+        assert_eq!(term.view(), 0);
+        assert_eq!(term.selection_bounds(), None);
+    }
+
+    #[test]
     fn word_selection_extends_reverses_and_breaks() {
         let mut term = terminal(40, 2);
         term.feed(b"foo bar-baz:key https://x/y?z=1 !");
@@ -2560,6 +2969,85 @@ mod tests {
         let mut blank = terminal(4, 2);
         blank.start_word_selection(99, 99);
         assert_eq!(blank.selection_bounds(), None);
+    }
+
+    #[test]
+    fn word_drag_survives_history_eviction_and_clears_when_gone() {
+        let mut term = terminal_with_history(5, 2, 2);
+        term.feed(b"aa bb\r\ncc dd\r\nee ff\r\ngg hh");
+        term.start_word_selection(0, 0);
+        term.set_selection_dragging(true);
+        term.update_selection(0, 1);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("ee ff\ngg"));
+
+        term.feed(b"\r\n");
+        assert_eq!(term.view(), 1);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("ee ff\ngg"));
+
+        term.feed(b"\r\n");
+        assert_eq!(term.view(), 2);
+        assert_eq!(term.selection_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(term.selection_text().as_deref(), Some("ee ff\ngg"));
+
+        term.feed(b"\r\n");
+        assert_eq!(term.selection_bounds(), Some((0, 0, 1, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("gg"));
+
+        term.feed(b"\r\n");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+        assert!(!term.selection_dragging);
+    }
+
+    #[test]
+    fn word_drag_redraw_invalidates_target_and_hard_switches_clear() {
+        let mut term = terminal(20, 2);
+        term.feed(b"alpha beta gamma");
+        term.start_word_selection(6, 0);
+        term.set_selection_dragging(true);
+        term.update_selection(11, 0);
+        assert_eq!(term.selection_bounds(), Some((6, 0, 15, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("beta gamma"));
+        term.feed(b"\x1b[1;12Hxy   ");
+        assert_eq!(term.selection_bounds(), Some((6, 0, 15, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("beta xy"));
+        assert_eq!(
+            term.selection.unwrap().word.unwrap().target,
+            (Point { x: 6, y: 0 }, Point { x: 9, y: 0 })
+        );
+        term.update_selection(11, 0);
+        assert_eq!(term.selection_bounds(), Some((6, 0, 12, 0)));
+        assert_eq!(term.selection_text().as_deref(), Some("beta xy"));
+
+        let mut local = terminal(8, 3);
+        local.feed(b"aa bb\r\ncc dd\r\nee ff");
+        local.feed(b"\x1b[2;3r");
+        local.start_word_selection(0, 1);
+        local.set_selection_dragging(true);
+        local.update_selection(0, 2);
+        assert_eq!(local.selection_bounds(), Some((0, 1, 1, 2)));
+        assert_eq!(local.selection_text().as_deref(), Some("cc dd\nee"));
+        local.feed(b"\x1b[3;1H\r\n");
+        assert_eq!(local.selection_bounds(), Some((0, 1, 1, 2)));
+        local.update_selection(0, 2);
+        assert_eq!(local.selection_bounds(), Some((0, 1, 0, 2)));
+
+        term.feed(b"\x1b[?1049h");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+        assert!(!term.selection_dragging);
+        term.feed(b"\x1b[?1049l");
+        term.feed(b"\x1b[1;1Halpha beta gamma");
+        term.start_word_selection(6, 0);
+        term.set_selection_dragging(true);
+        term.update_selection(11, 0);
+        assert_eq!(term.selection_bounds(), Some((6, 0, 15, 0)));
+        term.feed(b"\x1bc");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.selection_text(), None);
+        assert!(!term.selection_dragging);
     }
 
     #[test]

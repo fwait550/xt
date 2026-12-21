@@ -86,12 +86,14 @@ impl Mouse {
                 self.wheel(*delta, mods, term, size, origin)
             }
             WindowEvent::CursorLeft { .. } => {
+                term.set_selection_dragging(false);
                 self.wheel = 0.0;
                 self.drag = None;
                 self.last_click = None;
                 Action::None
             }
             WindowEvent::Focused(false) => {
+                term.set_selection_dragging(false);
                 self.buttons = 0;
                 self.reported = 0;
                 self.drag = None;
@@ -116,6 +118,7 @@ impl Mouse {
         };
         if term.selection_bounds().is_none() {
             self.drag = None;
+            term.set_selection_dragging(false);
             return (false, None);
         }
         if !drag.moved {
@@ -182,6 +185,7 @@ impl Mouse {
         if let Some(drag) = self.drag.as_mut() {
             if drag.active && term.selection_bounds().is_none() {
                 self.drag = None;
+                term.set_selection_dragging(false);
                 return Action::None;
             }
             let outward = cell != drag.anchor
@@ -199,6 +203,7 @@ impl Mouse {
                 }
                 term.start_selection(drag.anchor.0, drag.anchor.1);
                 term.update_selection(cell.0, cell.1);
+                term.set_selection_dragging(true);
                 drag.active = true;
                 drag.moved = true;
                 drag.last = cell;
@@ -264,6 +269,7 @@ impl Mouse {
         let mask = 1 << LEFT;
         let was_down = self.buttons & mask != 0;
         self.buttons |= mask;
+        term.set_selection_dragging(false);
         if let Some(action) = self.tui_press(LEFT, mods, term, cell) {
             return action;
         }
@@ -279,7 +285,9 @@ impl Mouse {
         let active = if double {
             self.last_click = None;
             term.start_word_selection(cell.0, cell.1);
-            term.selection_bounds().is_some()
+            let active = term.selection_bounds().is_some();
+            term.set_selection_dragging(active);
+            active
         } else {
             self.last_click = Some(Click {
                 at: now,
@@ -314,6 +322,9 @@ impl Mouse {
         }
         match state {
             ElementState::Released => {
+                if index == LEFT {
+                    term.set_selection_dragging(false);
+                }
                 if self.buttons & mask == 0 {
                     return Action::None;
                 }
@@ -384,6 +395,7 @@ impl Mouse {
         let mode = term.mode;
         if self.drag.is_some_and(|drag| drag.active) && term.selection_bounds().is_none() {
             self.drag = None;
+            term.set_selection_dragging(false);
         }
 
         if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift_key() {
@@ -1300,6 +1312,107 @@ mod tests {
         assert_eq!(bottom.term.selection_text().as_deref(), Some("pqrst"));
         assert_eq!(bottom.tick(b + Duration::from_millis(120)), (false, None));
         assert_eq!(bottom.term.view(), 0);
+    }
+
+    #[test]
+    fn drag_survives_output_erase_redraw_and_copies_latest() {
+        let mut h = Harness::new(8, 3);
+        h.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+        let n = ModifiersState::empty();
+        h.move_to(1, 0, n);
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.move_to(3, 1, n), Action::Redraw);
+        assert_eq!(h.term.selection_text().as_deref(), Some("bcdef\nghij"));
+        h.feed(b"\x1b[3;1HZZ");
+        assert_eq!(h.term.selection_text().as_deref(), Some("bcdef\nghij"));
+        h.feed(b"\x1b[1;2HXY");
+        assert_eq!(h.term.selection_text().as_deref(), Some("XYdef\nghij"));
+        h.feed(b"\x1b[2J\x1b[Hfinal\r\nsecond\r\nthird");
+        assert_eq!(h.term.selection_text().as_deref(), Some("inal\nseco"));
+        assert_eq!(h.move_to(4, 1, n), Action::Redraw);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("inal\nsecon".into())
+        );
+    }
+
+    #[test]
+    fn double_click_held_survives_refresh_scroll_and_copies() {
+        let mut h = Harness::new(12, 2);
+        h.feed(b"alpha beta\r\ngamma delta");
+        let n = ModifiersState::empty();
+        let t0 = Instant::now();
+        h.move_to(1, 0, n);
+        click(&mut h, t0, n);
+        h.press_left_at(t0 + Duration::from_millis(100), n);
+        assert_eq!(h.term.selection_text().as_deref(), Some("alpha"));
+        h.feed(b"\x1b[1;1Homega");
+        assert_eq!(h.term.selection_text().as_deref(), Some("omega"));
+        h.feed(b"\x1b[2;1H\r\nnext");
+        assert_eq!(h.term.selection_text().as_deref(), Some("omega"));
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("omega".into())
+        );
+        h.feed(b"\x1b[1;1HZ");
+        assert_eq!(h.term.selection_text(), None);
+    }
+
+    #[test]
+    fn focus_and_cursor_leave_clear_dragging_then_output_cancels() {
+        let n = ModifiersState::empty();
+        let mut h = Harness::new(8, 2);
+        h.feed(b"abcdef\r\nghijkl");
+        h.move_to(1, 0, n);
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.move_to(2, 0, n), Action::Redraw);
+        assert_eq!(h.term.selection_text().as_deref(), Some("bc"));
+        h.act(&WindowEvent::Focused(false), n);
+        h.feed(b"\x1b[1;1HX");
+        assert_eq!(h.term.selection_text(), None);
+        assert_eq!(h.release(MouseButton::Left, n), Action::None);
+        assert_eq!(h.move_to(3, 0, n), Action::None);
+        assert_eq!(h.term.selection_text(), None);
+
+        let mut left = Harness::new(8, 2);
+        left.feed(b"abcdef\r\nghijkl");
+        left.move_to(1, 0, n);
+        left.press(MouseButton::Left, n);
+        assert_eq!(left.move_to(2, 0, n), Action::Redraw);
+        assert_eq!(left.term.selection_text().as_deref(), Some("bc"));
+        left.cursor_left(n);
+        left.feed(b"\x1b[1;1HX");
+        assert_eq!(left.term.selection_text(), None);
+        assert_eq!(left.release(MouseButton::Left, n), Action::None);
+    }
+
+    #[test]
+    fn explicit_clear_does_not_revive_invalidated_selection() {
+        let n = ModifiersState::empty();
+        let mut h = Harness::new(8, 2);
+        h.feed(b"abcdef\r\nghijkl");
+        h.move_to(1, 0, n);
+        h.press(MouseButton::Left, n);
+        assert_eq!(h.move_to(2, 0, n), Action::Redraw);
+        assert_eq!(h.term.selection_text().as_deref(), Some("bc"));
+        h.term.clear_selection();
+        assert_eq!(h.tick(Instant::now()), (false, None));
+        assert_eq!(h.move_to(3, 0, n), Action::None);
+        assert_eq!(h.term.selection_text(), None);
+        assert_eq!(h.release(MouseButton::Left, n), Action::None);
+
+        let mut alt = Harness::new(8, 2);
+        alt.feed(b"abcdef\r\nghijkl");
+        alt.move_to(1, 0, n);
+        alt.press(MouseButton::Left, n);
+        assert_eq!(alt.move_to(2, 0, n), Action::Redraw);
+        alt.feed(b"\x1b[?1049h");
+        assert_eq!(alt.tick(Instant::now()), (false, None));
+        assert_eq!(alt.move_to(3, 0, n), Action::None);
+        assert_eq!(alt.term.selection_text(), None);
+        alt.feed(b"\x1b[?1049l");
+        assert_eq!(alt.term.selection_text(), None);
+        assert_eq!(alt.release(MouseButton::Left, n), Action::None);
     }
 
     fn click(h: &mut Harness, now: Instant, mods: ModifiersState) {
