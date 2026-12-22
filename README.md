@@ -133,7 +133,7 @@ cargo run --locked
 
 ## 测试与性能
 
-无显示环境运行单元测试和无显示 CLI 测试不需要 Wayland，命令为 `cargo test --locked`。三个 Wayland CLI 测试需隔离合成器，分别是 PTY 验收、光标查询回环和 Python3 协议回环，串行运行。
+无显示环境运行单元测试和无显示 CLI 测试不需要 Wayland，命令为 `cargo test --locked`。四个 Wayland CLI 测试需隔离合成器，分别是 PTY 验收、光标查询回环、同步输出延迟刷新与超时恢复以及 Python3 协议回环，串行运行。
 
 ```sh
 cargo test --locked --test cli -- --include-ignored --test-threads=1
