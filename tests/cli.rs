@@ -255,6 +255,52 @@ exit 17
 
 #[test]
 #[ignore = "requires an isolated Wayland compositor"]
+fn wayland_synchronized_output_defers_frames_and_recovers_after_timeout() {
+    // Window titles mark PTY updates in the Wayland trace, even when drawing is paused.
+    let script = r#"
+printf '\e[?25lold\r\nprogress'
+sleep 0.25
+printf '\e[?2026h\e]2;sync-start\a\r\e[1A\e[J'
+sleep 0.03
+printf 'building'
+sleep 0.03
+printf '\e[?2026l\e]2;sync-end\a'
+sleep 0.25
+printf '\e[?2026h\e]2;sync-unfinished\a\r\e[Jdone'
+sleep 0.5
+"#;
+    let output = Command::new("timeout")
+        .args([
+            "10s",
+            BIN,
+            "-e",
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+        ])
+        .env("WAYLAND_DEBUG", "client")
+        .output()
+        .expect("run xt synchronized output");
+    let trace = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{trace}");
+    let (_, updates) = trace
+        .split_once("set_title(\"sync-start\")")
+        .expect("start update");
+    let (partial, released) = updates
+        .split_once("set_title(\"sync-end\")")
+        .expect("end update");
+    let (complete, timeout) = released
+        .split_once("set_title(\"sync-unfinished\")")
+        .expect("unfinished update");
+    assert!(!partial.contains(".attach(wl_buffer"), "{partial}");
+    assert!(complete.contains(".attach(wl_buffer"), "{complete}");
+    assert!(timeout.contains(".attach(wl_buffer"), "{timeout}");
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland compositor"]
 fn wayland_pty_protocol_roundtrip() {
     let dir = TempDir::new();
     let config = dir.write(

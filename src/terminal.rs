@@ -1,6 +1,8 @@
 //! Terminal state: applies parser events to the grid, tracks modes, cursor,
 //! scroll region, alternate screen, selection, and query replies.
 
+use std::time::{Duration, Instant};
+
 use unicode_width::UnicodeWidthChar;
 
 use crate::attributes;
@@ -13,6 +15,8 @@ mod selection;
 
 const NORMAL_HISTORY: usize = 5000;
 const ALTERNATE_HISTORY: usize = 0;
+/// Bound how long an unterminated DEC synchronized update can hold the display.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 const PLACEHOLDER: char = '\u{10eeee}';
 
 type PasteHandler<'a> = dyn FnMut(Option<&[u8]>, bool, &mut Vec<u8>) + 'a;
@@ -253,6 +257,7 @@ pub struct Terminal {
     insert: bool,
     reverse_wrap: bool,
     report_size: bool,
+    sync_deadline: Option<Instant>,
     last_printed: Option<char>,
     single_shift: Option<usize>,
     selection: Option<Selection>,
@@ -293,6 +298,7 @@ impl Terminal {
             insert: false,
             reverse_wrap: false,
             report_size: false,
+            sync_deadline: None,
             last_printed: None,
             single_shift: None,
             selection: None,
@@ -351,6 +357,17 @@ impl Terminal {
 
     pub fn keyboard_flags(&self) -> u8 {
         self.screen().keyboard.current
+    }
+
+    /// While set, keep parsing output but leave the last complete frame on screen.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.sync_deadline
+    }
+
+    pub fn expire_sync(&mut self, now: Instant) -> bool {
+        self.sync_deadline
+            .take_if(|deadline| *deadline <= now)
+            .is_some()
     }
 
     #[cfg(test)]
@@ -1096,6 +1113,7 @@ impl Terminal {
         self.reverse_wrap = false;
         self.reverse = false;
         self.report_size = false;
+        self.sync_deadline = None;
         self.modify_other_keys = 1;
         self.normal.keyboard = KeyboardStack::default();
         self.alternate.keyboard = KeyboardStack::default();
@@ -1779,6 +1797,14 @@ impl Terminal {
                 }
             }
             2004 => self.set_flag(TermMode::BRACKETED_PASTE, enabled),
+            2026 => {
+                if enabled {
+                    self.sync_deadline
+                        .get_or_insert_with(|| Instant::now() + SYNC_TIMEOUT);
+                } else {
+                    self.sync_deadline = None;
+                }
+            }
             2048 => {
                 self.report_size = enabled;
                 if enabled {
@@ -1821,6 +1847,7 @@ impl Terminal {
             1006 => Some(self.mode.contains(TermMode::SGR_MOUSE)),
             1007 => Some(self.mode.contains(TermMode::ALTERNATE_SCROLL)),
             2004 => Some(self.mode.contains(TermMode::BRACKETED_PASTE)),
+            2026 => Some(self.sync_deadline.is_some()),
             2048 => Some(self.report_size),
             5522 => Some(self.paste_events),
             _ => None,
@@ -2246,6 +2273,46 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_output_parses_split_progress_updates_and_replies_immediately() {
+        let mut term = terminal(20, 3);
+        term.feed(b"compiling\r\nold\x1b[?2026$p\x1b[?20");
+        assert_eq!(replies(&mut term), "\x1b[?2026;2$y");
+        assert_eq!(term.sync_deadline(), None);
+
+        term.feed(b"26h\r\x1b[1A\x1b[J");
+        let deadline = term.sync_deadline().unwrap();
+        term.feed(b"building\x1b[?2026$p\x1b[6n\x1b[?2026");
+        assert_eq!(replies(&mut term), "\x1b[?2026;1$y\x1b[1;9R");
+        assert_eq!(term.sync_deadline(), Some(deadline));
+
+        term.feed(b"l\x1b[?2026$p");
+        assert_eq!(term.sync_deadline(), None);
+        assert_eq!(replies(&mut term), "\x1b[?2026;2$y");
+        assert_eq!(line(&term, 0), "building");
+        assert_eq!(line(&term, 1), "");
+    }
+
+    #[test]
+    fn synchronized_output_releases_on_timeout_or_reset() {
+        let mut term = terminal(10, 3);
+        term.feed(b"\x1b[?2026h");
+        let deadline = term.sync_deadline().unwrap();
+        term.feed(b"\x1b[?2026hpartial");
+        assert!(!term.expire_sync(deadline - Duration::from_millis(1)));
+        assert!(term.expire_sync(deadline));
+        assert!(!term.expire_sync(deadline));
+        term.feed(b"\x1b[?2026$p");
+        assert_eq!(replies(&mut term), "\x1b[?2026;2$y");
+        assert_eq!(line(&term, 0), "partial");
+
+        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+            term.feed(b"\x1b[?2026h");
+            term.feed(reset);
+            assert_eq!(term.sync_deadline(), None);
+        }
+    }
+
+    #[test]
     fn modes_decrqm_and_removed_capabilities() {
         let mut term = terminal(10, 3);
         assert_eq!(term.mode, TermMode::ALTERNATE_SCROLL);
@@ -2258,13 +2325,11 @@ mod tests {
         term.feed(b"\x1b[?2004l\x1b[?2004$p");
         assert_eq!(replies(&mut term), "\x1b[?2004;2$y");
 
-        for removed in [1015u32, 1016, 2026] {
+        for removed in [1015u32, 1016] {
             let query = format!("\x1b[?{removed}$p");
             term.feed(query.as_bytes());
             assert_eq!(replies(&mut term), format!("\x1b[?{removed};0$y"));
         }
-        term.feed(b"\x1b[?2026h");
-        assert_eq!(term.mode, TermMode::ALTERNATE_SCROLL);
 
         term.feed(b"\x1b[?5522$p");
         assert_eq!(replies(&mut term), "\x1b[?5522;2$y");

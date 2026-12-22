@@ -2224,6 +2224,43 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_chunks_redraw_without_cursor_trail() {
+        let (mut renderer, mut term, cell) = setup(
+            8,
+            6,
+            1.0,
+            b"\x1b[?1049h\x1b[?12lone\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\x1b[6;1H",
+        );
+        let width = u32::from(cell.0) * 8;
+        let height = u32::from(cell.1) * 6;
+        let ch = usize::from(cell.1);
+        let cursor_color = palette::resolve(Color::Cursor, &term.colors);
+        let (_, before) = draw_bytes(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert_eq!(term.cursor(), Some((0, 5)));
+        assert!(!renderer.frame.as_ref().unwrap().has_trail());
+
+        // xh rewrites scrolled rows before returning to the input prompt.
+        term.feed(b"\x1b[?2026h\x1b[1;1Htwo\x1b[K\x1b[2;1Hthree");
+        assert!(term.sync_deadline().is_some());
+        term.feed(b"\x1b[3;1Hfour\x1b[K\x1b[4;1Hfive\x1b[5;1Hsix\x1b[K");
+        assert!(term.sync_deadline().is_some());
+        term.feed(b"\x1b[6;1H\x1b[?25h\x1b[?2026l");
+        assert!(term.sync_deadline().is_none());
+
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), true, "");
+        assert!(!damage.is_empty());
+        assert!(!renderer.frame.as_ref().unwrap().has_trail());
+        assert!(renderer.next_frame().is_none());
+        assert_eq!(term.cursor(), Some((0, 5)));
+        assert_eq!(pixel_at(&image, 0, 5 * ch + ch / 2), cursor_color);
+        assert_ne!(surface_bytes(&image), before);
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), true, "")
+        );
+    }
+
+    #[test]
     fn scroll_reuse_falls_back_when_surface_is_cloned() {
         let (mut renderer, mut term, cell) =
             setup(8, 6, 1.0, b"\x1b[?12l\x1b[?25lA\r\nB\r\nC\r\nD\r\nE\r\nF");

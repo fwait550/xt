@@ -345,7 +345,9 @@ impl App {
     }
 
     fn request_redraw(&self) {
-        if let Some(view) = &self.view {
+        if self.terminal.sync_deadline().is_none()
+            && let Some(view) = &self.view
+        {
             view.window.request_redraw();
         }
     }
@@ -864,6 +866,10 @@ impl App {
     }
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
+        // A redraw may already have been queued before the synchronized update began.
+        if self.terminal.sync_deadline().is_some() {
+            return;
+        }
         let result = match &mut self.view {
             Some(view) => view.draw(&self.terminal, self.focused, &self.preedit),
             None => return,
@@ -1141,8 +1147,13 @@ impl ApplicationHandler for App {
                 self.paste.revoke();
             }
         }
-        let view_frame = self.view.as_ref().and_then(View::next_frame);
-        if view_frame.is_some_and(|frame| frame <= now)
+        let sync_expired = self.terminal.expire_sync(now);
+        let view_frame = self
+            .terminal
+            .sync_deadline()
+            .or_else(|| self.view.as_ref().and_then(View::next_frame));
+        if sync_expired
+            || view_frame.is_some_and(|frame| frame <= now)
             || graphics_next.is_some_and(|next| next <= now)
         {
             self.request_redraw();
