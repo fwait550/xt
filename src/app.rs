@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{ImePurpose, WindowId};
 
 use crate::cli::Options;
@@ -237,6 +237,7 @@ struct App {
     preedit: String,
     title: String,
     status: u8,
+    url_mode_drawn: Option<u64>,
 }
 
 impl App {
@@ -269,6 +270,7 @@ impl App {
             preedit: String::new(),
             title,
             status: 0,
+            url_mode_drawn: None,
         }
     }
 
@@ -870,12 +872,14 @@ impl App {
         if self.terminal.sync_deadline().is_some() {
             return;
         }
+        let url_revision = self.terminal.url_mode_revision();
         let result = match &mut self.view {
             Some(view) => view.draw(&self.terminal, self.focused, &self.preedit),
             None => return,
         };
-        if let Err(err) = result {
-            self.fail(event_loop, err);
+        match result {
+            Ok(()) => self.url_mode_drawn = Some(url_revision),
+            Err(err) => self.fail(event_loop, err),
         }
     }
 
@@ -917,6 +921,13 @@ impl App {
                 if !bytes.is_empty() {
                     self.dispatch_send(bytes);
                 }
+            }
+            return;
+        }
+
+        if self.terminal.url_mode_active() {
+            if !event.repeat {
+                self.handle_url_mode_key(event);
             }
             return;
         }
@@ -973,6 +984,37 @@ impl App {
         self.dispatch_typed(bytes);
     }
 
+    fn handle_url_mode_key(&mut self, event: &KeyEvent) {
+        if event.logical_key == Key::Named(NamedKey::Escape) {
+            self.terminal.exit_url_mode();
+            self.request_redraw();
+            return;
+        }
+        if self.mods.control_key() || self.mods.alt_key() || self.mods.super_key() {
+            return;
+        }
+        let Key::Character(text) = &event.logical_key else {
+            return;
+        };
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        // Only accept labels after the frame for this URL-mode revision has
+        // been drawn; otherwise a background update could leave older labels
+        // visible while their keys map to links on the newer screen.
+        if self.url_mode_drawn != Some(self.terminal.url_mode_revision()) {
+            return;
+        }
+        if let Some(uri) = self.terminal.open_url_hint(ch) {
+            self.request_redraw();
+            open_url(&uri);
+        } else if !self.terminal.url_mode_active() {
+            // A stale label may have invalidated URL mode; repaint to remove it.
+            self.request_redraw();
+        }
+    }
+
     fn encode_key(&self, event: &KeyEvent) -> Vec<u8> {
         input::encode_key(
             event,
@@ -1008,6 +1050,11 @@ impl App {
             }
             Shortcut::Zoom(delta) => {
                 self.update_view(event_loop, |view| view.zoom(delta));
+            }
+            Shortcut::UrlMode => {
+                if self.terminal.enter_url_mode() {
+                    self.request_redraw();
+                }
             }
         }
     }
@@ -1363,6 +1410,29 @@ fn earliest_after(
         .min()
 }
 
+fn url_open_command(uri: &str) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("xdg-open");
+    command
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn open_url(uri: &str) {
+    match url_open_command(uri).spawn() {
+        Ok(mut child) => {
+            let _ = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => eprintln!("xt: failed to open URL: {err}"),
+    }
+}
+
 fn page(rows: u16) -> i32 {
     i32::from(rows.saturating_sub(1).max(1))
 }
@@ -1428,6 +1498,15 @@ mod tests {
 
     fn spawn_failure_status(options: &Options) -> u8 {
         explicit_command_status(options).map_or(1, CommandStatus::code)
+    }
+
+    #[test]
+    fn url_open_runs_xdg_open_directly_without_shell() {
+        let uri = "https://example.com/?q=$(touch /tmp/xt-url-test)&x=;echo";
+        let command = url_open_command(uri);
+        assert_eq!(command.get_program(), OsStr::new("xdg-open"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args, vec![OsStr::new(uri)]);
     }
 
     #[test]

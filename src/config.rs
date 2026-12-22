@@ -97,6 +97,7 @@ pub enum Shortcut {
     ScrollUp,
     ScrollDown,
     Zoom(i32),
+    UrlMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,10 +110,11 @@ enum Action {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    UrlMode,
 }
 
 impl Action {
-    const COUNT: usize = 8;
+    const COUNT: usize = 9;
     const ALL: [Self; Self::COUNT] = [
         Self::Copy,
         Self::Paste,
@@ -122,6 +124,7 @@ impl Action {
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
+        Self::UrlMode,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -134,6 +137,7 @@ impl Action {
             "zoom-in" => Self::ZoomIn,
             "zoom-out" => Self::ZoomOut,
             "zoom-reset" => Self::ZoomReset,
+            "url-mode" => Self::UrlMode,
             _ => return None,
         })
     }
@@ -156,6 +160,7 @@ impl Action {
             Self::ZoomIn => Shortcut::Zoom(1),
             Self::ZoomOut => Shortcut::Zoom(-1),
             Self::ZoomReset => Shortcut::Zoom(0),
+            Self::UrlMode => Shortcut::UrlMode,
         }
     }
 }
@@ -685,6 +690,7 @@ fn default_action(key: &Key, mods: Mods) -> Option<Action> {
             "+" | "=" => Some(Action::ZoomIn),
             _ if text.eq_ignore_ascii_case("c") => Some(Action::Copy),
             _ if text.eq_ignore_ascii_case("v") => Some(Action::Paste),
+            _ if text.eq_ignore_ascii_case("o") => Some(Action::UrlMode),
             _ => None,
         }
     } else if mods.shift {
@@ -847,7 +853,16 @@ mod tests {
         assert_eq!(config.shortcut(&character("c"), CTRL), None);
         assert_eq!(config.shortcut(&character("c"), SHIFT), None);
         assert_eq!(config.shortcut(&character("c"), CTRL | SHIFT | ALT), None);
-        assert_eq!(config.shortcut(&character("o"), CTRL | SHIFT), None);
+        assert_eq!(
+            config.shortcut(&character("o"), CTRL | SHIFT),
+            Some(Shortcut::UrlMode)
+        );
+        assert_eq!(
+            config.shortcut(&character("O"), CTRL | SHIFT),
+            Some(Shortcut::UrlMode)
+        );
+        assert_eq!(config.shortcut(&character("o"), CTRL), None);
+        assert_eq!(config.shortcut(&character("o"), SHIFT), None);
         assert_eq!(
             config.shortcut(&named(NamedKey::PageUp), CTRL | SHIFT),
             None
@@ -883,6 +898,15 @@ mod tests {
         let disabled = parse("[key-bindings]\npaste=none\n").unwrap();
         assert_eq!(disabled.shortcut(&character("v"), CTRL | SHIFT), None);
         assert!(!disabled.default_paste());
+
+        let url = parse("[key-bindings]\nurl-mode=Ctrl+Shift+U\n").unwrap();
+        assert_eq!(
+            url.shortcut(&character("u"), CTRL | SHIFT),
+            Some(Shortcut::UrlMode)
+        );
+        assert_eq!(url.shortcut(&character("o"), CTRL | SHIFT), None);
+        let url_disabled = parse("[key-bindings]\nurl-mode=none\n").unwrap();
+        assert_eq!(url_disabled.shortcut(&character("o"), CTRL | SHIFT), None);
 
         let precedence = parse("[key-bindings]\ncopy=Ctrl+Shift+V\n").unwrap();
         assert_eq!(

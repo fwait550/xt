@@ -40,11 +40,12 @@ cargo run --locked
 
 `[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=#RRGGBB`（默认 `#ffffff`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
 
-`[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先，只有 `paste` 保持默认时启用 Ctrl+V 的 PNG 优先行为。
+`[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`、`url-mode`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`、`Ctrl+Shift+O`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先，只有 `paste` 保持默认时启用 Ctrl+V 的 PNG 优先行为。
 
 ## 快捷键与鼠标
 
 - 默认快捷键同 `[key-bindings]`，可在配置中改写或关闭。
+- 按 `Ctrl+Shift+O` 后，当前视口中识别到的前 26 个纯文本链接会显示细下划线和字母标签。按对应字母（无需按住 `Shift`）即可通过 `xdg-open` 打开链接，按 `Esc` 取消。滚动或文本变化时提示会自动消失。可在 `[key-bindings]` 中设置 `url-mode=none` 让快捷键透传给应用。
 - 本地左键拖动在移到新格后建立选区，在首/末行沿同一列向外拖出也会开始。
   拖到首行靠上或末行靠下停留后即使鼠标不动也继续滚，拖出越远越快，移回中间、松开、失焦或到达边界停止。
   选区可跨屏覆盖历史与当前画面文本，普通拖选和按词拖选都会在松开左键时复制到主选区，单击不拖动不复制。应用接管鼠标时按住 `Shift` 仍绕过鼠标上报并本地选择。

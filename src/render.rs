@@ -192,6 +192,7 @@ pub struct Renderer {
     last_origin: Option<(u32, u32)>,
     last_term_size: Option<WindowSize>,
     last_selection_bounds: Option<(usize, usize, usize, usize)>,
+    last_url_revision: Option<u64>,
     last_colors: Colors,
     last_reverse: bool,
     last_accent: u32,
@@ -295,6 +296,7 @@ impl Renderer {
             last_origin: None,
             last_term_size: None,
             last_selection_bounds: None,
+            last_url_revision: None,
             last_colors: [None; 259],
             last_reverse: false,
             last_accent: 0,
@@ -365,8 +367,13 @@ impl Renderer {
 
         let selection_bounds = term.selection_bounds();
         let selection_changed = selection_bounds != self.last_selection_bounds;
+        let url_active = term.url_mode_active();
+        let url_revision = term.url_mode_revision();
 
         let mut full = self.force_full || resized;
+        if self.last_url_revision != Some(url_revision) {
+            full = true;
+        }
         if self.last_origin != Some(origin)
             || self.last_term_size != Some(term.size)
             || self.last_colors != term.colors
@@ -417,6 +424,7 @@ impl Renderer {
             && self.last_preedit.is_empty()
             && selection_bounds.is_none()
             && self.last_selection_bounds.is_none()
+            && !url_active
             && !self.has_blink
             && let Some(shift) = self.reusable_scroll_shift(term, &view)
             && self.shift_surface_rows(view.origin.1, shift, view.rows, self.cell_height_px())?
@@ -511,6 +519,7 @@ impl Renderer {
         self.last_origin = Some(origin);
         self.last_term_size = Some(term.size);
         self.last_selection_bounds = selection_bounds;
+        self.last_url_revision = Some(url_revision);
         self.last_colors = term.colors;
         self.last_reverse = term.reverse;
         self.last_accent = term.accent;
@@ -1073,6 +1082,69 @@ impl Renderer {
         }
         if !preedit.is_empty() {
             self.draw_preedit(term, view, preedit)?;
+        }
+        self.draw_url_hints(term, view)?;
+        Ok(())
+    }
+
+    fn draw_url_hints(&self, term: &Terminal, view: Viewport) -> Result<(), Box<dyn Error>> {
+        let hints = term.url_hints();
+        if hints.is_empty() {
+            return Ok(());
+        }
+
+        let url_color = palette::resolve(Color::Indexed(3), &term.colors);
+        let label_fg = palette::resolve(Color::Indexed(0), &term.colors);
+        let line_height = self.line.min(self.cell_height);
+
+        set_rgb(&self.cr, url_color);
+        for hint in hints {
+            for span in &hint.spans {
+                if span.row >= view.rows || span.start_col >= view.cols {
+                    continue;
+                }
+                let end_col = span.end_col.min(view.cols);
+                if end_col <= span.start_col {
+                    continue;
+                }
+                let left = f64::from(view.origin.0) + span.start_col as f64 * self.cell_width;
+                let top = f64::from(view.origin.1) + span.row as f64 * self.cell_height;
+                let width = (end_col - span.start_col) as f64 * self.cell_width;
+                let y = (top + self.cell_height - self.gap).max(top);
+                self.fill_rect(left, y, width, line_height)?;
+            }
+        }
+
+        for hint in hints {
+            if hint.row >= view.rows || hint.col >= view.cols {
+                continue;
+            }
+            let left = f64::from(view.origin.0) + hint.col as f64 * self.cell_width;
+            let top = f64::from(view.origin.1) + hint.row as f64 * self.cell_height;
+            set_rgb(&self.cr, url_color);
+            self.fill_rect(left, top, self.cell_width, self.cell_height)?;
+
+            let mut buf = [0u8; 4];
+            let label = hint.label.to_ascii_uppercase().encode_utf8(&mut buf);
+            self.text
+                .layout
+                .set_font_description(Some(&self.text.fonts[1]));
+            self.text.layout.set_text(label);
+            let (measured, _) = self.text.layout.pixel_size();
+            if measured <= 0 {
+                continue;
+            }
+            set_rgb(&self.cr, label_fg);
+            let layout_baseline = self.text.layout.baseline() as f64 / f64::from(pango::SCALE);
+            let baseline_y = top + self.text.baseline - layout_baseline;
+            show_layout_at(
+                &self.cr,
+                LayoutPaint::Layout(&self.text.layout),
+                baseline_y,
+                left,
+                f64::from(measured),
+                measured,
+            )?;
         }
         Ok(())
     }
@@ -1705,6 +1777,104 @@ mod tests {
                     dark > 4,
                     "selected glyph should noticeably darken several pixels, got {dark}"
                 );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn url_mode_draws_thin_underline_and_label_block() {
+        let (mut renderer, mut term, cell) =
+            setup(20, 2, 1.0, b"\x1b[?12l\x1b[?25lhttps://example.com");
+        let width = u32::from(cell.0) * 20;
+        let height = u32::from(cell.1) * 2;
+        let (_, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        let (damage, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert!(damage.is_empty());
+
+        assert!(term.enter_url_mode());
+        let image = draw_checked(&mut renderer, &term, width, height, Some(0..height));
+
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        let url_color = palette::resolve(Color::Indexed(3), &term.colors);
+        let label_fg = palette::resolve(Color::Indexed(0), &term.colors);
+        let bg = palette::resolve(Color::Background, &term.colors);
+        let stride = image.stride() as usize;
+        let mut label_ink = 0usize;
+        image
+            .with_data(|data| {
+                assert_eq!(pixel(data, stride, cw - 1, 1), url_color);
+                assert_eq!(pixel(data, stride, 5 * cw + cw / 2, ch - 2), url_color);
+                assert_eq!(pixel(data, stride, 5 * cw + cw / 2, ch - 1), bg);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        if pixel(data, stride, x, y) != url_color {
+                            label_ink += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        assert!(label_ink > 0, "label glyph should draw over its block");
+        assert_ne!(label_fg, url_color);
+
+        term.exit_url_mode();
+        let (damage, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        assert_eq!(damage, vec![0..height]);
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), false, "")
+        );
+    }
+
+    #[test]
+    fn url_mode_reentry_after_background_output_invalidates_incremental_redraw() {
+        let (mut renderer, mut term, cell) = setup(
+            20,
+            2,
+            1.0,
+            b"\x1b[?12l\x1b[?25lhttps://one.test\r\nhttps://two.test",
+        );
+        let width = u32::from(cell.0) * 20;
+        let height = u32::from(cell.1) * 2;
+        let (_, _) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+
+        assert!(term.enter_url_mode());
+        let _ = draw_checked(&mut renderer, &term, width, height, Some(0..height));
+
+        // Background output removes the first URL and leaves the second row's
+        // text untouched, which shifts its label from 'a' to 's'.
+        term.feed(b"\x1b[1;1H\x1b[2Kplain text");
+        assert!(!term.url_mode_active());
+        assert!(term.enter_url_mode());
+        let image = draw_checked(&mut renderer, &term, width, height, Some(0..height));
+        assert_eq!(
+            surface_bytes(&image),
+            fresh_surface_bytes(1.0, &term, width, height, (0, 0), false, "")
+        );
+    }
+
+    #[test]
+    fn url_mode_underlines_every_wrapped_row() {
+        let (mut renderer, mut term, cell) =
+            setup(10, 4, 1.0, b"\x1b[?12l\x1b[?25lhttps://abcdefghijklmnop");
+        assert!(term.enter_url_mode());
+        let width = u32::from(cell.0) * 10;
+        let height = u32::from(cell.1) * 4;
+        let (_, image) = draw_frame(&mut renderer, &term, width, height, (0, 0), false, "");
+        let cw = usize::from(cell.0);
+        let ch = usize::from(cell.1);
+        let url_color = palette::resolve(Color::Indexed(3), &term.colors);
+        let stride = image.stride() as usize;
+        image
+            .with_data(|data| {
+                for row in 0..3 {
+                    assert_eq!(
+                        pixel(data, stride, 2 * cw + cw / 2, row * ch + ch - 2),
+                        url_color,
+                        "wrapped underline row {row}"
+                    );
+                }
             })
             .unwrap();
     }

@@ -1236,10 +1236,13 @@ impl Grid {
 
     /// Clear soft-wrap state on a live row without expanding a deferred row.
     #[inline]
-    pub(crate) fn clear_wrapped(&mut self, y: usize) {
+    pub(crate) fn clear_wrapped(&mut self, y: usize) -> bool {
         assert!(y < self.rows, "row index out of bounds");
         if self.visible[y].wrapped() {
             self.visible[y].set_wrapped(false);
+            true
+        } else {
+            false
         }
     }
 

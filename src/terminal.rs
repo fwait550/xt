@@ -12,6 +12,7 @@ use crate::model::{Colors, CursorShape, Row, Style, TermMode, WindowSize};
 use crate::parser::{Event, Parser, WIDE_BATCH, wide_two};
 
 mod selection;
+mod url;
 
 const NORMAL_HISTORY: usize = 5000;
 const ALTERNATE_HISTORY: usize = 0;
@@ -262,6 +263,8 @@ pub struct Terminal {
     single_shift: Option<usize>,
     selection: Option<Selection>,
     selection_dragging: bool,
+    url_mode: Option<url::UrlMode>,
+    url_mode_revision: u64,
 }
 
 impl Terminal {
@@ -303,6 +306,8 @@ impl Terminal {
             single_shift: None,
             selection: None,
             selection_dragging: false,
+            url_mode: None,
+            url_mode_revision: 0,
         }
     }
 
@@ -553,6 +558,14 @@ impl Terminal {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.selection_dragging = false;
+        self.clear_url_mode();
+    }
+
+    #[inline]
+    fn clear_url_mode(&mut self) {
+        if self.url_mode.take().is_some() {
+            self.url_mode_revision = self.url_mode_revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn set_selection_dragging(&mut self, dragging: bool) {
@@ -561,6 +574,7 @@ impl Terminal {
 
     #[inline]
     fn clear_selection_on_change(&mut self) {
+        self.clear_url_mode();
         if self.selection.is_some() {
             self.selection_changed();
         }
@@ -693,6 +707,7 @@ impl Terminal {
             return false;
         }
         self.screen_mut().grid.scroll_view(delta);
+        self.clear_url_mode();
         self.update_selection(x, y);
         true
     }
@@ -710,6 +725,7 @@ impl Terminal {
         if delta == 0 {
             return;
         }
+        self.clear_url_mode();
         let (rows, bg) = {
             let screen = self.screen();
             (screen.grid.rows, screen.cursor.style.bg)
@@ -881,8 +897,10 @@ impl Terminal {
 
     #[inline]
     fn hard_line_break(&mut self) {
-        let screen = self.screen_mut();
-        screen.grid.clear_wrapped(screen.cursor.y);
+        let y = self.screen().cursor.y;
+        if self.screen_mut().grid.clear_wrapped(y) {
+            self.clear_url_mode();
+        }
         self.advance(1);
     }
 
