@@ -36,7 +36,7 @@ cp -n xt.ini "${XDG_CONFIG_HOME:-$HOME/.config}/xt/xt.ini"
 cargo run --locked
 ```
 
-`[main]` 支持 `font`（默认 `Monospace 12`）、`theme`（默认 `auto`，可选 `auto`/`dark`/`light` 或直接指定兼容旧配置的内置主题名）、`dark-theme`（默认 `catppuccin-mocha`）、`light-theme`（默认 `catppuccin-latte`，二者均支持 `catppuccin-mocha`、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`）与 `accent`（Catppuccin 强调色名如 `blue` 或 `#RRGGBB`，命名强调色会随激活主题自动切换）。`theme=auto` 通过 XDG Desktop Portal（`org.freedesktop.appearance` / `color-scheme`）在启动时读取并在运行时监听系统明暗切换，无 Portal 或返回无偏好时回退暗色；切换时同步更新窗口装饰主题、Kitty 索引色图像，并保留应用通过 OSC 4/10/11/12 主动覆盖的颜色槽位直到重置。
+`[main]` 支持 `font`（默认 `Monospace 12`）、`padding`（窗口逻辑像素内边距，默认 `8x8`，支持 `XxY` 水平×垂直或单数字 `N` 简写，可设 `0x0` 紧贴窗口边缘）、`theme`（默认 `auto`，可选 `auto`/`dark`/`light` 或直接指定兼容旧配置的内置主题名）、`dark-theme`（默认 `catppuccin-mocha`）、`light-theme`（默认 `catppuccin-latte`，二者均支持 `catppuccin-mocha`、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`）与 `accent`（Catppuccin 强调色名如 `blue` 或 `#RRGGBB`，命名强调色会随激活主题自动切换）。`theme=auto` 通过 XDG Desktop Portal（`org.freedesktop.appearance` / `color-scheme`）在启动时读取并在运行时监听系统明暗切换，无 Portal 或返回无偏好时回退暗色；切换时同步更新窗口装饰主题、Kitty 索引色图像，并保留应用通过 OSC 4/10/11/12 主动覆盖的颜色槽位直到重置。
 
 `[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=auto|#RRGGBB`（默认 `auto`，暗色主题使用 `#ffffff`，浅色主题使用 `#4c4f69`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
 

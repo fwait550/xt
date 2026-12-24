@@ -116,6 +116,18 @@ impl ResolvedTheme {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Padding {
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Default for Padding {
+    fn default() -> Self {
+        Self { x: 8, y: 8 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorConfig {
     pub shape: CursorShape,
     /// Explicit `#RRGGBB` cursor color, or `None` for automatic per-theme contrast.
@@ -329,6 +341,7 @@ impl Shortcuts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub font: String,
+    pub padding: Padding,
     pub theme_mode: ThemeMode,
     pub dark_theme: Theme,
     pub light_theme: Theme,
@@ -341,6 +354,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             font: "Monospace 12".to_owned(),
+            padding: Padding::default(),
             theme_mode: ThemeMode::Auto,
             dark_theme: Theme::Mocha,
             light_theme: Theme::Latte,
@@ -507,6 +521,10 @@ fn parse(text: &str) -> Result<Config, ParseError> {
         match section {
             Section::Main => match key {
                 "font" => config.font = value.to_owned(),
+                "padding" => {
+                    config.padding = parse_padding(value)
+                        .map_err(|message| ParseError::new(line_no, message))?;
+                }
                 "theme" => {
                     config.theme_mode = match value {
                         "auto" => ThemeMode::Auto,
@@ -637,6 +655,17 @@ fn parse_cursor_shape(value: &str) -> Result<CursorShape, String> {
         "underline" => Ok(CursorShape::Underline),
         "hollow" => Ok(CursorShape::Hollow),
         _ => Err(format!("invalid cursor style: {value}")),
+    }
+}
+
+fn parse_padding(value: &str) -> Result<Padding, String> {
+    if let Some((x, y)) = value.split_once('x') {
+        let x = parse_number(x).map_err(|_| format!("invalid padding: {value}"))?;
+        let y = parse_number(y).map_err(|_| format!("invalid padding: {value}"))?;
+        Ok(Padding { x, y })
+    } else {
+        let n = parse_number(value).map_err(|_| format!("invalid padding: {value}"))?;
+        Ok(Padding { x: n, y: n })
     }
 }
 
@@ -835,6 +864,7 @@ mod tests {
     fn defaults_and_full_parse_match_zoot() {
         let config = Config::default();
         assert_eq!(config.font, "Monospace 12");
+        assert_eq!(config.padding, Padding { x: 8, y: 8 });
         assert_eq!(config.theme_mode, ThemeMode::Auto);
         assert_eq!(config.dark_theme, Theme::Mocha);
         assert_eq!(config.light_theme, Theme::Latte);
@@ -914,6 +944,19 @@ mod tests {
                 .resolve_theme(ColorScheme::Dark)
                 .accent,
             0x123abc
+        );
+
+        assert_eq!(
+            parse("[main]\npadding=0x0\n").unwrap().padding,
+            Padding { x: 0, y: 0 }
+        );
+        assert_eq!(
+            parse("[main]\npadding=12x4\n").unwrap().padding,
+            Padding { x: 12, y: 4 }
+        );
+        assert_eq!(
+            parse("[main]\npadding=4\n").unwrap().padding,
+            Padding { x: 4, y: 4 }
         );
     }
 
@@ -1101,6 +1144,12 @@ mod tests {
             ("[main]\ntheme=bad", "unknown theme"),
             ("[main]\ndark-theme=auto", "unknown dark-theme"),
             ("[main]\nlight-theme=dark", "unknown light-theme"),
+            ("[main]\npadding=4X2", "invalid padding"),
+            ("[main]\npadding=4x", "invalid padding"),
+            ("[main]\npadding=x4", "invalid padding"),
+            ("[main]\npadding=1x2x3", "invalid padding"),
+            ("[main]\npadding=65536x0", "invalid padding"),
+            ("[main]\npadding=-1x2", "invalid padding"),
             ("[main]\naccent=bad", "invalid accent"),
             ("[main]\naccent=#fffffg", "invalid accent"),
             ("[main]\nunknown=yes", "unknown main option"),

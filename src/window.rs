@@ -16,7 +16,7 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::{CursorIcon, Fullscreen, Theme as WindowTheme, Window, WindowAttributes};
 
 use crate::cli::Options;
-use crate::config::CursorConfig;
+use crate::config::{CursorConfig, Padding};
 use crate::model::WindowSize;
 use crate::paste::{ClipboardWorker, WorkerResult};
 use crate::render::Renderer;
@@ -24,8 +24,6 @@ use crate::terminal::Terminal;
 
 pub type Error = Box<dyn std::error::Error>;
 
-/// Logical pixels of padding between the grid and the window edges.
-const MARGIN_LOGICAL: f64 = 8.0;
 const MIN_COLS: u16 = 1;
 const MAX_COLS: u16 = 2048;
 const MIN_ROWS: u16 = 1;
@@ -50,6 +48,7 @@ pub struct View {
     base_font_size: i32,
     font_size: i32,
     scale: f64,
+    padding: Padding,
     cursor: CursorConfig,
     /// Renderer damage of the last presented frame, used to merge incremental
     /// updates when the back buffer's age is 2.
@@ -76,17 +75,18 @@ impl View {
         let (base_font, base_font_size) = parse_font(&options.font);
         let cols = options.cols.clamp(MIN_COLS, MAX_COLS);
         let rows = options.rows.clamp(MIN_ROWS, MAX_ROWS);
+        let padding = options.config.padding;
 
         // Measure the font at scale 1 to obtain the logical cell size used for
-        // the initial window dimensions: grid + 8 logical px on each side.
+        // the initial window dimensions: grid + configured padding on each side.
         // Keep the fully configured renderer so it can be reused when the
         // window reports scale 1.0 after creation.
         let scale_one_renderer =
             build_renderer(&base_font, base_font_size, 1.0, options.config.cursor)?;
         let logical_cell = scale_one_renderer.cell_size();
         let logical_size = LogicalSize::new(
-            f64::from(cols) * f64::from(logical_cell.0) + 2.0 * MARGIN_LOGICAL,
-            f64::from(rows) * f64::from(logical_cell.1) + 2.0 * MARGIN_LOGICAL,
+            f64::from(cols) * f64::from(logical_cell.0) + 2.0 * f64::from(padding.x),
+            f64::from(rows) * f64::from(logical_cell.1) + 2.0 * f64::from(padding.y),
         );
 
         let attributes = WindowAttributes::default()
@@ -111,9 +111,9 @@ impl View {
             // Logical sizes can round down to slightly fewer physical pixels
             // than the scaled cell grid needs at fractional scales. Request the
             // exact physical size in logical units so the initial grid fits.
-            request_grid_size(&window, cols, rows, cell, scale);
+            request_grid_size(&window, cols, rows, cell, scale, padding);
         }
-        let (size, origin) = fit(window.inner_size(), cell, scale);
+        let (size, origin) = fit(window.inner_size(), cell, scale, padding);
 
         let context = Context::new(window.clone())?;
         let surface = Surface::new(&context, window.clone())?;
@@ -154,6 +154,7 @@ impl View {
             base_font_size,
             font_size: base_font_size,
             scale,
+            padding,
             cursor: options.config.cursor,
             last_damage: Vec::new(),
             damage_scratch: Vec::new(),
@@ -166,7 +167,7 @@ impl View {
 
     /// Update the physical window geometry and grid dimensions.
     pub fn resize(&mut self, pixels: PhysicalSize<u32>) -> Result<(), Error> {
-        let (size, origin) = fit(pixels, self.renderer.cell_size(), self.scale);
+        let (size, origin) = fit(pixels, self.renderer.cell_size(), self.scale, self.padding);
         if self.size != size || self.origin != origin {
             self.ime_area = None;
         }
@@ -186,11 +187,11 @@ impl View {
         self.reset_presentation();
 
         let pixels = self.window.inner_size();
-        let (fitted, _) = fit(pixels, cell, scale);
+        let (fitted, _) = fit(pixels, cell, scale, self.padding);
         if fitted.num_cols != cols || fitted.num_lines != rows {
             // Preserve the grid across scale changes when rounding in the
             // physical cell metrics would otherwise add or drop a row/column.
-            request_grid_size(&self.window, cols, rows, cell, scale);
+            request_grid_size(&self.window, cols, rows, cell, scale, self.padding);
         }
         let pixels = self.window.inner_size();
         self.resize(pixels)
@@ -389,23 +390,31 @@ fn zoomed_font_size(base: i32, current: i32, delta: i32) -> i32 {
     next.clamp(MIN_FONT_SIZE * pango::SCALE, MAX_FONT_SIZE * pango::SCALE)
 }
 
-fn margin_px(scale: f64) -> u32 {
-    (MARGIN_LOGICAL * scale)
-        .round()
-        .clamp(0.0, f64::from(u32::MAX)) as u32
+fn padding_px(padding: Padding, scale: f64) -> (u32, u32) {
+    let scale_axis = |logical: u16| {
+        (f64::from(logical) * scale)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32
+    };
+    (scale_axis(padding.x), scale_axis(padding.y))
 }
 
 /// Fit whole cells into `pixels` with balanced margins, clamped to the
 /// supported grid range.
-fn fit(pixels: PhysicalSize<u32>, cell: (u16, u16), scale: f64) -> (WindowSize, (u32, u32)) {
+fn fit(
+    pixels: PhysicalSize<u32>,
+    cell: (u16, u16),
+    scale: f64,
+    padding: Padding,
+) -> (WindowSize, (u32, u32)) {
     let cell_width = cell.0.max(1);
     let cell_height = cell.1.max(1);
     let cell_w = u32::from(cell_width);
     let cell_h = u32::from(cell_height);
-    let margin = margin_px(scale);
+    let (pad_x, pad_y) = padding_px(padding, scale);
 
-    let available_width = pixels.width.saturating_sub(margin.saturating_mul(2));
-    let available_height = pixels.height.saturating_sub(margin.saturating_mul(2));
+    let available_width = pixels.width.saturating_sub(pad_x.saturating_mul(2));
+    let available_height = pixels.height.saturating_sub(pad_y.saturating_mul(2));
     let cols = (available_width / cell_w).min(u32::from(MAX_COLS));
     let rows = (available_height / cell_h).min(u32::from(MAX_ROWS));
     let num_cols = u16::try_from(cols).unwrap_or(MAX_COLS).max(MIN_COLS);
@@ -428,14 +437,20 @@ fn fit(pixels: PhysicalSize<u32>, cell: (u16, u16), scale: f64) -> (WindowSize, 
     )
 }
 
-fn desired_physical_size(cols: u16, rows: u16, cell: (u16, u16), scale: f64) -> PhysicalSize<u32> {
-    let margin = margin_px(scale);
+fn desired_physical_size(
+    cols: u16,
+    rows: u16,
+    cell: (u16, u16),
+    scale: f64,
+    padding: Padding,
+) -> PhysicalSize<u32> {
+    let (pad_x, pad_y) = padding_px(padding, scale);
     let width = u32::from(cols)
         .saturating_mul(u32::from(cell.0.max(1)))
-        .saturating_add(margin.saturating_mul(2));
+        .saturating_add(pad_x.saturating_mul(2));
     let height = u32::from(rows)
         .saturating_mul(u32::from(cell.1.max(1)))
-        .saturating_add(margin.saturating_mul(2));
+        .saturating_add(pad_y.saturating_mul(2));
     PhysicalSize::new(width, height)
 }
 
@@ -449,11 +464,18 @@ fn logical_size_covering(pixels: PhysicalSize<u32>, scale: f64) -> LogicalSize<u
     LogicalSize::new(width as u32, height as u32)
 }
 
-fn request_grid_size(window: &Window, cols: u16, rows: u16, cell: (u16, u16), scale: f64) {
+fn request_grid_size(
+    window: &Window,
+    cols: u16,
+    rows: u16,
+    cell: (u16, u16),
+    scale: f64,
+    padding: Padding,
+) {
     if window.is_maximized() || window.fullscreen().is_some() {
         return;
     }
-    let target = desired_physical_size(cols, rows, cell, scale);
+    let target = desired_physical_size(cols, rows, cell, scale, padding);
     let current = window.inner_size();
     if current.width == target.width && current.height == target.height {
         return;
@@ -644,7 +666,8 @@ mod tests {
 
     #[test]
     fn fit_centers_grid_with_balanced_margins() {
-        let (size, origin) = fit(PhysicalSize::new(805, 603), (8, 22), 1.0);
+        let default = Padding::default();
+        let (size, origin) = fit(PhysicalSize::new(805, 603), (8, 22), 1.0, default);
         assert_eq!(size.num_cols, 98);
         assert_eq!(size.num_lines, 26);
         assert_eq!((size.cell_width, size.cell_height), (8, 22));
@@ -658,12 +681,23 @@ mod tests {
         assert!(origin.1 >= 8 && bottom >= 8);
         assert!(right - origin.0 <= 1);
         assert!(bottom - origin.1 <= 1);
+
+        let zero = Padding { x: 0, y: 0 };
+        let (size, origin) = fit(PhysicalSize::new(800, 600), (8, 20), 1.0, zero);
+        assert_eq!((size.num_cols, size.num_lines), (100, 30));
+        assert_eq!(origin, (0, 0));
+
+        let asymmetric = Padding { x: 4, y: 2 };
+        let (size, origin) = fit(PhysicalSize::new(808, 604), (8, 20), 1.0, asymmetric);
+        assert_eq!((size.num_cols, size.num_lines), (100, 30));
+        assert_eq!(origin, (4, 2));
     }
 
     #[test]
     fn fit_handles_tiny_windows_and_clamps_large_grids() {
         let cell = (8, 22);
-        let tiny = fit(PhysicalSize::new(1, 1), cell, 1.0);
+        let default = Padding::default();
+        let tiny = fit(PhysicalSize::new(1, 1), cell, 1.0, default);
         assert_eq!(
             tiny.0,
             WindowSize {
@@ -675,11 +709,11 @@ mod tests {
         );
         assert_eq!(tiny.1, (0, 0));
 
-        let zero = fit(PhysicalSize::new(0, 0), cell, 1.25);
+        let zero = fit(PhysicalSize::new(0, 0), cell, 1.25, default);
         assert_eq!((zero.0.num_cols, zero.0.num_lines), (1, 1));
         assert_eq!(zero.1, (0, 0));
 
-        let wide = fit(PhysicalSize::new(100_000, 100_000), (1, 1), 1.0);
+        let wide = fit(PhysicalSize::new(100_000, 100_000), (1, 1), 1.0, default);
         assert_eq!(wide.0.num_cols, MAX_COLS);
         assert_eq!(wide.0.num_lines, MAX_ROWS);
         assert_eq!(wide.1, (48_976, 49_488));
@@ -687,13 +721,15 @@ mod tests {
 
     #[test]
     fn fit_fractional_scale_uses_logical_margins() {
-        assert_eq!(margin_px(1.0), 8);
-        assert_eq!(margin_px(1.25), 10);
-        assert_eq!(margin_px(1.5), 12);
-        assert_eq!(margin_px(1.75), 14);
-        assert_eq!(margin_px(2.0), 16);
+        let default = Padding::default();
+        assert_eq!(padding_px(default, 1.0), (8, 8));
+        assert_eq!(padding_px(default, 1.25), (10, 10));
+        assert_eq!(padding_px(default, 1.5), (12, 12));
+        assert_eq!(padding_px(default, 1.75), (14, 14));
+        assert_eq!(padding_px(default, 2.0), (16, 16));
+        assert_eq!(padding_px(Padding { x: 4, y: 2 }, 1.5), (6, 3));
 
-        let (size, origin) = fit(PhysicalSize::new(920, 804), (10, 28), 1.25);
+        let (size, origin) = fit(PhysicalSize::new(920, 804), (10, 28), 1.25, default);
         assert_eq!(
             size,
             WindowSize {
@@ -705,7 +741,7 @@ mod tests {
         );
         assert_eq!(origin, (10, 10));
 
-        let (size, origin) = fit(PhysicalSize::new(1104, 948), (12, 33), 1.5);
+        let (size, origin) = fit(PhysicalSize::new(1104, 948), (12, 33), 1.5, default);
         assert_eq!((size.num_cols, size.num_lines), (90, 28));
         assert_eq!(origin, (12, 12));
     }
@@ -713,7 +749,8 @@ mod tests {
     #[test]
     fn desired_size_and_logical_cover_keep_grid_at_fractional_scale() {
         let cell = (10, 28);
-        let target = desired_physical_size(90, 28, cell, 1.25);
+        let default = Padding::default();
+        let target = desired_physical_size(90, 28, cell, 1.25, default);
         assert_eq!(target, PhysicalSize::new(920, 804));
 
         let logical = logical_size_covering(target, 1.25);
@@ -724,17 +761,22 @@ mod tests {
         assert!(width >= target.width);
         assert!(height >= target.height);
 
-        let (size, origin) = fit(PhysicalSize::new(width, height), cell, 1.25);
+        let (size, origin) = fit(PhysicalSize::new(width, height), cell, 1.25, default);
         assert_eq!((size.num_cols, size.num_lines), (90, 28));
         assert_eq!(origin, (10, 10));
 
-        let tiny_target = desired_physical_size(1, 1, cell, 1.25);
+        let tiny_target = desired_physical_size(1, 1, cell, 1.25, default);
         assert_eq!(tiny_target, PhysicalSize::new(30, 48));
         let tiny_logical = logical_size_covering(tiny_target, 1.25);
         assert_eq!((tiny_logical.width, tiny_logical.height), (24, 39));
         let tiny_width = (f64::from(tiny_logical.width) * 1.25).round() as u32;
         let tiny_height = (f64::from(tiny_logical.height) * 1.25).round() as u32;
-        let (tiny, _) = fit(PhysicalSize::new(tiny_width, tiny_height), cell, 1.25);
+        let (tiny, _) = fit(
+            PhysicalSize::new(tiny_width, tiny_height),
+            cell,
+            1.25,
+            default,
+        );
         assert_eq!((tiny.num_cols, tiny.num_lines), (1, 1));
     }
 
