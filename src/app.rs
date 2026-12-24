@@ -18,16 +18,17 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{ImePurpose, WindowId};
+use winit::window::{ImePurpose, Theme as WindowTheme, WindowId};
 
 use crate::cli::Options;
-use crate::config::Shortcut;
+use crate::config::{ColorScheme, Shortcut};
 use crate::input::{self, MAX_DEFERRED_INPUT_BYTES, MAX_DEFERRED_INPUT_ENTRIES, MAX_PASTE_BYTES};
 use crate::model::{TermMode, WindowSize};
 use crate::mouse::{self, Mouse};
 use crate::paste::{CAPTURE_TIMEOUT, CAPTURE_UI_TIMEOUT, PLAIN_PASTE_TIMEOUT, Paste, WorkerResult};
 use crate::session::{self, Session};
 use crate::terminal::Terminal;
+use crate::theme::ThemeWatcher;
 use crate::window::View;
 
 /// PTY events buffered between the session reader thread and the UI thread.
@@ -225,6 +226,8 @@ struct App {
     session: Option<Session>,
     view: Option<View>,
     terminal: Terminal,
+    system_scheme: ColorScheme,
+    theme_watcher: Option<ThemeWatcher>,
     paste: Paste,
     paste_pending: Option<PendingPaste>,
     paste_deferred: DeferredInputQueue,
@@ -247,8 +250,9 @@ impl App {
             num_lines: options.rows,
             ..WindowSize::default()
         };
+        let system_scheme = ColorScheme::Dark;
         let mut terminal = Terminal::new(size);
-        terminal.configure(&options.config);
+        terminal.configure(&options.config, system_scheme);
         let title = options.title.clone();
         Self {
             options,
@@ -258,6 +262,8 @@ impl App {
             session: None,
             view: None,
             terminal,
+            system_scheme,
+            theme_watcher: None,
             paste: Paste::default(),
             paste_pending: None,
             paste_deferred: DeferredInputQueue::default(),
@@ -275,9 +281,26 @@ impl App {
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<(), (u8, Box<dyn Error>)> {
+        self.pending.store(false, Ordering::Release);
+        if self.options.config.follows_system_theme() {
+            let pending = Arc::clone(&self.pending);
+            let proxy = self.proxy.clone();
+            let (scheme, watcher) = ThemeWatcher::spawn(move || {
+                wake_event_loop(&pending, &proxy);
+            });
+            self.system_scheme = scheme;
+            self.theme_watcher = watcher;
+            self.terminal.configure(&self.options.config, scheme);
+        }
+        let light_theme = self
+            .options
+            .config
+            .resolve_theme(self.system_scheme)
+            .is_light();
+
         let pending = Arc::clone(&self.pending);
         let proxy = self.proxy.clone();
-        let view = View::new(event_loop, &self.options, move || {
+        let view = View::new(event_loop, &self.options, light_theme, move || {
             wake_event_loop(&pending, &proxy);
         })
         .map_err(|err| (1, err))?;
@@ -289,7 +312,6 @@ impl App {
 
         let (tx, rx) = mpsc::sync_channel(EVENT_CAPACITY);
         self.receiver = Some(rx);
-        self.pending.store(false, Ordering::Release);
         let pending = Arc::clone(&self.pending);
         let proxy = self.proxy.clone();
         let emit = move |event: session::Event| {
@@ -301,8 +323,48 @@ impl App {
         let session = Session::spawn(&self.options, size, emit)
             .map_err(|err| spawn_failure(&self.options, err))?;
         self.session = Some(session);
+        self.poll_theme_watcher();
         self.request_redraw();
         Ok(())
+    }
+
+    fn apply_system_scheme(&mut self, scheme: ColorScheme) {
+        if !self.options.config.follows_system_theme() || self.system_scheme == scheme {
+            return;
+        }
+        self.system_scheme = scheme;
+        let resolved = self.options.config.resolve_theme(scheme);
+        let changed = self.terminal.apply_theme(resolved);
+        self.write_replies();
+        if changed {
+            if let Some(view) = &self.view {
+                view.set_theme(resolved.is_light());
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn poll_theme_watcher(&mut self) {
+        let mut latest = None;
+        let mut disconnected = false;
+        if let Some(watcher) = &self.theme_watcher {
+            loop {
+                match watcher.try_recv() {
+                    Ok(scheme) => latest = Some(scheme),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.theme_watcher = None;
+        }
+        if let Some(scheme) = latest {
+            self.apply_system_scheme(scheme);
+        }
     }
 
     fn apply_size(&mut self, size: WindowSize) -> Result<(), Box<dyn Error>> {
@@ -793,6 +855,7 @@ impl App {
         // Clear before try_recv so events queued during this drain can claim
         // a fresh wake instead of being hidden by the wake being consumed.
         self.pending.store(false, Ordering::Release);
+        self.poll_theme_watcher();
         let start = Instant::now();
         let mut processed = 0usize;
         loop {
@@ -851,6 +914,7 @@ impl App {
         // session is dropped and joins it.
         self.receiver = None;
         self.session = None;
+        self.theme_watcher = None;
         self.cancel_pending_paste(false, false);
         self.paste.revoke();
         self.paste_due = None;
@@ -1161,6 +1225,13 @@ impl ApplicationHandler for App {
                 self.handle_key(event_loop, key);
             }
             WindowEvent::Ime(ime) => self.handle_ime(ime),
+            WindowEvent::ThemeChanged(theme) => {
+                let scheme = match theme {
+                    WindowTheme::Dark => ColorScheme::Dark,
+                    WindowTheme::Light => ColorScheme::Light,
+                };
+                self.apply_system_scheme(scheme);
+            }
             WindowEvent::RedrawRequested => self.draw(event_loop),
             _ => {}
         }
@@ -1168,6 +1239,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.poll_theme_watcher();
         self.paste.expire(now);
         self.poll_paste_worker(now);
         self.expire_pending_paste(now);
@@ -1225,6 +1297,7 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.receiver = None;
         self.session = None;
+        self.theme_watcher = None;
         self.cancel_pending_paste(false, false);
         self.paste.revoke();
         self.paste_due = None;

@@ -216,7 +216,7 @@ fn render_setup_at(scale: f64) -> (Renderer, Terminal, u32, u32, (u16, u16)) {
     let mut renderer = Renderer::new(&config.font, scale).unwrap();
     let cell = renderer.cell_size();
     let mut term = Terminal::new(window(COLS, ROWS, cell));
-    term.configure(&config);
+    term.configure(&config, crate::config::ColorScheme::Dark);
     renderer.configure(config.cursor);
     let width = u32::from(cell.0) * u32::from(COLS);
     let height = u32::from(cell.1) * u32::from(ROWS);

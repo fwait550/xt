@@ -249,7 +249,9 @@ pub struct Terminal {
     default_shape: CursorShape,
     default_blink: bool,
     defaults: Colors,
+    color_overrides: [bool; 259],
     light_theme: bool,
+    report_color_scheme: bool,
     parser: Parser,
     replies: Vec<u8>,
     tabs: Vec<bool>,
@@ -292,7 +294,9 @@ impl Terminal {
             default_shape: CursorShape::default(),
             default_blink: true,
             defaults: [None; 259],
+            color_overrides: [false; 259],
             light_theme: false,
+            report_color_scheme: false,
             parser: Parser::default(),
             replies: Vec::new(),
             tabs,
@@ -311,13 +315,19 @@ impl Terminal {
         }
     }
 
-    pub fn configure(&mut self, config: &crate::config::Config) {
-        self.defaults = crate::palette::defaults(config);
+    pub fn configure(
+        &mut self,
+        config: &crate::config::Config,
+        scheme: crate::config::ColorScheme,
+    ) {
+        let resolved = config.resolve_theme(scheme);
+        self.defaults = crate::palette::defaults_for(resolved);
         self.colors = self.defaults;
-        self.accent = config.accent;
+        self.color_overrides = [false; 259];
+        self.accent = resolved.accent;
         self.default_shape = config.cursor.shape;
         self.default_blink = config.cursor.blink;
-        self.light_theme = matches!(config.theme, crate::config::Theme::Latte);
+        self.light_theme = resolved.is_light();
         self.normal_shape = self.default_shape;
         self.alt_shape = self.default_shape;
         self.normal_blink = self.default_blink;
@@ -326,6 +336,47 @@ impl Terminal {
         self.cursor_blink = self.default_blink;
         self.normal.graphics.recolor(&self.colors);
         self.alternate.graphics.recolor(&self.colors);
+    }
+
+    /// Update the active theme palette at runtime while preserving any active
+    /// OSC 4/10/11/12 color overrides until the application resets them.
+    pub fn apply_theme(&mut self, resolved: crate::config::ResolvedTheme) -> bool {
+        let new_defaults = crate::palette::defaults_for(resolved);
+        let new_light = resolved.is_light();
+        let defaults_changed = self.defaults != new_defaults;
+        let scheme_changed = self.light_theme != new_light;
+        let accent_changed = self.accent != resolved.accent;
+
+        let mut colors_changed = false;
+        for (slot, (&overridden, &next)) in self
+            .color_overrides
+            .iter()
+            .zip(new_defaults.iter())
+            .enumerate()
+        {
+            if !overridden && self.colors[slot] != next {
+                self.colors[slot] = next;
+                colors_changed = true;
+            }
+        }
+
+        self.defaults = new_defaults;
+        self.accent = resolved.accent;
+        self.light_theme = new_light;
+
+        if colors_changed {
+            self.normal.graphics.recolor(&self.colors);
+            self.alternate.graphics.recolor(&self.colors);
+        }
+        if (defaults_changed || scheme_changed) && self.report_color_scheme {
+            self.report_color_scheme_reply();
+        }
+        colors_changed || accent_changed || scheme_changed
+    }
+
+    fn report_color_scheme_reply(&mut self) {
+        let text = format!("\x1b[?997;{}n", if self.light_theme { 2 } else { 1 });
+        self.reply(&text);
     }
 
     fn using_alt(&self) -> bool {
@@ -1131,6 +1182,7 @@ impl Terminal {
         self.reverse_wrap = false;
         self.reverse = false;
         self.report_size = false;
+        self.report_color_scheme = false;
         self.sync_deadline = None;
         self.modify_other_keys = 1;
         self.normal.keyboard = KeyboardStack::default();
@@ -1142,6 +1194,7 @@ impl Terminal {
         if hard {
             self.title = None;
             self.colors = self.defaults;
+            self.color_overrides = [false; 259];
             self.clear_selection();
             let cols = self.normal.grid.cols;
             self.tabs = (0..cols).map(|i| i % 8 == 0).collect();
@@ -1396,8 +1449,7 @@ impl Terminal {
                 self.reply(&text);
             }
             if first == 996 && private {
-                let text = format!("\x1b[?997;{}n", if self.light_theme { 2 } else { 1 });
-                self.reply(&text);
+                self.report_color_scheme_reply();
             }
             return;
         }
@@ -1823,6 +1875,7 @@ impl Terminal {
                     self.sync_deadline = None;
                 }
             }
+            2031 => self.report_color_scheme = enabled,
             2048 => {
                 self.report_size = enabled;
                 if enabled {
@@ -1866,6 +1919,7 @@ impl Terminal {
             1007 => Some(self.mode.contains(TermMode::ALTERNATE_SCROLL)),
             2004 => Some(self.mode.contains(TermMode::BRACKETED_PASTE)),
             2026 => Some(self.sync_deadline.is_some()),
+            2031 => Some(self.report_color_scheme),
             2048 => Some(self.report_size),
             5522 => Some(self.paste_events),
             _ => None,
@@ -1882,6 +1936,7 @@ impl Terminal {
         attributes::osc(
             data,
             &mut self.colors,
+            &mut self.color_overrides,
             &mut self.title,
             &mut self.replies,
             &self.defaults,
@@ -3583,14 +3638,14 @@ mod tests {
         assert_eq!(replies(&mut fresh), "\x1b[?997;1n");
 
         let mut config = crate::config::Config::default();
-        config.theme = crate::config::Theme::Latte;
-        config.accent = 0x8839ef;
+        config.theme_mode = crate::config::ThemeMode::Fixed(crate::config::Theme::Latte);
+        config.accent = crate::config::Accent::Rgb(0x8839ef);
         config.cursor.shape = CursorShape::Block;
-        config.cursor.color = 0x123456;
+        config.cursor.color = Some(0x123456);
         config.cursor.blink = false;
-        let defaults = crate::palette::defaults(&config);
+        let defaults = crate::palette::defaults(&config, crate::config::ColorScheme::Dark);
         let mut term = terminal(8, 3);
-        term.configure(&config);
+        term.configure(&config, crate::config::ColorScheme::Dark);
         assert_eq!(term.accent, 0x8839ef);
         assert_eq!(term.cursor_shape, CursorShape::Block);
         assert!(!term.cursor_blink);
@@ -3634,6 +3689,73 @@ mod tests {
         assert_eq!(term.cursor_shape, CursorShape::Block);
         assert!(!term.cursor_blink);
         assert_eq!(replies(&mut term), "\x1bP1$r2 q\x1b\\");
+    }
+
+    #[test]
+    fn runtime_theme_switch_preserves_osc_overrides_and_notifies_mode_2031() {
+        let config = crate::config::Config::default();
+        let dark = config.resolve_theme(crate::config::ColorScheme::Dark);
+        let light = config.resolve_theme(crate::config::ColorScheme::Light);
+        let dark_defaults = crate::palette::defaults_for(dark);
+        let light_defaults = crate::palette::defaults_for(light);
+
+        let mut term = terminal(8, 3);
+        term.configure(&config, crate::config::ColorScheme::Dark);
+
+        // Mode 2031 starts disabled and answers DECRQM.
+        term.feed(b"\x1b[?2031$p");
+        assert_eq!(replies(&mut term), "\x1b[?2031;2$y");
+
+        // Override palette index 4, background (11), and cursor (12) via OSC.
+        // Also override index 1 with the exact same RGB as Mocha default to
+        // verify explicit overrides survive even when matching the old default.
+        term.feed(b"\x1b]4;1;#f38ba8;4;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07");
+
+        // Enabling Mode 2031 does not emit an unsolicited report immediately.
+        term.feed(b"\x1b[?2031h\x1b[?2031$p");
+        assert_eq!(replies(&mut term), "\x1b[?2031;1$y");
+
+        // Switching dark -> light updates unoverridden slots, accent, and
+        // emits CSI ? 997 ; 2 n.
+        assert!(term.apply_theme(light));
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+        assert_eq!(term.accent, light.accent);
+        assert_eq!(term.colors[0], light_defaults[0]);
+        assert_eq!(term.colors[256], light_defaults[256]);
+        // Active OSC overrides remain intact.
+        assert_eq!(term.colors[1], Some(0xf38ba8));
+        assert_eq!(term.colors[4], Some(0x112233));
+        assert_eq!(term.colors[257], Some(0x445566));
+        assert_eq!(term.colors[258], Some(0x778899));
+
+        // Re-applying the same theme is a no-op and emits no duplicate report.
+        assert!(!term.apply_theme(light));
+        assert_eq!(replies(&mut term), "");
+
+        // Resetting overridden slots via OSC 104/111/112 restores the new light defaults.
+        term.feed(b"\x1b]104;1;4\x07\x1b]111\x07\x1b]112\x07\x1b[?996n");
+        assert_eq!(term.colors[1], light_defaults[1]);
+        assert_eq!(term.colors[4], light_defaults[4]);
+        assert_eq!(term.colors[257], light_defaults[257]);
+        assert_eq!(term.colors[258], light_defaults[258]);
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+
+        // Switching back light -> dark updates all slots now that overrides were cleared.
+        assert!(term.apply_theme(dark));
+        assert_eq!(term.colors, dark_defaults);
+        assert_eq!(term.accent, dark.accent);
+        assert_eq!(replies(&mut term), "\x1b[?997;1n");
+
+        // Disabling Mode 2031 or soft reset silences notifications.
+        term.feed(b"\x1b[?2031l\x1b[?2031$p");
+        assert_eq!(replies(&mut term), "\x1b[?2031;2$y");
+        assert!(term.apply_theme(light));
+        assert_eq!(replies(&mut term), "");
+
+        term.feed(b"\x1b[?2031h\x1b[!p\x1b[?2031$p");
+        assert_eq!(replies(&mut term), "\x1b[?2031;2$y");
+        assert!(term.apply_theme(dark));
+        assert_eq!(replies(&mut term), "");
     }
 
     #[test]

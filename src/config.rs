@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::model::CursorShape;
-use crate::palette::accent;
+use crate::palette::{accent, cursor_color};
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
@@ -50,6 +50,13 @@ const FUNCTION_KEYS: [NamedKey; 35] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Theme {
     #[default]
     Mocha,
@@ -58,10 +65,61 @@ pub enum Theme {
     Latte,
 }
 
+impl Theme {
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Latte)
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "catppuccin-mocha" => Some(Self::Mocha),
+            "catppuccin-macchiato" => Some(Self::Macchiato),
+            "catppuccin-frappe" => Some(Self::Frappe),
+            "catppuccin-latte" => Some(Self::Latte),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Fixed(Theme),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Named(String),
+    Rgb(u32),
+}
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self::Named("blue".to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    pub theme: Theme,
+    pub accent: u32,
+    pub cursor_color: u32,
+}
+
+impl ResolvedTheme {
+    pub fn is_light(self) -> bool {
+        self.theme.is_light()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorConfig {
     pub shape: CursorShape,
-    pub color: u32,
+    /// Explicit `#RRGGBB` cursor color, or `None` for automatic per-theme contrast.
+    pub color: Option<u32>,
     pub blink: bool,
     pub blink_rate: u16,
     pub beam_width: u16,
@@ -76,7 +134,7 @@ impl Default for CursorConfig {
     fn default() -> Self {
         Self {
             shape: CursorShape::Beam,
-            color: 0xffffff,
+            color: None,
             blink: true,
             blink_rate: 550,
             beam_width: 2,
@@ -271,8 +329,10 @@ impl Shortcuts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub font: String,
-    pub theme: Theme,
-    pub accent: u32,
+    pub theme_mode: ThemeMode,
+    pub dark_theme: Theme,
+    pub light_theme: Theme,
+    pub accent: Accent,
     pub cursor: CursorConfig,
     pub shortcuts: Shortcuts,
 }
@@ -281,8 +341,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             font: "Monospace 12".to_owned(),
-            theme: Theme::Mocha,
-            accent: accent(Theme::Mocha, "blue").unwrap_or(0x89b4fa),
+            theme_mode: ThemeMode::Auto,
+            dark_theme: Theme::Mocha,
+            light_theme: Theme::Latte,
+            accent: Accent::default(),
             cursor: CursorConfig::default(),
             shortcuts: Shortcuts::default(),
         }
@@ -296,6 +358,32 @@ impl Config {
             env::var_os("XDG_CONFIG_HOME").as_deref(),
             env::var_os("HOME").as_deref(),
         )
+    }
+
+    pub fn follows_system_theme(&self) -> bool {
+        self.theme_mode == ThemeMode::Auto
+    }
+
+    pub fn resolve_theme(&self, scheme: ColorScheme) -> ResolvedTheme {
+        let theme = match self.theme_mode {
+            ThemeMode::Auto => match scheme {
+                ColorScheme::Dark => self.dark_theme,
+                ColorScheme::Light => self.light_theme,
+            },
+            ThemeMode::Dark => self.dark_theme,
+            ThemeMode::Light => self.light_theme,
+            ThemeMode::Fixed(theme) => theme,
+        };
+        let accent = match &self.accent {
+            Accent::Named(name) => accent(theme, name).unwrap_or(0x89b4fa),
+            Accent::Rgb(rgb) => *rgb,
+        };
+        let cursor_color = self.cursor.color.unwrap_or_else(|| cursor_color(theme));
+        ResolvedTheme {
+            theme,
+            accent,
+            cursor_color,
+        }
     }
 
     pub fn shortcut(&self, key: &Key, mods: ModifiersState) -> Option<Shortcut> {
@@ -386,15 +474,8 @@ enum Section {
     KeyBindings,
 }
 
-enum AccentSpec {
-    Named(String),
-    Rgb(u32),
-}
-
 fn parse(text: &str) -> Result<Config, ParseError> {
     let mut config = Config::default();
-    let mut accent_spec = AccentSpec::Named("blue".to_owned());
-    let mut accent_line = 0;
     let mut section = Section::Main;
 
     for (index, raw) in text.split('\n').enumerate() {
@@ -427,34 +508,39 @@ fn parse(text: &str) -> Result<Config, ParseError> {
             Section::Main => match key {
                 "font" => config.font = value.to_owned(),
                 "theme" => {
-                    config.theme = match value {
-                        "catppuccin-mocha" => Theme::Mocha,
-                        "catppuccin-macchiato" => Theme::Macchiato,
-                        "catppuccin-frappe" => Theme::Frappe,
-                        "catppuccin-latte" => Theme::Latte,
-                        _ => {
-                            return Err(ParseError::new(
-                                line_no,
-                                format!("unknown theme: {value}"),
-                            ));
-                        }
+                    config.theme_mode = match value {
+                        "auto" => ThemeMode::Auto,
+                        "dark" => ThemeMode::Dark,
+                        "light" => ThemeMode::Light,
+                        _ => Theme::parse(value).map(ThemeMode::Fixed).ok_or_else(|| {
+                            ParseError::new(line_no, format!("unknown theme: {value}"))
+                        })?,
                     };
                 }
+                "dark-theme" => {
+                    config.dark_theme = Theme::parse(value).ok_or_else(|| {
+                        ParseError::new(line_no, format!("unknown dark-theme: {value}"))
+                    })?;
+                }
+                "light-theme" => {
+                    config.light_theme = Theme::parse(value).ok_or_else(|| {
+                        ParseError::new(line_no, format!("unknown light-theme: {value}"))
+                    })?;
+                }
                 "accent" => {
-                    accent_spec = if value.starts_with('#') {
-                        AccentSpec::Rgb(parse_hex(value).ok_or_else(|| {
+                    config.accent = if value.starts_with('#') {
+                        Accent::Rgb(parse_hex(value).ok_or_else(|| {
                             ParseError::new(line_no, format!("invalid accent: {value}"))
                         })?)
                     } else {
-                        if accent(config.theme, value).is_none() {
+                        if accent(Theme::Mocha, value).is_none() {
                             return Err(ParseError::new(
                                 line_no,
                                 format!("invalid accent: {value}"),
                             ));
                         }
-                        AccentSpec::Named(value.to_owned())
+                        Accent::Named(value.to_owned())
                     };
-                    accent_line = line_no;
                 }
                 _ => {
                     return Err(ParseError::new(
@@ -476,12 +562,6 @@ fn parse(text: &str) -> Result<Config, ParseError> {
         }
     }
 
-    config.accent = match accent_spec {
-        AccentSpec::Named(name) => accent(config.theme, &name).ok_or_else(|| {
-            ParseError::new(accent_line.max(1), format!("invalid accent: {name}"))
-        })?,
-        AccentSpec::Rgb(rgb) => rgb,
-    };
     Ok(config)
 }
 
@@ -489,8 +569,11 @@ fn parse_cursor_option(cursor: &mut CursorConfig, key: &str, value: &str) -> Res
     match key {
         "style" => cursor.shape = parse_cursor_shape(value)?,
         "color" => {
-            cursor.color =
-                parse_hex(value).ok_or_else(|| format!("invalid cursor color: {value}"))?;
+            cursor.color = if value == "auto" {
+                None
+            } else {
+                Some(parse_hex(value).ok_or_else(|| format!("invalid cursor color: {value}"))?)
+            };
         }
         "blink" => {
             cursor.blink = match value {
@@ -752,13 +835,31 @@ mod tests {
     fn defaults_and_full_parse_match_zoot() {
         let config = Config::default();
         assert_eq!(config.font, "Monospace 12");
-        assert_eq!(config.theme, Theme::Mocha);
-        assert_eq!(config.accent, 0x89b4fa);
+        assert_eq!(config.theme_mode, ThemeMode::Auto);
+        assert_eq!(config.dark_theme, Theme::Mocha);
+        assert_eq!(config.light_theme, Theme::Latte);
+        assert!(config.follows_system_theme());
+        assert_eq!(
+            config.resolve_theme(ColorScheme::Dark),
+            ResolvedTheme {
+                theme: Theme::Mocha,
+                accent: 0x89b4fa,
+                cursor_color: 0xffffff,
+            }
+        );
+        assert_eq!(
+            config.resolve_theme(ColorScheme::Light),
+            ResolvedTheme {
+                theme: Theme::Latte,
+                accent: 0x1e66f5,
+                cursor_color: 0x4c4f69,
+            }
+        );
         assert_eq!(
             config.cursor,
             CursorConfig {
                 shape: CursorShape::Beam,
-                color: 0xffffff,
+                color: None,
                 blink: true,
                 blink_rate: 550,
                 beam_width: 2,
@@ -775,8 +876,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.font, "Iosevka Term 14");
-        assert_eq!(config.theme, Theme::Latte);
-        assert_eq!(config.accent, 0x1e66f5);
+        assert_eq!(config.theme_mode, ThemeMode::Fixed(Theme::Latte));
+        assert!(!config.follows_system_theme());
+        assert_eq!(
+            config.resolve_theme(ColorScheme::Dark),
+            ResolvedTheme {
+                theme: Theme::Latte,
+                accent: 0x1e66f5,
+                cursor_color: 0x4c4f69,
+            }
+        );
         assert_eq!(config.cursor.unfocused_shape, None);
         assert!(config.cursor.unfocused_blink);
         assert_eq!(config.cursor.trail_duration, 0);
@@ -786,7 +895,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.cursor.shape, CursorShape::Block);
-        assert_eq!(config.cursor.color, 0xabcdef);
+        assert_eq!(config.cursor.color, Some(0xabcdef));
         assert!(!config.cursor.blink);
         assert_eq!(config.cursor.blink_rate, 100);
         assert_eq!(config.cursor.beam_width, 3);
@@ -796,7 +905,73 @@ mod tests {
         assert_eq!(config.cursor.trail_threshold, 4);
         assert_eq!(config.cursor.trail_duration, 250);
 
-        assert_eq!(parse("[main]\naccent=#123aBc\n").unwrap().accent, 0x123abc);
+        let auto_cursor = parse("[cursor]\ncolor=#123456\ncolor=auto\n").unwrap();
+        assert_eq!(auto_cursor.cursor.color, None);
+
+        assert_eq!(
+            parse("[main]\naccent=#123aBc\n")
+                .unwrap()
+                .resolve_theme(ColorScheme::Dark)
+                .accent,
+            0x123abc
+        );
+    }
+
+    #[test]
+    fn theme_modes_and_dark_light_variants_resolve_properly() {
+        let config = parse(
+            "[main]\ntheme=auto\ndark-theme=catppuccin-macchiato\nlight-theme=catppuccin-frappe\naccent=red\n",
+        )
+        .unwrap();
+        assert!(config.follows_system_theme());
+        assert_eq!(
+            config.resolve_theme(ColorScheme::Dark),
+            ResolvedTheme {
+                theme: Theme::Macchiato,
+                accent: 0xed8796,
+                cursor_color: 0xffffff,
+            }
+        );
+        assert_eq!(
+            config.resolve_theme(ColorScheme::Light),
+            ResolvedTheme {
+                theme: Theme::Frappe,
+                accent: 0xe78284,
+                cursor_color: 0xffffff,
+            }
+        );
+
+        let forced_dark = parse(
+            "[main]\ntheme=dark\ndark-theme=catppuccin-frappe\nlight-theme=catppuccin-latte\n",
+        )
+        .unwrap();
+        assert!(!forced_dark.follows_system_theme());
+        assert_eq!(
+            forced_dark.resolve_theme(ColorScheme::Light).theme,
+            Theme::Frappe
+        );
+
+        let forced_light = parse(
+            "[main]\ntheme=light\ndark-theme=catppuccin-mocha\nlight-theme=catppuccin-latte\n",
+        )
+        .unwrap();
+        assert!(!forced_light.follows_system_theme());
+        assert_eq!(
+            forced_light.resolve_theme(ColorScheme::Dark).theme,
+            Theme::Latte
+        );
+        assert!(forced_light.resolve_theme(ColorScheme::Dark).is_light());
+
+        let fixed_rgb_cursor =
+            parse("[main]\ntheme=auto\naccent=#112233\n[cursor]\ncolor=#445566\n").unwrap();
+        assert_eq!(
+            fixed_rgb_cursor.resolve_theme(ColorScheme::Light),
+            ResolvedTheme {
+                theme: Theme::Latte,
+                accent: 0x112233,
+                cursor_color: 0x445566,
+            }
+        );
     }
 
     #[test]
@@ -924,6 +1099,8 @@ mod tests {
             ("[key-bindings]\ncopy=Ctrl+Ctrl+C", "invalid shortcut"),
             ("[key-bindings]\ncopy=Ctrl+", "invalid shortcut"),
             ("[main]\ntheme=bad", "unknown theme"),
+            ("[main]\ndark-theme=auto", "unknown dark-theme"),
+            ("[main]\nlight-theme=dark", "unknown light-theme"),
             ("[main]\naccent=bad", "invalid accent"),
             ("[main]\naccent=#fffffg", "invalid accent"),
             ("[main]\nunknown=yes", "unknown main option"),
@@ -996,5 +1173,11 @@ mod tests {
         std::fs::write(&config_path, [b'[', 0xff, b']']).unwrap();
         let err = load_with_env(Some(&config_path), None, None).unwrap_err();
         assert!(err.contains(":1: invalid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn bundled_sample_config_parses_and_matches_defaults() {
+        let sample = parse(include_str!("../xt.ini")).expect("parse bundled xt.ini");
+        assert_eq!(sample, Config::default());
     }
 }

@@ -13,7 +13,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes};
+use winit::window::{CursorIcon, Fullscreen, Theme as WindowTheme, Window, WindowAttributes};
 
 use crate::cli::Options;
 use crate::config::CursorConfig;
@@ -70,6 +70,7 @@ impl View {
     pub fn new(
         event_loop: &ActiveEventLoop,
         options: &Options,
+        light_theme: bool,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
         let (base_font, base_font_size) = parse_font(&options.font);
@@ -94,6 +95,7 @@ impl View {
             .with_maximized(options.maximized && !options.fullscreen)
             .with_fullscreen(options.fullscreen.then_some(Fullscreen::Borderless(None)))
             .with_cursor(CursorIcon::Text)
+            .with_theme(Some(window_theme(light_theme)))
             .with_name("xt", "xt");
 
         let window = Arc::new(event_loop.create_window(attributes)?);
@@ -203,6 +205,11 @@ impl View {
         self.reset_presentation();
         let pixels = self.window.inner_size();
         self.resize(pixels)
+    }
+
+    /// Update the window's preferred decoration theme (dark or light).
+    pub fn set_theme(&self, light_theme: bool) {
+        self.window.set_theme(Some(window_theme(light_theme)));
     }
 
     /// Next scheduled cursor blink or animation instant, if any.
@@ -333,6 +340,14 @@ impl View {
         self.surface.resize(width, height)?;
         self.surface_size = (width.get(), height.get());
         Ok(())
+    }
+}
+
+fn window_theme(light_theme: bool) -> WindowTheme {
+    if light_theme {
+        WindowTheme::Light
+    } else {
+        WindowTheme::Dark
     }
 }
 

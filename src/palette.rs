@@ -1,5 +1,8 @@
 //! Catppuccin theme defaults and per-session OSC color overrides.
-use crate::config::{Config, Theme};
+use crate::config::ResolvedTheme;
+use crate::config::Theme;
+#[cfg(test)]
+use crate::config::{ColorScheme, Config};
 use crate::model::{Color, Colors};
 
 /// Mocha fallback foreground, used when `Colors[256]` is unset.
@@ -29,12 +32,13 @@ const ACCENT_NAMES: [&str; 14] = [
 struct Swatches {
     fg: u32,
     bg: u32,
+    cursor: u32,
     accents: [u32; 14],
     table: [u32; 256],
 }
 
 /// Builds the ANSI/xterm 256 table like `zoot/src/colors.zig`.
-const fn make(fg: u32, bg: u32, neutrals: [u32; 4], accents: [u32; 14]) -> Swatches {
+const fn make(fg: u32, bg: u32, cursor: u32, neutrals: [u32; 4], accents: [u32; 14]) -> Swatches {
     let mut table = [0u32; 256];
     let mut bank = 0usize;
     while bank < 2 {
@@ -65,6 +69,7 @@ const fn make(fg: u32, bg: u32, neutrals: [u32; 4], accents: [u32; 14]) -> Swatc
     Swatches {
         fg,
         bg,
+        cursor,
         accents,
         table,
     }
@@ -75,6 +80,7 @@ const SWATCHES: [Swatches; 4] = [
     make(
         0xcdd6f4,
         0x1e1e2e,
+        CURSOR,
         [0x45475a, 0x585b70, 0xbac2de, 0xa6adc8],
         [
             0xf5e0dc, 0xf2cdcd, 0xf5c2e7, 0xcba6f7, 0xf38ba8, 0xeba0ac, 0xfab387, 0xf9e2af,
@@ -84,6 +90,7 @@ const SWATCHES: [Swatches; 4] = [
     make(
         0xcad3f5,
         0x24273a,
+        CURSOR,
         [0x494d64, 0x5b6078, 0xb8c0e0, 0xa5adcb],
         [
             0xf4dbd6, 0xf0c6c6, 0xf5bde6, 0xc6a0f6, 0xed8796, 0xee99a0, 0xf5a97f, 0xeed49f,
@@ -93,6 +100,7 @@ const SWATCHES: [Swatches; 4] = [
     make(
         0xc6d0f5,
         0x303446,
+        CURSOR,
         [0x51576d, 0x626880, 0xb5bfe2, 0xa5adce],
         [
             0xf2d5cf, 0xeebebe, 0xf4b8e4, 0xca9ee6, 0xe78284, 0xea999c, 0xef9f76, 0xe5c890,
@@ -102,6 +110,7 @@ const SWATCHES: [Swatches; 4] = [
     make(
         0x4c4f69,
         0xeff1f5,
+        0x4c4f69,
         [0x5c5f77, 0x6c6f85, 0xacb0be, 0xbcc0cc],
         [
             0xdc8a78, 0xdd7878, 0xea76cb, 0x8839ef, 0xd20f39, 0xe64553, 0xfe640b, 0xdf8e1d,
@@ -127,20 +136,31 @@ pub fn accent(theme: Theme, name: &str) -> Option<u32> {
     Some(swatches(&theme).accents[index])
 }
 
-/// Builds the complete default color array for the configured theme.
+/// Looks up the default high-contrast cursor color for `theme`.
+pub fn cursor_color(theme: Theme) -> u32 {
+    swatches(&theme).cursor
+}
+
+/// Builds the complete default color array for a resolved theme.
 ///
 /// Indices `0..=255` hold the theme palette, while `256`, `257`, and `258`
 /// hold foreground, background, and cursor colors.
-pub fn defaults(config: &Config) -> Colors {
-    let swatches = swatches(&config.theme);
+pub fn defaults_for(resolved: ResolvedTheme) -> Colors {
+    let swatches = swatches(&resolved.theme);
     let mut colors = [None; 259];
     for (slot, &rgb) in colors[..256].iter_mut().zip(swatches.table.iter()) {
         *slot = Some(rgb);
     }
     colors[256] = Some(swatches.fg);
     colors[257] = Some(swatches.bg);
-    colors[258] = Some(config.cursor.color);
+    colors[258] = Some(resolved.cursor_color);
     colors
+}
+
+/// Builds the complete default color array for the configured theme under `scheme`.
+#[cfg(test)]
+pub fn defaults(config: &Config, scheme: ColorScheme) -> Colors {
+    defaults_for(config.resolve_theme(scheme))
 }
 
 /// Resolves a model color to `0xRRGGBB`, honoring OSC overrides in `colors`.
@@ -282,14 +302,14 @@ mod tests {
         ];
         for (theme, fg, bg, black, red, bright_white) in themes {
             let config = Config {
-                theme,
+                theme_mode: crate::config::ThemeMode::Fixed(theme),
                 cursor: crate::config::CursorConfig {
-                    color: 0x123456,
+                    color: Some(0x123456),
                     ..crate::config::CursorConfig::default()
                 },
                 ..Config::default()
             };
-            let defaults = defaults(&config);
+            let defaults = defaults(&config, ColorScheme::Dark);
             assert!(defaults.iter().all(Option::is_some));
             assert_eq!(resolve(Color::Foreground, &defaults), fg);
             assert_eq!(resolve(Color::Background, &defaults), bg);
@@ -300,5 +320,15 @@ mod tests {
             assert_eq!(resolve(Color::Indexed(196), &defaults), 0xff0000);
             assert_eq!(resolve(Color::Indexed(232), &defaults), 0x080808);
         }
+
+        let auto = Config::default();
+        assert_eq!(
+            resolve(Color::Cursor, &defaults(&auto, ColorScheme::Dark)),
+            0xffffff
+        );
+        assert_eq!(
+            resolve(Color::Cursor, &defaults(&auto, ColorScheme::Light)),
+            0x4c4f69
+        );
     }
 }

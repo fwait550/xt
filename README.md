@@ -36,9 +36,9 @@ cp -n xt.ini "${XDG_CONFIG_HOME:-$HOME/.config}/xt/xt.ini"
 cargo run --locked
 ```
 
-`[main]` 支持 `font`（默认 `Monospace 12`）、`theme` 四选一（`catppuccin-mocha` 默认、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`）与 `accent`（Catppuccin 强调色名如 `blue` 或 `#RRGGBB`）。
+`[main]` 支持 `font`（默认 `Monospace 12`）、`theme`（默认 `auto`，可选 `auto`/`dark`/`light` 或直接指定兼容旧配置的内置主题名）、`dark-theme`（默认 `catppuccin-mocha`）、`light-theme`（默认 `catppuccin-latte`，二者均支持 `catppuccin-mocha`、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`）与 `accent`（Catppuccin 强调色名如 `blue` 或 `#RRGGBB`，命名强调色会随激活主题自动切换）。`theme=auto` 通过 XDG Desktop Portal（`org.freedesktop.appearance` / `color-scheme`）在启动时读取并在运行时监听系统明暗切换，无 Portal 或返回无偏好时回退暗色；切换时同步更新窗口装饰主题、Kitty 索引色图像，并保留应用通过 OSC 4/10/11/12 主动覆盖的颜色槽位直到重置。
 
-`[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=#RRGGBB`（默认 `#ffffff`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
+`[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=auto|#RRGGBB`（默认 `auto`，暗色主题使用 `#ffffff`，浅色主题使用 `#4c4f69`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
 
 `[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`、`url-mode`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`、`Ctrl+Shift+O`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先，只有 `paste` 保持默认时启用 Ctrl+V 的 PNG 优先行为。
 
@@ -85,7 +85,7 @@ cargo run --locked
   保留虚线样式且不超出单元格，其他字符仍由字体绘制，带附加组合符的字符与普通 ASCII 短横线不受影响。
   当前仅自绘未附加组合字符的单列字符，缩放 1.1 等按实际像素列对齐。
   Powerline 半圆在条件适合时按物理尺寸与最终前景/背景色缓存绘制好的半圆，每个渲染器最多保存 16 个，遇到图片、光标覆盖或相邻字形可能越界时沿用原矢量绘制。
-- **SGR** 支持粗体、暗显、斜体、下划线、闪烁、反显、隐藏、删除线及重置，16/256 色与 truecolor，`38/48/58/59`、`39/49`，空参数与 `0` 重置。`OSC 0/2` 设置标题，`4/104` 查询/设置/重置索引色，`10/11/12` 与 `110/111/112` 处理前/背景和光标色。
+- **SGR** 支持粗体、暗显、斜体、下划线、闪烁、反显、隐藏、删除线及重置，16/256 色与 truecolor，`38/48/58/59`、`39/49`，空参数与 `0` 重置。`OSC 0/2` 设置标题，`4/104` 查询/设置/重置索引色，`10/11/12` 与 `110/111/112` 处理前/背景和光标色；支持 `CSI ? 996 n` 查询明暗模式与 `CSI ? 2031 h/l/$p` 主题切换主动通知（回复 `CSI ? 997 ; 1/2 n`）。
 - **增量绘制**按行比较内容、样式、选区、光标与闪烁快照，只复制并提交受损行。
   窗口初始 scale 为 1 时复用创建前已配置的渲染器，缩放或字号变化时才重建。
   buffer age 为 2 时，后备缓冲存的是两帧前画面，复制前次与本次受损行的并集，通知只提交本次受损行。

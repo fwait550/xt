@@ -18,6 +18,7 @@ mod pty_layers;
 mod render;
 mod session;
 mod terminal;
+mod theme;
 mod window;
 
 use std::process::ExitCode;

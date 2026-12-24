@@ -78,6 +78,7 @@ pub fn sgr(style: &mut Style, params: &[u8]) {
 pub fn osc(
     data: &[u8],
     colors: &mut Colors,
+    color_overrides: &mut [bool; 259],
     title: &mut Option<String>,
     replies: &mut Vec<u8>,
     defaults: &Colors,
@@ -91,7 +92,7 @@ pub fn osc(
     };
     match op {
         0 | 2 => set_title(title, text),
-        4 => set_indexed_colors(text, colors, replies),
+        4 => set_indexed_colors(text, colors, color_overrides, replies),
         10..=12 => {
             let (slot, color) = match op {
                 10 => (256, Color::Foreground),
@@ -102,12 +103,22 @@ pub fn osc(
                 push_color_reply(replies, op, None, palette::resolve(color, colors));
             } else if let Some(rgb) = parse_color(text) {
                 colors[slot] = Some(rgb);
+                color_overrides[slot] = true;
             }
         }
-        104 => reset_indexed_colors(text, colors, defaults),
-        110 => colors[256] = defaults[256],
-        111 => colors[257] = defaults[257],
-        112 => colors[258] = defaults[258],
+        104 => reset_indexed_colors(text, colors, color_overrides, defaults),
+        110 => {
+            colors[256] = defaults[256];
+            color_overrides[256] = false;
+        }
+        111 => {
+            colors[257] = defaults[257];
+            color_overrides[257] = false;
+        }
+        112 => {
+            colors[258] = defaults[258];
+            color_overrides[258] = false;
+        }
         // OSC 52 clipboard access and other control strings are ignored.
         _ => {}
     }
@@ -140,7 +151,12 @@ fn set_title(title: &mut Option<String>, text: &[u8]) {
     *title = Some(filtered);
 }
 
-fn set_indexed_colors(text: &[u8], colors: &mut Colors, replies: &mut Vec<u8>) {
+fn set_indexed_colors(
+    text: &[u8],
+    colors: &mut Colors,
+    color_overrides: &mut [bool; 259],
+    replies: &mut Vec<u8>,
+) {
     let mut parts = tokens(text);
     while let Some(index) = parts.next() {
         let Some(index) = number::<u8>(index) else {
@@ -153,14 +169,22 @@ fn set_indexed_colors(text: &[u8], colors: &mut Colors, replies: &mut Vec<u8>) {
             let rgb = palette::resolve(Color::Indexed(index), colors);
             push_color_reply(replies, 4, Some(index), rgb);
         } else if let Some(rgb) = parse_color(spec) {
-            colors[usize::from(index)] = Some(rgb);
+            let slot = usize::from(index);
+            colors[slot] = Some(rgb);
+            color_overrides[slot] = true;
         }
     }
 }
 
-fn reset_indexed_colors(text: &[u8], colors: &mut Colors, defaults: &Colors) {
+fn reset_indexed_colors(
+    text: &[u8],
+    colors: &mut Colors,
+    color_overrides: &mut [bool; 259],
+    defaults: &Colors,
+) {
     if text.is_empty() {
         colors[..256].copy_from_slice(&defaults[..256]);
+        color_overrides[..256].fill(false);
         return;
     }
     for index in tokens(text) {
@@ -169,6 +193,7 @@ fn reset_indexed_colors(text: &[u8], colors: &mut Colors, defaults: &Colors) {
         };
         let index = usize::from(index);
         colors[index] = defaults[index];
+        color_overrides[index] = false;
     }
 }
 
@@ -247,12 +272,12 @@ fn hex_digit(byte: u8) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{ColorScheme, Config};
     use crate::model::{Color, Colors, Style, StyleFlags};
     use crate::palette;
 
     fn defaults() -> Colors {
-        palette::defaults(&Config::default())
+        palette::defaults(&Config::default(), ColorScheme::Dark)
     }
 
     fn reply_text(replies: &[u8]) -> &str {
@@ -341,16 +366,25 @@ mod tests {
     #[test]
     fn osc_title_filters_controls_and_ignores_clipboard() {
         let mut colors: Colors = [None; 259];
+        let mut overrides = [false; 259];
         let defaults = defaults();
         let mut title = None;
         let mut replies = Vec::new();
 
-        osc(b"0;hello", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"0;hello",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(title.as_deref(), Some("hello"));
 
         osc(
             b"2;bad\x07title\x1b\n\r\x7f ok",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -360,6 +394,7 @@ mod tests {
         osc(
             "2;终端 — 标题".as_bytes(),
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -369,6 +404,7 @@ mod tests {
         osc(
             "2;a\u{0085}b".as_bytes(),
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -378,6 +414,7 @@ mod tests {
         osc(
             b"2;\x01\x02",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -389,6 +426,7 @@ mod tests {
         osc(
             b"52;c;c2VjcmV0",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -396,6 +434,7 @@ mod tests {
         osc(
             b"8;id=https://example.com;link",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -410,12 +449,14 @@ mod tests {
         let defaults = defaults();
         assert_eq!(defaults[258], Some(0xffffff));
         let mut colors = defaults;
+        let mut overrides = [false; 259];
         let mut title = None;
         let mut replies = Vec::new();
 
         osc(
             b"4;1;#123456;2;rgb:ff/00/80;5;#ABCDEF",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -423,20 +464,36 @@ mod tests {
         assert_eq!(colors[1], Some(0x123456));
         assert_eq!(colors[2], Some(0xff0080));
         assert_eq!(colors[5], Some(0xabcdef));
+        assert!(overrides[1] && overrides[2] && overrides[5] && !overrides[3]);
         assert!(replies.is_empty());
 
         replies.extend_from_slice(b"pre");
-        osc(b"4;1;?", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"4;1;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(reply_text(&replies), "pre\x1b]4;1;rgb:1212/3434/5656\x1b\\");
         replies.clear();
 
-        osc(b"4;3;?", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"4;3;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(reply_text(&replies), "\x1b]4;3;rgb:f9f9/e2e2/afaf\x1b\\");
         replies.clear();
 
         osc(
             b"10;#010203",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -444,6 +501,7 @@ mod tests {
         osc(
             b"11;rgb:1/2/3",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -451,6 +509,7 @@ mod tests {
         osc(
             b"12;rgb:ffff/0000/8080",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -458,13 +517,35 @@ mod tests {
         assert_eq!(colors[256], Some(0x010203));
         assert_eq!(colors[257], Some(0x112233));
         assert_eq!(colors[258], Some(0xff0080));
+        assert!(overrides[256] && overrides[257] && overrides[258]);
         assert_eq!(palette::resolve(Color::Foreground, &colors), 0x010203);
         assert_eq!(palette::resolve(Color::Background, &colors), 0x112233);
         assert_eq!(palette::resolve(Color::Cursor, &colors), 0xff0080);
 
-        osc(b"10;?", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"11;?", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"12;?", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"10;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"11;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"12;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(
             reply_text(&replies),
             "\x1b]10;rgb:0101/0202/0303\x1b\\\
@@ -473,10 +554,18 @@ mod tests {
         );
         replies.clear();
 
-        osc(b"4;1;bad", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"4;1;bad",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         osc(
             b"10;rgb:1/2",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -484,6 +573,7 @@ mod tests {
         osc(
             b"11;#12345",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -491,6 +581,7 @@ mod tests {
         osc(
             b"12;rgb:zz/00/00",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -498,6 +589,7 @@ mod tests {
         osc(
             b"10;rgb:1/2/3/4",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -508,22 +600,81 @@ mod tests {
         assert_eq!(colors[258], Some(0xff0080));
         assert!(replies.is_empty());
 
-        osc(b"104;1", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"104;1",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(colors[1], defaults[1]);
         assert_eq!(colors[1], Some(0xf38ba8));
         assert_eq!(colors[2], Some(0xff0080));
-        osc(b"104", &mut colors, &mut title, &mut replies, &defaults);
+        assert!(!overrides[1] && overrides[2]);
+        osc(
+            b"104",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(&colors[..256], &defaults[..256]);
+        assert!(overrides[..256].iter().all(|&flag| !flag));
         assert_eq!(colors[256], Some(0x010203));
 
-        osc(b"110", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"111;", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"112", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"110",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"111;",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"112",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(&colors[256..], &defaults[256..]);
+        assert!(overrides[256..].iter().all(|&flag| !flag));
 
-        osc(b"10;?", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"11;?", &mut colors, &mut title, &mut replies, &defaults);
-        osc(b"12;?", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"10;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"11;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
+        osc(
+            b"12;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(
             reply_text(&replies),
             "\x1b]10;rgb:cdcd/d6d6/f4f4\x1b\\\
@@ -541,12 +692,14 @@ mod tests {
         defaults[257] = Some(0x444444);
         defaults[258] = Some(0x555555);
         let mut colors = defaults;
+        let mut overrides = [false; 259];
         let mut title = None;
         let mut replies = Vec::new();
 
         osc(
             b"4;1;#abcdef;4;#010203",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -554,6 +707,7 @@ mod tests {
         osc(
             b"10;#102030",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -561,6 +715,7 @@ mod tests {
         osc(
             b"11;#405060",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -568,6 +723,7 @@ mod tests {
         osc(
             b"12;#708090",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -578,16 +734,31 @@ mod tests {
         assert_eq!(colors[257], Some(0x405060));
         assert_eq!(colors[258], Some(0x708090));
 
-        osc(b"104;1", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"104;1",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(colors[1], Some(0x111111));
         assert_eq!(colors[4], Some(0x010203));
-        osc(b"104", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"104",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(&colors[..256], &defaults[..256]);
         assert_eq!(colors[256], Some(0x102030));
 
         osc(
             b"10;#102030",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -595,6 +766,7 @@ mod tests {
         osc(
             b"11;#405060",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
@@ -602,20 +774,49 @@ mod tests {
         osc(
             b"12;#708090",
             &mut colors,
+            &mut overrides,
             &mut title,
             &mut replies,
             &defaults,
         );
-        osc(b"110", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"110",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(colors[256], Some(0x333333));
         assert_eq!(colors[257], Some(0x405060));
-        osc(b"111;", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"111;",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(colors[257], Some(0x444444));
         assert_eq!(colors[258], Some(0x708090));
-        osc(b"112", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"112",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(colors[258], Some(0x555555));
 
-        osc(b"10;?", &mut colors, &mut title, &mut replies, &defaults);
+        osc(
+            b"10;?",
+            &mut colors,
+            &mut overrides,
+            &mut title,
+            &mut replies,
+            &defaults,
+        );
         assert_eq!(reply_text(&replies), "\x1b]10;rgb:3333/3333/3333\x1b\\");
     }
 
@@ -623,6 +824,7 @@ mod tests {
     fn osc_malformed_and_unknown_are_ignored() {
         let defaults = defaults();
         let mut colors = defaults;
+        let mut overrides = [false; 259];
         colors[1] = Some(0xabcdef);
         let mut title = Some("keep".to_string());
         let mut replies = Vec::new();
@@ -645,11 +847,19 @@ mod tests {
             b"1337;File=inline=1:AAAA",
         ];
         for input in inputs {
-            osc(input, &mut colors, &mut title, &mut replies, &defaults);
+            osc(
+                input,
+                &mut colors,
+                &mut overrides,
+                &mut title,
+                &mut replies,
+                &defaults,
+            );
         }
 
         assert_eq!(colors[1], Some(0xabcdef));
         assert_eq!(colors[2], Some(0x00ff00));
+        assert!(overrides[2] && !overrides[1]);
         assert_eq!(title.as_deref(), Some("keep"));
         assert!(replies.is_empty());
     }

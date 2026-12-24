@@ -102,7 +102,7 @@ fn config_path_errors_and_help_version_without_display() {
     let bad = dir.write("bad.ini", "[main]\ntheme=bad\n");
     let good = dir.write(
         "good.ini",
-        "[main]\ntheme=catppuccin-latte\n[cursor]\nblink=no\n",
+        "[main]\ntheme=auto\ndark-theme=catppuccin-macchiato\nlight-theme=catppuccin-latte\n[cursor]\ncolor=auto\nblink=no\n",
     );
     let missing = dir.path().join("missing.ini");
     let bad_arg = bad.to_string_lossy().into_owned();
@@ -335,8 +335,8 @@ def exchange(payload, expected):
 
 try:
     exchange(
-        b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b]4;4;?\x1b\\\x1b[?12$p\x1bP$q q\x1b\\\x1b[?996n\x1b[5n",
-        b"\x1b]10;rgb:4c4c/4f4f/6969\x1b\\\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b]12;rgb:1212/3434/5656\x1b\\\x1b]4;4;rgb:1e1e/6666/f5f5\x1b\\\x1b[?12;2$y\x1bP1$r6 q\x1b\\\x1b[?997;2n\x1b[0n",
+        b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b]4;4;?\x1b\\\x1b[?12$p\x1bP$q q\x1b\\\x1b[?996n\x1b[?2031$p\x1b[?2031h\x1b[?2031$p\x1b[?2031l\x1b[?2031$p\x1b[5n",
+        b"\x1b]10;rgb:4c4c/4f4f/6969\x1b\\\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b]12;rgb:1212/3434/5656\x1b\\\x1b]4;4;rgb:1e1e/6666/f5f5\x1b\\\x1b[?12;2$y\x1bP1$r6 q\x1b\\\x1b[?997;2n\x1b[?2031;2$y\x1b[?2031;1$y\x1b[?2031;2$y\x1b[0n",
     )
     exchange(
         b"\x1b]10;#010203\x1b\\\x1b]11;#040506\x1b\\\x1b]12;#070809\x1b\\\x1b]4;4;#0a0b0c\x1b\\\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b]4;4;?\x1b\\\x1b[5n",
