@@ -24,6 +24,7 @@ struct Slot {
     text: Box<str>,
     layout: pango::Layout,
     width: i32,
+    height: i32,
     baseline: f64,
     stamp: u64,
 }
@@ -78,7 +79,7 @@ impl Layouts {
         variant: usize,
         text: &str,
     ) -> (pango::Layout, i32, f64) {
-        let (layout, _, width, baseline) = self.get_line(prototype, fonts, variant, text);
+        let (layout, _, width, _, baseline) = self.get_line(prototype, fonts, variant, text);
         (layout.clone(), width, baseline)
     }
 
@@ -94,16 +95,22 @@ impl Layouts {
         fonts: &[pango::FontDescription; 4],
         variant: usize,
         text: &str,
-    ) -> (&'a pango::Layout, Option<&'a pango::LayoutLine>, i32, f64) {
+    ) -> (
+        &'a pango::Layout,
+        Option<&'a pango::LayoutLine>,
+        i32,
+        i32,
+        f64,
+    ) {
         let variant = variant.min(fonts.len() - 1);
 
         if text.len() > MAX_TEXT_BYTES {
             let scratch = self.scratch.get_or_insert_with(|| prototype.copy());
             scratch.set_font_description(Some(&fonts[variant]));
             scratch.set_text(text);
-            let (width, _) = scratch.pixel_size();
+            let (width, height) = scratch.pixel_size();
             let baseline = f64::from(scratch.baseline()) / f64::from(pango::SCALE);
-            return (&*scratch, None, width, baseline);
+            return (&*scratch, None, width, height, baseline);
         }
 
         self.clock = self.clock.wrapping_add(1);
@@ -116,13 +123,19 @@ impl Layouts {
         {
             set.slots[index].stamp = stamp;
             let slot = &set.slots[index];
-            return (&slot.layout, slot.line.as_ref(), slot.width, slot.baseline);
+            return (
+                &slot.layout,
+                slot.line.as_ref(),
+                slot.width,
+                slot.height,
+                slot.baseline,
+            );
         }
 
         let layout = prototype.copy();
         layout.set_font_description(Some(&fonts[variant]));
         layout.set_text(text);
-        let (width, _) = layout.pixel_size();
+        let (width, height) = layout.pixel_size();
         let baseline = f64::from(layout.baseline()) / f64::from(pango::SCALE);
         let line = single_line(&layout, text);
         let slot = Slot {
@@ -131,6 +144,7 @@ impl Layouts {
             text: Box::from(text),
             layout,
             width,
+            height,
             baseline,
             stamp,
         };
@@ -152,7 +166,13 @@ impl Layouts {
             victim
         };
         let slot = &set.slots[index];
-        (&slot.layout, slot.line.as_ref(), slot.width, slot.baseline)
+        (
+            &slot.layout,
+            slot.line.as_ref(),
+            slot.width,
+            slot.height,
+            slot.baseline,
+        )
     }
 }
 
@@ -263,7 +283,7 @@ mod tests {
         let fonts = test_fonts();
         let mut cache = Layouts::default();
         let (width, baseline) = {
-            let (layout, line, width, baseline) = cache.get_line(&prototype, &fonts, 0, "中");
+            let (layout, line, width, _, baseline) = cache.get_line(&prototype, &fonts, 0, "中");
             let line = line.expect("single-line handle");
             assert_eq!(layout.line_count(), 1);
             assert!(!line.runs().is_empty());
@@ -275,19 +295,19 @@ mod tests {
         }));
 
         {
-            let (_, hit_line, hit_width, hit_baseline) =
+            let (_, hit_line, hit_width, _, hit_baseline) =
                 cache.get_line(&prototype, &fonts, 0, "中");
             assert!(hit_line.is_some());
             assert_eq!((hit_width, hit_baseline), (width, baseline));
         }
 
         {
-            let (_, broken_line, _, _) = cache.get_line(&prototype, &fonts, 0, "a\nb");
+            let (_, broken_line, _, _, _) = cache.get_line(&prototype, &fonts, 0, "a\nb");
             assert!(broken_line.is_none());
         }
         let long = "x".repeat(MAX_TEXT_BYTES + 1);
         {
-            let (_, long_line, _, _) = cache.get_line(&prototype, &fonts, 0, long.as_str());
+            let (_, long_line, _, _, _) = cache.get_line(&prototype, &fonts, 0, long.as_str());
             assert!(long_line.is_none());
         }
 

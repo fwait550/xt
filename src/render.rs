@@ -130,7 +130,7 @@ impl Text {
         if text.is_empty() || target_width <= 0.0 {
             return Ok(());
         }
-        let (layout, line, measured, layout_baseline) =
+        let (layout, line, measured, _, layout_baseline) =
             self.layouts
                 .get_line(&self.layout, &self.fonts, variant, text);
         let paint = match line {
@@ -142,6 +142,65 @@ impl Text {
         };
         let y = top + self.baseline - layout_baseline;
         show_layout_at(cr, paint, y, left, target_width, measured)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyph(
+        &mut self,
+        cr: &Context,
+        text: &str,
+        left: f64,
+        top: f64,
+        cell_width: f64,
+        max_width: f64,
+        cell_height: f64,
+        variant: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        if text.is_empty() || cell_width <= 0.0 || max_width <= 0.0 || cell_height <= 0.0 {
+            return Ok(());
+        }
+        let (layout, line, measured, measured_height, layout_baseline) =
+            self.layouts
+                .get_line(&self.layout, &self.fonts, variant, text);
+        if measured <= 0 {
+            return Ok(());
+        }
+        let paint = match line {
+            Some(line) => LayoutPaint::Line {
+                line,
+                baseline: layout_baseline,
+            },
+            None => LayoutPaint::Layout(layout),
+        };
+        let measured_f = f64::from(measured);
+        let layout_h = f64::from(measured_height.max(1));
+        if measured_f <= cell_width && layout_h <= cell_height {
+            let y = top + self.baseline - layout_baseline;
+            return show_layout_unscaled(cr, paint, y, left);
+        }
+        let slot_width = if measured_f > cell_width {
+            max_width.max(cell_width)
+        } else {
+            cell_width
+        };
+        let scale = (slot_width / measured_f)
+            .min(cell_height / layout_h)
+            .min(1.0);
+        if 1.0 - scale <= 0.001 {
+            let y = top + self.baseline - layout_baseline;
+            return show_layout_unscaled(cr, paint, y, left);
+        }
+        let scaled_w = measured_f * scale;
+        let scaled_h = layout_h * scale;
+        let offset_x = left + (slot_width - scaled_w) / 2.0;
+        let offset_y = top + (cell_height - scaled_h) / 2.0;
+        show_layout_uniform(
+            cr,
+            paint,
+            (left, top, slot_width, cell_height),
+            (offset_x, offset_y),
+            scale,
+        )
     }
 }
 
@@ -948,15 +1007,19 @@ impl Renderer {
                 let allow_tile = graphics_empty
                     && symbols::is_half_circle(cell.ch)
                     && self.previous_cell_safe(&row.cells, x);
+                let cell_box_width = span as f64 * self.cell_width;
+                let max_width =
+                    if span == 1 && can_borrow_next_cell(term, &row.cells, x, y, cols, selected) {
+                        2.0 * self.cell_width
+                    } else {
+                        cell_box_width
+                    };
                 self.draw_cell(
                     term,
                     cell,
                     selected,
-                    (
-                        x as f64 * self.cell_width,
-                        top,
-                        span as f64 * self.cell_width,
-                    ),
+                    (x as f64 * self.cell_width, top, cell_box_width),
+                    max_width,
                     None,
                     allow_tile,
                 )?;
@@ -980,12 +1043,14 @@ impl Renderer {
         prev.extra.is_empty() && (prev.ch == ' ' || symbols::is_symbol(prev.ch))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_cell(
         &mut self,
         term: &Terminal,
         cell: &Cell,
         selected: bool,
         rect: (f64, f64, f64),
+        max_width: f64,
         fg_override: Option<u32>,
         allow_tile: bool,
     ) -> Result<(), Box<dyn Error>> {
@@ -1019,8 +1084,16 @@ impl Renderer {
             self.text_buf.push(cell.ch);
             self.text_buf.push_str(&cell.extra);
             let variant = font_variant(cell.style);
-            self.text
-                .draw_run(&self.cr, &self.text_buf, left, top, width, variant)?;
+            self.text.draw_glyph(
+                &self.cr,
+                &self.text_buf,
+                left,
+                top,
+                width,
+                max_width,
+                self.cell_height,
+                variant,
+            )?;
         }
         self.draw_decorations(term, left, top, width, cell.style, fg)?;
         Ok(())
@@ -1228,6 +1301,7 @@ impl Renderer {
                     cell,
                     selected,
                     (geometry.x, geometry.y, geometry.width),
+                    geometry.width,
                     Some(actual_bg),
                     false,
                 )?;
@@ -1336,6 +1410,82 @@ enum LayoutPaint<'a> {
         line: &'a pango::LayoutLine,
         baseline: f64,
     },
+}
+
+fn show_layout_unscaled(
+    cr: &Context,
+    paint: LayoutPaint<'_>,
+    y: f64,
+    left: f64,
+) -> Result<(), Box<dyn Error>> {
+    match paint {
+        LayoutPaint::Layout(layout) => {
+            cr.move_to(left, y);
+            pangocairo::functions::show_layout(cr, layout);
+        }
+        LayoutPaint::Line { line, baseline } => {
+            cr.move_to(left, y + baseline);
+            pangocairo::functions::show_layout_line(cr, line);
+        }
+    }
+    Ok(())
+}
+
+fn show_layout_uniform(
+    cr: &Context,
+    paint: LayoutPaint<'_>,
+    clip: (f64, f64, f64, f64),
+    origin: (f64, f64),
+    scale: f64,
+) -> Result<(), Box<dyn Error>> {
+    let baseline = match paint {
+        LayoutPaint::Layout(_) => 0.0,
+        LayoutPaint::Line { baseline, .. } => baseline,
+    };
+    cr.save()?;
+    cr.rectangle(clip.0, clip.1, clip.2, clip.3);
+    cr.clip();
+    cr.translate(origin.0, origin.1);
+    cr.scale(scale, scale);
+    cr.move_to(0.0, baseline);
+    match paint {
+        LayoutPaint::Layout(layout) => pangocairo::functions::show_layout(cr, layout),
+        LayoutPaint::Line { line, .. } => pangocairo::functions::show_layout_line(cr, line),
+    }
+    cr.restore()?;
+    Ok(())
+}
+
+fn can_borrow_next_cell(
+    term: &Terminal,
+    cells: &[Cell],
+    x: usize,
+    y: usize,
+    cols: usize,
+    selected: bool,
+) -> bool {
+    let next_x = x + 1;
+    if next_x >= cols {
+        return false;
+    }
+    let next = &cells[next_x];
+    if next.width != 1
+        || next.ch != ' '
+        || !next.extra.is_empty()
+        || next
+            .style
+            .flags
+            .intersects(StyleFlags::UNDERLINE | StyleFlags::STRIKE)
+    {
+        return false;
+    }
+    let next_selected = is_selected(term, cells, next_x, y);
+    if next_selected != selected {
+        return false;
+    }
+    let (_, bg) = cell_colors(term, &cells[x], selected);
+    let (_, next_bg) = cell_colors(term, next, next_selected);
+    next_bg == bg
 }
 
 fn show_layout_at(
@@ -1659,7 +1809,7 @@ mod tests {
             ("中A", 0, 0.5),
             ("abc", 0, 1.5),
         ] {
-            let (layout, line, measured, layout_baseline) = renderer.text.layouts.get_line(
+            let (layout, line, measured, _, layout_baseline) = renderer.text.layouts.get_line(
                 &renderer.text.layout,
                 &renderer.text.fonts,
                 variant,
@@ -1697,7 +1847,7 @@ mod tests {
             );
         }
 
-        let (_, broken_line, _, _) =
+        let (_, broken_line, _, _, _) =
             renderer
                 .text
                 .layouts
@@ -2896,5 +3046,150 @@ mod tests {
         term.feed(b"\x1b[1;2HX");
         draw_checked(&mut renderer, &term, width, height, full());
         draw_checked(&mut renderer, &term, width, height, None);
+    }
+
+    #[test]
+    fn borrow_next_cell_guards_content_background_decorations_and_bounds() {
+        let mut term = Terminal::new(WindowSize {
+            num_cols: 6,
+            num_lines: 2,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        term.feed("\u{26a0}\u{fe0f} \u{26a0}\u{fe0f}X\u{26a0}\u{fe0f}".as_bytes());
+        let row = term.row(0);
+        assert!(can_borrow_next_cell(&term, &row.cells, 0, 0, 6, false));
+        assert!(!can_borrow_next_cell(&term, &row.cells, 2, 0, 6, false));
+        assert!(can_borrow_next_cell(&term, &row.cells, 4, 0, 6, false));
+        assert!(!can_borrow_next_cell(&term, &row.cells, 5, 0, 6, false));
+
+        // Different background or decoration on the next blank cell blocks borrowing.
+        term.feed("\x1b[2;1H\u{26a0}\u{fe0f}\x1b[41m \x1b[0m\u{26a0}\u{fe0f}\x1b[4m ".as_bytes());
+        let row2 = term.row(1);
+        assert!(!can_borrow_next_cell(&term, &row2.cells, 0, 1, 6, false));
+        assert!(!can_borrow_next_cell(&term, &row2.cells, 2, 1, 6, false));
+
+        // Selection mismatch on the next blank cell blocks borrowing.
+        term.start_selection(0, 0);
+        assert!(!can_borrow_next_cell(
+            &term,
+            &term.row(0).cells,
+            0,
+            0,
+            6,
+            true
+        ));
+        term.update_selection(1, 0);
+        assert!(can_borrow_next_cell(
+            &term,
+            &term.row(0).cells,
+            0,
+            0,
+            6,
+            true
+        ));
+    }
+
+    #[test]
+    fn uniform_glyph_scale_preserves_aspect_ratio_and_borrows_blank_space() {
+        let mut renderer = Renderer::new("Monospace 12", 1.0).unwrap();
+        let (cw, ch) = renderer.cell_size();
+        let cw_u = usize::from(cw);
+        let ch_u = usize::from(ch);
+        let width = (cw_u * 3) as i32;
+        let height = ch_u as i32;
+
+        let render_glyph =
+            |renderer: &mut Renderer, max_width: f64| -> (usize, usize, usize, usize) {
+                let surface = ImageSurface::create(Format::Rgb24, width, height).unwrap();
+                let cr = Context::new(&surface).unwrap();
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                cr.paint().unwrap();
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                renderer
+                    .text
+                    .draw_glyph(
+                        &cr,
+                        "HH",
+                        0.0,
+                        0.0,
+                        f64::from(cw),
+                        max_width,
+                        f64::from(ch),
+                        0,
+                    )
+                    .unwrap();
+                drop(cr);
+                let stride = surface.stride() as usize;
+                let mut min_x = usize::MAX;
+                let mut max_x = 0usize;
+                let mut min_y = usize::MAX;
+                let mut max_y = 0usize;
+                surface
+                    .with_data(|data| {
+                        for y in 0..ch_u {
+                            for x in 0..(cw_u * 3) {
+                                // Ignore negligible subpixel LCD FIR filter fringe (< 6% luminance).
+                                if luma(pixel(data, stride, x, y)) > 16_000 {
+                                    min_x = min_x.min(x);
+                                    max_x = max_x.max(x);
+                                    min_y = min_y.min(y);
+                                    max_y = max_y.max(y);
+                                }
+                            }
+                        }
+                    })
+                    .unwrap();
+                (min_x, max_x, min_y, max_y)
+            };
+
+        // Without borrowing: stays strictly inside 1 cell and shrinks vertically too.
+        let (min_x_1, max_x_1, min_y_1, max_y_1) = render_glyph(&mut renderer, f64::from(cw));
+        assert!(
+            min_x_1 <= max_x_1 && max_x_1 < cw_u,
+            "cw={cw_u} ch={ch_u} bounds1=({min_x_1}..={max_x_1}, {min_y_1}..={max_y_1})"
+        );
+
+        // With borrowing: extends naturally into cell 2 at full vertical height.
+        let (min_x_2, max_x_2, min_y_2, max_y_2) = render_glyph(&mut renderer, f64::from(cw) * 2.0);
+        assert!(min_x_2 <= max_x_2 && max_x_2 >= cw_u && max_x_2 < cw_u * 2);
+        assert!(
+            (max_y_1 - min_y_1) < (max_y_2 - min_y_2),
+            "shrunk glyph height {} should be smaller than unscaled height {}",
+            max_y_1 - min_y_1,
+            max_y_2 - min_y_2
+        );
+    }
+
+    #[test]
+    fn emoji_vs16_incremental_edits_match_fresh_renderer() {
+        let (mut renderer, mut term, cell) = setup(
+            8,
+            2,
+            1.0,
+            "\x1b[?12l\x1b[?25l\u{26a0}\u{fe0f} \u{26a0}\u{fe0f} ".as_bytes(),
+        );
+        let width = u32::from(cell.0) * 8;
+        let height = u32::from(cell.1) * 2;
+        draw_checked(&mut renderer, &term, width, height, Some(0..height));
+        draw_checked(&mut renderer, &term, width, height, None);
+
+        // Replacing the borrowed space with an adjacent emoji or letter must match full redraw.
+        term.feed("\x1b[1;2H\u{26a0}\u{fe0f}".as_bytes());
+        draw_checked(
+            &mut renderer,
+            &term,
+            width,
+            height,
+            Some(0..u32::from(cell.1)),
+        );
+        term.feed(b"\x1b[1;2H ");
+        draw_checked(
+            &mut renderer,
+            &term,
+            width,
+            height,
+            Some(0..u32::from(cell.1)),
+        );
     }
 }
