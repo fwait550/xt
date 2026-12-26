@@ -969,9 +969,14 @@ impl App {
         let Some((size, origin)) = self.view.as_ref().map(|view| (view.size, view.origin)) else {
             return;
         };
+        let had_highlight = self.terminal.selection_bounds().is_some();
         let action = self
             .mouse
             .handle(event, self.mods, &mut self.terminal, size, origin);
+        // A click reported to the application can also dismiss a local selection.
+        if had_highlight && self.terminal.selection_bounds().is_none() {
+            self.request_redraw();
+        }
         match action {
             mouse::Action::None => {}
             mouse::Action::Redraw => self.request_redraw(),
@@ -1121,7 +1126,7 @@ impl App {
     fn handle_shortcut(&mut self, event_loop: &ActiveEventLoop, shortcut: Shortcut) {
         match shortcut {
             Shortcut::Copy => {
-                if let Some(text) = self.terminal.selection_text()
+                if let Some(text) = self.terminal.copy_selection_text()
                     && let Some(view) = &self.view
                 {
                     view.copy(text, false);

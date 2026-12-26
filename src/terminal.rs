@@ -276,6 +276,7 @@ pub struct Terminal {
     single_shift: Option<usize>,
     selection: Option<Selection>,
     selection_dragging: bool,
+    released_selection: Option<String>,
     url_mode: Option<url::UrlMode>,
     url_mode_revision: u64,
 }
@@ -321,6 +322,7 @@ impl Terminal {
             single_shift: None,
             selection: None,
             selection_dragging: false,
+            released_selection: None,
             url_mode: None,
             url_mode_revision: 0,
         }
@@ -557,6 +559,7 @@ impl Terminal {
     }
 
     pub fn start_selection(&mut self, x: usize, y: usize) {
+        self.released_selection = None;
         let point = self.selection_point(x, y);
         self.selection = Some(Selection {
             anchor: point,
@@ -566,6 +569,7 @@ impl Terminal {
     }
 
     pub(crate) fn start_word_selection(&mut self, x: usize, y: usize) {
+        self.released_selection = None;
         let point = self.selection_point(x, y);
         let Some(range) = selection::word_unit(&self.screen().grid, point) else {
             self.clear_selection();
@@ -582,6 +586,7 @@ impl Terminal {
     }
 
     pub fn update_selection(&mut self, x: usize, y: usize) {
+        self.released_selection = None;
         let point = self.selection_point(x, y);
         let Some(selection) = self.selection else {
             self.selection = Some(Selection {
@@ -620,6 +625,7 @@ impl Terminal {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.selection_dragging = false;
+        self.released_selection = None;
         self.clear_url_mode();
     }
 
@@ -694,6 +700,17 @@ impl Terminal {
             y: top.saturating_add(y),
         };
         selection.contains(point)
+    }
+
+    /// A TUI repaint can invalidate the highlight between mouse release and Copy.
+    pub(crate) fn remember_selection(&mut self, text: &str) {
+        self.released_selection = Some(text.to_owned());
+    }
+
+    pub(crate) fn copy_selection_text(&self) -> Option<String> {
+        self.released_selection
+            .clone()
+            .or_else(|| self.selection_text())
     }
 
     pub fn selection_text(&self) -> Option<String> {
@@ -824,7 +841,7 @@ impl Terminal {
     #[cold]
     fn selection_after_scroll(&mut self, old_history: usize, old_view: usize, history_delta: i32) {
         if !self.selection_dragging {
-            self.clear_selection();
+            self.selection = None;
             return;
         }
         let new_history = self.screen().grid.history_len();
@@ -2939,6 +2956,20 @@ mod tests {
         assert_eq!(alt.selection_bounds(), None);
         alt.feed(b"\x1b[?1049h");
         assert_eq!(alt.selection_bounds(), None);
+    }
+
+    #[test]
+    fn released_selection_survives_output_scroll_but_not_screen_switch() {
+        let mut term = terminal(5, 2);
+        term.feed(b"\x1b[?1049hhello\r\nworld");
+        term.start_selection(0, 0);
+        term.update_selection(4, 0);
+        term.remember_selection(&term.selection_text().unwrap());
+        term.feed(b"\r\n");
+        assert_eq!(term.selection_bounds(), None);
+        assert_eq!(term.copy_selection_text().as_deref(), Some("hello"));
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.copy_selection_text(), None);
     }
 
     #[test]

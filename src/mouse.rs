@@ -269,7 +269,7 @@ impl Mouse {
         let mask = 1 << LEFT;
         let was_down = self.buttons & mask != 0;
         self.buttons |= mask;
-        term.set_selection_dragging(false);
+        term.clear_selection();
         if let Some(action) = self.tui_press(LEFT, mods, term, cell) {
             return action;
         }
@@ -294,7 +294,6 @@ impl Mouse {
                 position: self.position,
                 cell,
             });
-            term.clear_selection();
             false
         };
         self.drag = Some(Drag {
@@ -338,10 +337,10 @@ impl Mouse {
                 }
                 if index == LEFT && self.drag.take().is_some_and(|drag| drag.active) {
                     self.last_click = None;
-                    return term
-                        .selection_text()
-                        .filter(|text| !text.is_empty())
-                        .map_or(Action::None, Action::CopyPrimary);
+                    if let Some(text) = term.selection_text().filter(|text| !text.is_empty()) {
+                        term.remember_selection(&text);
+                        return Action::CopyPrimary(text);
+                    }
                 }
                 Action::None
             }
@@ -1337,6 +1336,34 @@ mod tests {
     }
 
     #[test]
+    fn shift_drag_copies_release_text_after_tui_redraw_until_next_press() {
+        let mut h = Harness::new(12, 2);
+        h.feed(b"\x1b[?1049h\x1b[?1002h\x1b[?1006hbefore");
+        let n = ModifiersState::empty();
+        let s = ModifiersState::SHIFT;
+        h.move_to(0, 0, s);
+        assert_eq!(h.press(MouseButton::Left, s), Action::Redraw);
+        assert_eq!(h.move_to(5, 0, n), Action::Redraw);
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("before"));
+        h.feed(b"\x1b[Hchosen");
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::CopyPrimary("chosen".into())
+        );
+
+        h.feed(b"\x1b[2J\x1b[Hlatest");
+        assert_eq!(h.term.selection_text(), None);
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("chosen"));
+        h.feed(b"\x1b[Hsecond");
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("chosen"));
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;6;1M".to_vec())
+        );
+        assert_eq!(h.term.copy_selection_text(), None);
+    }
+
+    #[test]
     fn double_click_held_survives_refresh_scroll_and_copies() {
         let mut h = Harness::new(12, 2);
         h.feed(b"alpha beta\r\ngamma delta");
@@ -1356,6 +1383,9 @@ mod tests {
         );
         h.feed(b"\x1b[1;1HZ");
         assert_eq!(h.term.selection_text(), None);
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("omega"));
+        h.term.clear_selection();
+        assert_eq!(h.term.copy_selection_text(), None);
     }
 
     #[test]
