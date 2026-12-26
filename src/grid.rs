@@ -1979,6 +1979,23 @@ impl Grid {
         ((cx.min(cols - 1), new_cy), shift)
     }
 
+    /// A wide glyph may leave one implicit cell at a soft wrap. An explicit
+    /// space still occupies a column and must survive both copying and reflow.
+    pub(crate) fn wrapped_width(&self, y: usize, row: &Row) -> usize {
+        if !row.wrapped || !row.cells.last().is_some_and(is_blank) {
+            return self.cols;
+        }
+        let next = y + 1;
+        let wide = if let Some(saved) = self.history.get(next) {
+            saved.first_width() == 2
+        } else {
+            self.visible
+                .get(next - self.history.len())
+                .is_some_and(|row| row.first_width() == 2)
+        };
+        self.cols - usize::from(wide)
+    }
+
     fn resize_reflow(&mut self, cols: usize, rows: usize, cx: usize, cy: usize) -> (usize, usize) {
         let old_cols = self.cols;
         let old_rows = self.rows;
@@ -2004,16 +2021,11 @@ impl Grid {
             } else {
                 self.visible_row(i - history_len)
             };
-            let mut width = used(src);
-            if src.wrapped && i + 1 < end {
-                let next_first = if i + 1 < history_len {
-                    self.history[i + 1].first_width()
-                } else {
-                    self.visible[i + 1 - history_len].first_width()
-                };
-                let pad = width < old_cols && next_first == 2;
-                width = old_cols - usize::from(pad);
-            }
+            let mut width = if src.wrapped && i + 1 < end {
+                self.wrapped_width(i, src)
+            } else {
+                used(src)
+            };
             if i == cursor_abs {
                 width = width.max(cx + 1);
             }

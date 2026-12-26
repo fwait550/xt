@@ -693,7 +693,6 @@ impl Terminal {
         let selection = self.selection?;
         let (first, last) = selection.ordered();
         let grid = &self.screen().grid;
-        let cols = grid.cols;
         let rows = grid.rows;
         let total = grid.history_len().saturating_add(rows);
         if total == 0 || first.y >= total {
@@ -709,7 +708,7 @@ impl Terminal {
             let mut end = if y == last.y {
                 last.x.saturating_add(1)
             } else {
-                cols
+                grid.wrapped_width(y, row)
             }
             .min(len);
             if start >= end {
@@ -2518,6 +2517,22 @@ mod tests {
         term.feed(b"\x1bc");
         assert_eq!(term.title, None);
         assert_eq!(term.colors, [None; 259]);
+    }
+
+    #[test]
+    fn selection_omits_only_implicit_wide_wrap_padding() {
+        for text in ["abc界d", "abc 界d", "ab  界d", "ab 界d"] {
+            let mut term = terminal(4, 3);
+            term.feed(text.as_bytes());
+            term.start_selection(0, 0);
+            term.update_selection(3, 1);
+            assert_eq!(term.selection_text().as_deref(), Some(text));
+            term.feed(b"\r\nX\r\nY");
+            term.scroll(1);
+            term.start_selection(3, 1);
+            term.update_selection(0, 0);
+            assert_eq!(term.selection_text().as_deref(), Some(text));
+        }
     }
 
     #[test]
