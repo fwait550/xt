@@ -131,9 +131,13 @@ impl Screen {
                 });
                 (x, y, shift)
             };
-            self.cursor.x = x;
+            // Pending wrap anchors the cursor after the mapped glyph.
+            (self.cursor.x, self.cursor.wrap) = if self.cursor.wrap {
+                self.grid.after_resize_glyph(x, y)
+            } else {
+                (x, false)
+            };
             self.cursor.y = y;
-            self.cursor.wrap = false;
             self.top = 0;
             self.bottom = rows;
             shift
@@ -3265,6 +3269,26 @@ mod tests {
         soft.update_selection(0, 1);
         let expected = "a".repeat(21);
         assert_eq!(soft.selection_text().as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn resize_pending_wrap_preserves_last_glyph() {
+        for (input, cols, rows, expected) in [
+            ("abcd", 4, 4, ["abcd", "e", ""]),
+            ("abcd", 6, 3, ["abcde", "", ""]),
+            ("abcd", 3, 3, ["abc", "de", ""]),
+            ("abcd", 2, 3, ["ab", "cd", "e"]),
+            ("ab界", 6, 3, ["ab界e", "", ""]),
+            ("ab界", 3, 3, ["ab", "界e", ""]),
+        ] {
+            let mut term = terminal(4, 3);
+            term.feed(input.as_bytes());
+            term.resize(window(cols, rows));
+            term.feed(b"e");
+            for (y, text) in expected.into_iter().enumerate() {
+                assert_eq!(line(&term, y), text, "{input} at {cols}x{rows}, row {y}");
+            }
+        }
     }
 
     #[test]

@@ -1793,6 +1793,13 @@ impl Grid {
         }
     }
 
+    /// Advance past the mapped last cell, including a wide glyph restored
+    /// from a one-column grid. A spacer already marks the glyph's last cell.
+    pub(crate) fn after_resize_glyph(&self, x: usize, y: usize) -> (usize, bool) {
+        let next = x + usize::from(self.live(y).cells[x].width.max(1));
+        (next.min(self.cols - 1), next >= self.cols)
+    }
+
     /// Resize the grid, returning the clamped cursor position `(x, y)`.
     ///
     /// On the main screen a width change reflows logical lines according to
