@@ -79,7 +79,7 @@ impl Snapshot {
 }
 
 struct Grant {
-    password: [u8; 24],
+    password: [u8; 32],
     expires: Instant,
     primary: bool,
 }
@@ -88,9 +88,12 @@ impl Grant {
     fn issue(primary: bool) -> Option<Self> {
         let mut random = [0u8; 18];
         getrandom::fill(&mut random).ok()?;
-        let encoded = STANDARD.encode(random);
-        let mut password = [0u8; 24];
-        password.copy_from_slice(encoded.as_bytes());
+        // Yazi expects UTF-8 after decoding the OSC 5522 pw field. Use a
+        // printable token, then encode it for the wire.
+        let mut token = [0u8; 24];
+        STANDARD.encode_slice(random, &mut token).ok()?;
+        let mut password = [0u8; 32];
+        STANDARD.encode_slice(token, &mut password).ok()?;
         Some(Self {
             password,
             expires: Instant::now() + GRANT_TTL,
@@ -818,8 +821,6 @@ mod tests {
     fn begin_issues_a_password_bound_to_the_selection() {
         let (paste, response) = begin_fake(false, &[(0, b"hello"), (1, &[1, 2, 3])]);
         let password = grant_password(&paste);
-        assert_eq!(password.len(), 24);
-        assert_eq!(STANDARD.decode(&password).unwrap().len(), 18);
 
         let mut expected = Vec::new();
         expected.extend_from_slice(PREFIX);
@@ -844,6 +845,30 @@ mod tests {
         expected.extend_from_slice(&data("", ".", b"text/plain"));
         expected.extend_from_slice(&result("", "DONE"));
         assert_eq!(response, expected);
+    }
+
+    #[test]
+    fn yazi_round_trips_the_paste_event_password_as_utf8() {
+        let (mut paste, response) = begin_fake(false, &[(0, b"hello")]);
+        let encoded = packets(&response)[0]
+            .split(|&byte| byte == b':')
+            .find_map(|field| field.strip_prefix(b"pw="))
+            .unwrap();
+        let password = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        assert!(password.bytes().all(|byte| byte.is_ascii_graphic()));
+        assert_eq!(STANDARD.decode(&password).unwrap().len(), 18);
+
+        let read = |pw: &str| format!("type=read:pw={pw}:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==");
+        assert_eq!(
+            feed(&mut paste, read(&password).as_bytes()),
+            result("", "EPERM")
+        );
+        let valid = read(&STANDARD.encode(password));
+        assert_eq!(feed(&mut paste, valid.as_bytes()), result("", "OK"));
+        let mut expected = data("", "text/plain", b"hello");
+        expected.extend_from_slice(&result("", "DONE"));
+        assert_eq!(pump_all(&mut paste).1, expected);
+        assert_eq!(feed(&mut paste, valid.as_bytes()), result("", "EPERM"));
     }
 
     #[test]
