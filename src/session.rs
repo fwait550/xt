@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cli::Options;
 use crate::input::{BRACKETED_PASTE_MARKER_BYTES, MAX_DEFERRED_INPUT_BYTES, MAX_PASTE_BYTES};
@@ -58,6 +58,7 @@ enum ReaderState {
 struct State {
     reader: ReaderState,
     exit_code: Option<u8>,
+    drain_until: Option<Instant>,
     exit_emitted: bool,
 }
 
@@ -72,6 +73,7 @@ impl Shared {
             state: Mutex::new(State {
                 reader: ReaderState::Busy,
                 exit_code: None,
+                drain_until: None,
                 exit_emitted: false,
             }),
             changed: Condvar::new(),
@@ -318,7 +320,9 @@ fn reader_loop(
     loop {
         {
             let mut state = shared.lock();
-            if state.exit_emitted {
+            // Finish an in-flight callback, but do not let a background writer
+            // start another read after the child exit deadline.
+            if state.exit_emitted || state.drain_until.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
             state.reader = ReaderState::Reading;
@@ -396,9 +400,11 @@ fn waiter_loop(
         }
     };
 
+    let deadline = Instant::now() + EXIT_DRAIN_GRACE;
     {
         let mut state = shared.lock();
         state.exit_code = Some(code);
+        state.drain_until = Some(deadline);
         shared.changed.notify_all();
     }
     if closing.load(Ordering::Acquire) {
@@ -414,7 +420,10 @@ fn waiter_loop(
             ReaderState::Done => break,
             ReaderState::Busy => state = shared.wait(state),
             ReaderState::Reading => {
-                let (next, timed_out) = shared.wait_timeout(state, EXIT_DRAIN_GRACE);
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, timed_out) = shared.wait_timeout(state, remaining);
                 state = next;
                 if state.reader != ReaderState::Reading {
                     continue;
@@ -828,6 +837,20 @@ mod tests {
             "drop delayed: {:?}",
             dropped.elapsed()
         );
+    }
+
+    #[test]
+    fn background_output_cannot_extend_exit_drain() {
+        let options = shell_options(
+            "printf tail; (trap '' HUP; i=0; while [ $i -lt 150 ]; do printf x; sleep 0.01; i=$((i+1)); done) & sleep 0.1; exit 23",
+        );
+        let (emit, receiver) = event_channel();
+        let session = Session::spawn(&options, WindowSize::default(), emit).unwrap();
+        let started = Instant::now();
+        let (output, code) = wait_for_exit(&receiver, &session, |_, _| {});
+        assert_eq!(code, 23);
+        assert!(contains(&output, b"tail"));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(unix)]
