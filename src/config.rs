@@ -699,6 +699,9 @@ fn parse_shortcut(value: &str) -> Result<(Mods, KeySpec), String> {
             _ => return Err(format!("invalid shortcut: {value}")),
         }
     }
+    if mods == Mods::default() {
+        return Err(format!("invalid shortcut: {value} (expected a modifier)"));
+    }
     let key = parse_key(key_name).ok_or_else(|| format!("invalid shortcut: {value}"))?;
     Ok((mods, key))
 }
@@ -1141,6 +1144,9 @@ mod tests {
             ("[key-bindings]\ncopy=Ctrl+NoSuchKeysym", "invalid shortcut"),
             ("[key-bindings]\ncopy=Ctrl+Ctrl+C", "invalid shortcut"),
             ("[key-bindings]\ncopy=Ctrl+", "invalid shortcut"),
+            ("[key-bindings]\nurl-mode=o", "invalid shortcut"),
+            ("[key-bindings]\ncopy=F8", "invalid shortcut"),
+            ("[key-bindings]\npaste=space", "invalid shortcut"),
             ("[main]\ntheme=bad", "unknown theme"),
             ("[main]\ndark-theme=auto", "unknown dark-theme"),
             ("[main]\nlight-theme=dark", "unknown light-theme"),
