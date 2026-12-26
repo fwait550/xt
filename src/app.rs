@@ -100,8 +100,8 @@ struct PendingPaste {
     fallback_physical: Option<PhysicalKey>,
 }
 
-struct QueuedTextPaste {
-    primary: bool,
+struct QueuedPaste {
+    kind: PasteRequestKind,
     term_mode: TermMode,
     deadline: Instant,
 }
@@ -112,14 +112,14 @@ enum DeferredInput {
         physical: PhysicalKey,
         bytes: Vec<u8>,
     },
-    TextPaste(QueuedTextPaste),
+    Paste(QueuedPaste),
 }
 
 impl DeferredInput {
     fn bytes_len(&self) -> usize {
         match self {
             Self::Bytes(bytes) | Self::PngRelease { bytes, .. } => bytes.len(),
-            Self::TextPaste(_) => 0,
+            Self::Paste(_) => 0,
         }
     }
 }
@@ -136,13 +136,26 @@ impl DeferredInputQueue {
             && self.bytes.saturating_add(size) <= MAX_DEFERRED_INPUT_BYTES
     }
 
+    fn resolve_png_releases(&mut self, fallback: bool, forwarded: &mut ForwardedKeys) {
+        self.entries.retain_mut(|entry| {
+            if let DeferredInput::PngRelease { physical, bytes } = entry {
+                if !fallback || !forwarded.release(*physical) {
+                    self.bytes -= bytes.len();
+                    return false;
+                }
+                *entry = DeferredInput::Bytes(std::mem::take(bytes));
+            }
+            true
+        });
+    }
+
     fn pop_front(&mut self) -> Option<DeferredInput> {
         let entry = self.entries.pop_front()?;
         self.bytes = self.bytes.saturating_sub(entry.bytes_len());
         Some(entry)
     }
 
-    fn drain_text_prefix(&mut self) -> (Vec<u8>, Option<QueuedTextPaste>) {
+    fn drain_prefix(&mut self) -> (Vec<u8>, Option<QueuedPaste>) {
         let mut bytes = Vec::new();
         while let Some(entry) = self.pop_front() {
             match entry {
@@ -150,7 +163,7 @@ impl DeferredInputQueue {
                 DeferredInput::PngRelease { bytes: data, .. } => {
                     bytes.extend_from_slice(&data);
                 }
-                DeferredInput::TextPaste(next) => return (bytes, Some(next)),
+                DeferredInput::Paste(next) => return (bytes, Some(next)),
             }
         }
         (bytes, None)
@@ -185,7 +198,7 @@ fn take_pending_input_state(
                     out.extend_from_slice(&bytes);
                 }
             }
-            DeferredInput::TextPaste(_) => {}
+            DeferredInput::Paste(_) => {}
         }
     }
     out
@@ -449,11 +462,15 @@ impl App {
         self.request_redraw();
     }
 
+    fn paste_in_progress(&self) -> bool {
+        self.paste_pending.is_some() || self.paste.transferring()
+    }
+
     fn dispatch_typed(&mut self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
-        if self.paste_pending.is_some() {
+        if self.paste_in_progress() {
             self.note_typed_input();
             self.queue_deferred(DeferredInput::Bytes(bytes));
         } else {
@@ -465,7 +482,7 @@ impl App {
         if bytes.is_empty() {
             return;
         }
-        if self.paste_pending.is_some() {
+        if self.paste_in_progress() {
             self.queue_deferred(DeferredInput::Bytes(bytes));
         } else {
             self.send(bytes);
@@ -483,8 +500,8 @@ impl App {
     fn queue_deferred(&mut self, entry: DeferredInput) {
         let size = entry.bytes_len();
         if !self.paste_deferred.has_room(size) {
-            let mut bytes = self.take_pending_input(true);
-            self.cancel_worker_request();
+            self.cancel_pending_paste(true, true);
+            let mut bytes = Vec::new();
             match entry {
                 DeferredInput::Bytes(data) => bytes.extend_from_slice(&data),
                 DeferredInput::PngRelease {
@@ -495,7 +512,7 @@ impl App {
                         bytes.extend_from_slice(&data);
                     }
                 }
-                DeferredInput::TextPaste(_) => {}
+                DeferredInput::Paste(_) => {}
             }
             self.flush_deferred(bytes);
             return;
@@ -571,25 +588,26 @@ impl App {
         true
     }
 
-    fn continue_text_pastes(&mut self, mut next: Option<QueuedTextPaste>) {
-        while let Some(marker) = next {
-            if Instant::now() < marker.deadline
-                && self.begin_paste_request(
-                    PasteRequestKind::Text {
-                        primary: marker.primary,
-                    },
-                    marker.deadline,
+    // Keep input behind the announcement until the client has read the data
+    // and the final OSC 5522 DONE has been enqueued on the PTY.
+    fn resume_input(&mut self) {
+        while !self.paste_in_progress() && !self.paste_deferred.entries.is_empty() {
+            let (prefix, next) = self.paste_deferred.drain_prefix();
+            self.flush_deferred(prefix);
+            let Some(marker) = next else { break };
+            let now = Instant::now();
+            if now < marker.deadline
+                && result_state_allows(marker.kind, self.focused, self.terminal.paste_events)
+            {
+                self.begin_paste_request(
+                    marker.kind,
+                    marker.deadline.min(now + CAPTURE_TIMEOUT),
                     marker.deadline,
                     marker.term_mode,
                     Vec::new(),
                     None,
-                )
-            {
-                return;
+                );
             }
-            let (prefix, more) = self.paste_deferred.drain_text_prefix();
-            self.flush_deferred(prefix);
-            next = more;
         }
     }
 
@@ -600,11 +618,6 @@ impl App {
         fallback_physical: Option<PhysicalKey>,
         now: Instant,
     ) -> bool {
-        if self.paste_pending.is_some() {
-            let bytes = self.take_pending_input(false);
-            self.cancel_worker_request();
-            self.flush_deferred(bytes);
-        }
         let (worker_deadline, deadline) = match kind {
             PasteRequestKind::Events { .. } => (now + CAPTURE_TIMEOUT, now + CAPTURE_UI_TIMEOUT),
             PasteRequestKind::Text { .. } => {
@@ -612,6 +625,17 @@ impl App {
                 (deadline, deadline)
             }
         };
+        if self.paste_in_progress() {
+            if !self.paste_deferred.has_room(0) || fallback_physical.is_some() {
+                return false;
+            }
+            self.queue_deferred(DeferredInput::Paste(QueuedPaste {
+                kind,
+                term_mode: self.terminal.mode,
+                deadline,
+            }));
+            return true;
+        }
         self.begin_paste_request(
             kind,
             worker_deadline,
@@ -664,7 +688,7 @@ impl App {
         }
         let now = Instant::now();
         if self.terminal.paste_events {
-            if !self.focused || self.paste.busy() {
+            if !self.focused {
                 return;
             }
             let kind = PasteRequestKind::Events {
@@ -677,22 +701,8 @@ impl App {
         if self.view.is_none() {
             return;
         }
-        let text_pending = self
-            .paste_pending
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.kind, PasteRequestKind::Text { .. }));
-        if !text_pending {
-            let kind = PasteRequestKind::Text { primary };
-            let _ = self.start_paste_request(kind, Vec::new(), None, now);
-        } else if self.paste_deferred.has_room(0) {
-            self.paste_deferred
-                .entries
-                .push_back(DeferredInput::TextPaste(QueuedTextPaste {
-                    primary,
-                    term_mode: self.terminal.mode,
-                    deadline: now + PLAIN_PASTE_TIMEOUT,
-                }));
-        }
+        let kind = PasteRequestKind::Text { primary };
+        let _ = self.start_paste_request(kind, Vec::new(), None, now);
     }
 
     fn paste_png_key(&mut self, event: &KeyEvent) -> bool {
@@ -702,7 +712,7 @@ impl App {
         if !self.terminal.paste_events || !self.focused {
             return false;
         }
-        if self.paste.busy() {
+        if self.paste_in_progress() {
             return false;
         }
         let fallback_press = if self.preedit.is_empty() {
@@ -769,14 +779,24 @@ impl App {
                 PasteRequestKind::Events { png_only, .. },
                 WorkerResult::Capture { id: _, snapshot },
             ) => {
-                let emit_png = snapshot.is_none() && png_only;
-                let bytes = self.take_pending_input(emit_png);
+                let pending = self.paste_pending.take().expect("pending paste event");
+                if png_only {
+                    let fallback = snapshot.is_none();
+                    if fallback && !pending.fallback_press.is_empty() {
+                        self.type_bytes(pending.fallback_press);
+                        if let Some(key) = pending.fallback_physical {
+                            self.forwarded.press(key);
+                        }
+                    }
+                    self.paste_deferred
+                        .resolve_png_releases(fallback, &mut self.forwarded);
+                }
                 if let Some(snapshot) = snapshot
                     && let Some(response) = self.paste.install(snapshot)
                 {
                     self.send(response);
                 }
-                self.flush_deferred(bytes);
+                self.resume_input();
             }
             (PasteRequestKind::Text { .. }, WorkerResult::Text { id: _, result }) => {
                 let pending = self.paste_pending.take().expect("pending text paste");
@@ -792,12 +812,10 @@ impl App {
                     },
                     Err(_) => Vec::new(),
                 };
-                let (prefix, next) = self.paste_deferred.drain_text_prefix();
                 if !pasted.is_empty() {
                     self.type_bytes(pasted);
                 }
-                self.flush_deferred(prefix);
-                self.continue_text_pastes(next);
+                self.resume_input();
             }
             (PasteRequestKind::Text { .. }, WorkerResult::Capture { id: _, snapshot: _ })
             | (PasteRequestKind::Events { .. }, WorkerResult::Text { id: _, result: _ }) => {
@@ -1272,6 +1290,7 @@ impl ApplicationHandler for App {
                 self.paste.revoke();
             }
         }
+        self.resume_input();
         let sync_expired = self.terminal.expire_sync(now);
         let view_frame = self
             .terminal
@@ -1982,23 +2001,51 @@ mod tests {
     }
 
     #[test]
+    fn repeated_paste_events_stay_between_the_surrounding_keys() {
+        let mut queue = DeferredInputQueue::default();
+        for primary in [false, true] {
+            queue.entries.push_back(DeferredInput::Bytes(vec![b'a']));
+            queue.entries.push_back(DeferredInput::Paste(QueuedPaste {
+                kind: PasteRequestKind::Events {
+                    primary,
+                    png_only: false,
+                },
+                term_mode: TermMode::empty(),
+                deadline: Instant::now() + CAPTURE_UI_TIMEOUT,
+            }));
+        }
+        queue.entries.push_back(DeferredInput::Bytes(vec![b'b']));
+        queue.bytes = 3;
+        for expected in [false, true] {
+            let (bytes, marker) = queue.drain_prefix();
+            assert_eq!(bytes, b"a");
+            assert!(
+                matches!(marker.unwrap().kind, PasteRequestKind::Events { primary, png_only: false } if primary == expected)
+            );
+        }
+        assert_eq!(queue.drain_prefix().0, b"b");
+        assert_eq!(queue.bytes, 0);
+    }
+
+    #[test]
     fn deferred_text_paste_markers_and_limits_preserve_order() {
         let now = Instant::now();
         let mut queue = DeferredInputQueue::default();
         queue.entries.push_back(DeferredInput::Bytes(b"x".to_vec()));
-        queue
-            .entries
-            .push_back(DeferredInput::TextPaste(QueuedTextPaste {
-                primary: true,
-                term_mode: TermMode::BRACKETED_PASTE,
-                deadline: now + Duration::from_secs(2),
-            }));
+        queue.entries.push_back(DeferredInput::Paste(QueuedPaste {
+            kind: PasteRequestKind::Text { primary: true },
+            term_mode: TermMode::BRACKETED_PASTE,
+            deadline: now + Duration::from_secs(2),
+        }));
         queue.entries.push_back(DeferredInput::Bytes(b"y".to_vec()));
         queue.bytes = 2;
-        let (bytes, marker) = queue.drain_text_prefix();
+        let (bytes, marker) = queue.drain_prefix();
         let marker = marker.unwrap();
         assert_eq!(bytes, b"x");
-        assert!(marker.primary);
+        assert!(matches!(
+            marker.kind,
+            PasteRequestKind::Text { primary: true }
+        ));
         assert_eq!(marker.term_mode, TermMode::BRACKETED_PASTE);
         assert_eq!(queue.entries.len(), 1);
         assert_eq!(queue.bytes, 1);

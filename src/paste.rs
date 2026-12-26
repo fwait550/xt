@@ -39,10 +39,11 @@ const DATA_CHUNK: usize = 4095;
 const BATCH_TARGET: usize = 32 * 1024;
 const GRANT_TTL: Duration = Duration::from_secs(5);
 /// Monotonic capture/read deadline for OSC 5522 snapshot acquisition.
-pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 /// UI deadline for accepting the worker result; slightly after the read
 /// deadline so a partially captured (e.g. text-only) snapshot can still win.
-pub(crate) const CAPTURE_UI_TIMEOUT: Duration = Duration::from_millis(750);
+pub(crate) const CAPTURE_UI_TIMEOUT: Duration =
+    CAPTURE_TIMEOUT.saturating_add(Duration::from_millis(250));
 /// Monotonic deadline for the plain-text clipboard fallback request.
 pub(crate) const PLAIN_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -299,6 +300,10 @@ pub struct Paste {
 }
 
 impl Paste {
+    pub(crate) fn transferring(&self) -> bool {
+        (self.grant.is_some() && self.cached_mask != 0) || self.busy()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.reply.is_some()
     }
@@ -869,6 +874,25 @@ mod tests {
         expected.extend_from_slice(&result("", "DONE"));
         assert_eq!(pump_all(&mut paste).1, expected);
         assert_eq!(feed(&mut paste, valid.as_bytes()), result("", "EPERM"));
+    }
+
+    #[test]
+    fn paste_blocks_following_input_only_until_done_expiry_or_revocation() {
+        let (mut paste, _) = begin_fake(false, &[(0, b"text")]);
+        assert!(paste.transferring());
+        let read = request(&paste, false, "", "text/plain");
+        assert_eq!(feed(&mut paste, &read), result("", "OK"));
+        assert!(paste.transferring());
+        pump_all(&mut paste);
+        assert!(!paste.transferring());
+        let (mut expired, _) = begin_fake(true, &[(0, b"text")]);
+        expired.expire(expired.expires_at().unwrap());
+        assert!(!expired.transferring());
+        let (mut revoked, _) = begin_fake(false, &[(0, b"text")]);
+        revoked.revoke();
+        assert!(!revoked.transferring());
+        let (empty, _) = begin_fake(false, &[]);
+        assert!(!empty.transferring());
     }
 
     #[test]
