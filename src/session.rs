@@ -478,7 +478,14 @@ fn working_directory(directory: Option<&Path>) -> Result<PathBuf, Box<dyn std::e
 fn configure_command(options: &Options, directory: &Path) -> CommandBuilder {
     let mut command = match options.command.split_first() {
         Some((program, args)) => {
-            let mut command = CommandBuilder::new(program);
+            // portable-pty searches PATH for names like bin/tool unless the
+            // path is absolute or explicitly begins with ./ or ../.
+            let path = Path::new(program);
+            let mut command = if path.is_relative() && program.contains('/') {
+                CommandBuilder::new(directory.join(path))
+            } else {
+                CommandBuilder::new(program)
+            };
             command.args(args);
             command
         }
@@ -1024,6 +1031,24 @@ mod tests {
         for key in TERMINAL_ENV_TO_CLEAR {
             assert!(command.get_env(key).is_none(), "{key} was not cleared");
         }
+    }
+
+    #[test]
+    fn relative_program_paths_resolve_in_the_child_directory() {
+        let directory = unique_temp_dir("program");
+        fs::create_dir(directory.join("bin")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", directory.join("bin/example")).unwrap();
+        for program in ["bin/example", "./bin/example", "bin/../bin/example"] {
+            let mut options = shell_options("printf resolved");
+            options.directory = Some(directory.clone());
+            options.command[0] = program.to_owned();
+            let (emit, receiver) = event_channel();
+            let session = Session::spawn(&options, WindowSize::default(), emit).unwrap();
+            let (output, code) = wait_for_exit(&receiver, &session, |_, _| {});
+            assert_eq!(code, 0);
+            assert_eq!(output, b"resolved");
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
