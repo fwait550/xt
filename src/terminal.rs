@@ -20,7 +20,12 @@ const ALTERNATE_HISTORY: usize = 0;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 const PLACEHOLDER: char = '\u{10eeee}';
 
-type PasteHandler<'a> = dyn FnMut(Option<&[u8]>, bool, &mut Vec<u8>) + 'a;
+pub(crate) enum ClipboardEvent<'a> {
+    Copy(&'a [u8]),
+    Paste(Option<&'a [u8]>, bool),
+}
+
+type ClipboardHandler<'a> = dyn FnMut(ClipboardEvent<'_>, &mut Vec<u8>) + 'a;
 
 /// VT100 special graphics, indexed by the original ASCII character `_`..`~`.
 const DEC_GRAPHICS: [char; 32] = [
@@ -441,26 +446,21 @@ impl Terminal {
 
     #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut ignore = |_: Option<&[u8]>, _: bool, _: &mut Vec<u8>| {};
-        self.feed_internal(bytes, &mut ignore);
+        self.feed_with_clipboard(bytes, |_, _| {});
     }
 
-    pub fn feed_with_paste(
+    pub fn feed_with_clipboard(
         &mut self,
         bytes: &[u8],
-        mut handler: impl FnMut(Option<&[u8]>, bool, &mut Vec<u8>),
+        mut handler: impl FnMut(ClipboardEvent<'_>, &mut Vec<u8>),
     ) {
-        self.feed_internal(bytes, &mut handler);
-    }
-
-    fn feed_internal(&mut self, bytes: &[u8], handler: &mut PasteHandler<'_>) {
         // Move the parser out so the event closure can borrow `self` mutably.
         let mut parser = std::mem::take(&mut self.parser);
-        parser.advance(bytes, |event| self.handle_event(event, &mut *handler));
+        parser.advance(bytes, |event| self.handle_event(event, &mut handler));
         self.parser = parser;
     }
 
-    fn handle_event(&mut self, event: Event<'_>, handler: &mut PasteHandler<'_>) {
+    fn handle_event(&mut self, event: Event<'_>, handler: &mut ClipboardHandler<'_>) {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
             Event::AsciiLine(bytes) => self.print_ascii_line(bytes),
@@ -1195,9 +1195,9 @@ impl Terminal {
         cursor.x = cursor.x.min(cols - 1);
     }
 
-    fn reset(&mut self, hard: bool, handler: &mut PasteHandler<'_>) {
+    fn reset(&mut self, hard: bool, handler: &mut ClipboardHandler<'_>) {
         self.paste_events = false;
-        handler(None, false, &mut self.replies);
+        handler(ClipboardEvent::Paste(None, false), &mut self.replies);
         let keep_alt = !hard && self.using_alt();
         self.mode = TermMode::default();
         if keep_alt {
@@ -1263,7 +1263,7 @@ impl Terminal {
         self.screen_mut().restore();
     }
 
-    fn escape(&mut self, intermediate: u8, final_byte: u8, handler: &mut PasteHandler<'_>) {
+    fn escape(&mut self, intermediate: u8, final_byte: u8, handler: &mut ClipboardHandler<'_>) {
         if intermediate != 0 {
             if (b'('..=b'+').contains(&intermediate) {
                 let slot = usize::from(intermediate - b'(');
@@ -1320,7 +1320,7 @@ impl Terminal {
         }
     }
 
-    fn csi(&mut self, params: &[u8], final_byte: u8, handler: &mut PasteHandler<'_>) {
+    fn csi(&mut self, params: &[u8], final_byte: u8, handler: &mut ClipboardHandler<'_>) {
         let mut data = params;
         let prefix = match data.first() {
             Some(&byte @ b'<'..=b'?') => {
@@ -1856,7 +1856,7 @@ impl Terminal {
         private: bool,
         mode: usize,
         enabled: bool,
-        handler: &mut PasteHandler<'_>,
+        handler: &mut ClipboardHandler<'_>,
     ) {
         if !private {
             match mode {
@@ -1915,7 +1915,7 @@ impl Terminal {
             5522 => {
                 self.paste_events = enabled;
                 if !enabled {
-                    handler(None, false, &mut self.replies);
+                    handler(ClipboardEvent::Paste(None, false), &mut self.replies);
                 }
             }
             _ => {}
@@ -1956,9 +1956,16 @@ impl Terminal {
         }
     }
 
-    fn osc(&mut self, data: &[u8], handler: &mut PasteHandler<'_>) {
+    fn osc(&mut self, data: &[u8], handler: &mut ClipboardHandler<'_>) {
+        if let Some(payload) = data.strip_prefix(b"52;") {
+            handler(ClipboardEvent::Copy(payload), &mut self.replies);
+            return;
+        }
         if let Some(payload) = osc_5522_payload(data) {
-            handler(Some(payload), self.paste_events, &mut self.replies);
+            handler(
+                ClipboardEvent::Paste(Some(payload), self.paste_events),
+                &mut self.replies,
+            );
             return;
         }
         let indexed = matches!(osc_op(data), Some(4) | Some(104));
@@ -3899,9 +3906,40 @@ mod tests {
     }
 
     #[test]
-    fn paste_events_and_feed_with_paste() {
+    fn osc52_copies_large_split_utf8_text_without_echoing_or_answering_queries() {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+        let text = "远程 Helix 全文\n".repeat(2048);
+        let body = format!(";c;{}\x1b", BASE64_STANDARD.encode(&text));
+        let mut term = terminal(10, 3);
+        let mut copies = Vec::new();
+        for bytes in [
+            b"\x1b]5".as_slice(),
+            b"2",
+            body.as_bytes(),
+            b"\\\x1b]52;c;?\x07\x1b]52;c;eGg=\x07",
+        ] {
+            term.feed_with_clipboard(bytes, |event, _| {
+                let ClipboardEvent::Copy(payload) = event else {
+                    panic!("unexpected paste event")
+                };
+                if let Some(copy) = crate::paste::osc52_copy(payload, true) {
+                    copies.push(copy);
+                }
+            });
+        }
+        assert_eq!(copies, vec![(text, false), ("xh".into(), false)]);
+        assert_eq!(replies(&mut term), "");
+        assert_eq!(term.cursor(), Some((0, 0)));
+    }
+
+    #[test]
+    fn paste_events_and_feed_with_clipboard() {
         fn run(term: &mut Terminal, bytes: &[u8], calls: &mut Vec<(Option<Vec<u8>>, bool)>) {
-            term.feed_with_paste(bytes, |payload, mode, replies| {
+            term.feed_with_clipboard(bytes, |event, replies| {
+                let ClipboardEvent::Paste(payload, mode) = event else {
+                    panic!("unexpected copy")
+                };
                 calls.push((payload.map(|bytes| bytes.to_vec()), mode));
                 replies.extend_from_slice(b"!");
             });

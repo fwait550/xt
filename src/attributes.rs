@@ -74,7 +74,7 @@ pub fn sgr(style: &mut Style, params: &[u8]) {
 }
 
 /// Apply an OSC control string payload without the `ESC ]` prefix or
-/// terminator. Queries append replies, and clipboard sequences are ignored.
+/// terminator. The terminal handles clipboard sequences before this call.
 pub fn osc(
     data: &[u8],
     colors: &mut Colors,
@@ -119,7 +119,6 @@ pub fn osc(
             colors[258] = defaults[258];
             color_overrides[258] = false;
         }
-        // OSC 52 clipboard access and other control strings are ignored.
         _ => {}
     }
 }

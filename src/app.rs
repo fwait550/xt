@@ -27,7 +27,7 @@ use crate::model::{TermMode, WindowSize};
 use crate::mouse::{self, Mouse};
 use crate::paste::{CAPTURE_TIMEOUT, CAPTURE_UI_TIMEOUT, PLAIN_PASTE_TIMEOUT, Paste, WorkerResult};
 use crate::session::{self, Session};
-use crate::terminal::Terminal;
+use crate::terminal::{ClipboardEvent, Terminal};
 use crate::theme::ThemeWatcher;
 use crate::window::View;
 
@@ -850,13 +850,19 @@ impl App {
         let mut paste_packet = false;
         let mut paste_reset = false;
         self.terminal
-            .feed_with_paste(bytes, |payload, enabled, out| {
-                if payload.is_some() {
-                    paste_packet = true;
-                } else {
-                    paste_reset = true;
+            .feed_with_clipboard(bytes, |event, out| match event {
+                ClipboardEvent::Copy(payload) => {
+                    if let Some(view) = &self.view
+                        && let Some((text, primary)) = crate::paste::osc52_copy(payload, focused)
+                    {
+                        view.copy(text, primary);
+                    }
                 }
-                paste.packet(payload, enabled, focused, out);
+                ClipboardEvent::Paste(payload, enabled) => {
+                    paste_packet |= payload.is_some();
+                    paste_reset |= payload.is_none();
+                    paste.packet(payload, enabled, focused, out);
+                }
             });
         self.write_replies();
         self.sync_title();

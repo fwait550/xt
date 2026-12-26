@@ -11,6 +11,9 @@ const SUB: u8 = 0x1a;
 const C1_ST: u8 = 0x9c;
 const CSI_LIMIT: usize = 512;
 const OSC_LIMIT: usize = 8192;
+pub(crate) const OSC52_MAX_BYTES: usize = 8 * 1024 * 1024;
+// "52;c;" plus the padded base64 representation of the text.
+const OSC52_LIMIT: usize = 5 + OSC52_MAX_BYTES.div_ceil(3) * 4;
 const APC_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_LIMIT: usize = 32;
 const BUFFER_RETAIN_LIMIT: usize = 64 * 1024;
@@ -129,7 +132,7 @@ impl Parser {
                                         break;
                                     }
                                 }
-                                self.capture(&bytes[start..end], OSC_LIMIT);
+                                self.capture_osc(&bytes[start..end]);
                                 i = end;
                             } else {
                                 i += 1;
@@ -387,6 +390,18 @@ impl Parser {
         } else {
             self.buffer.clear();
         }
+    }
+
+    fn capture_osc(&mut self, bytes: &[u8]) {
+        // The command prefix can straddle PTY reads, including a large final read.
+        let prefix = 3usize.saturating_sub(self.buffer.len()).min(bytes.len());
+        self.capture(&bytes[..prefix], OSC_LIMIT);
+        let limit = if self.buffer.starts_with(b"52;") {
+            OSC52_LIMIT
+        } else {
+            OSC_LIMIT
+        };
+        self.capture(&bytes[prefix..], limit);
     }
 
     fn capture(&mut self, bytes: &[u8], limit: usize) {
@@ -940,6 +955,21 @@ mod tests {
             feed(&mut parser, b"\x1b]next\x07"),
             vec![OwnedEvent::Osc(b"next".to_vec())]
         );
+    }
+
+    #[test]
+    fn osc52_drops_an_oversized_packet_and_recovers_after_st() {
+        let mut parser = Parser::default();
+        assert!(feed(&mut parser, b"\x1b]52;c;").is_empty());
+        let block = [b'A'; 16384];
+        for _ in 0..=OSC52_LIMIT / block.len() {
+            assert!(feed(&mut parser, &block).is_empty());
+        }
+        assert_eq!(
+            feed(&mut parser, b"\x1b\\\x1b]2;ok\x07"),
+            vec![OwnedEvent::Osc(b"2;ok".to_vec())]
+        );
+        assert!(parser.buffer.capacity() <= OSC_LIMIT);
     }
 
     #[test]

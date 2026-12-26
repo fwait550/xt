@@ -1,4 +1,4 @@
-//! Kitty OSC 5522 read responses and single-use paste events.
+//! OSC 52 text writes, Kitty OSC 5522 read responses and single-use paste events.
 //!
 //! All bytes returned to the PTY other than fixed metadata and filtered IDs
 //! are base64. Clipboard data is copied into an immutable snapshot when the
@@ -10,7 +10,7 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
@@ -46,6 +46,33 @@ pub(crate) const CAPTURE_UI_TIMEOUT: Duration =
     CAPTURE_TIMEOUT.saturating_add(Duration::from_millis(250));
 /// Monotonic deadline for the plain-text clipboard fallback request.
 pub(crate) const PLAIN_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Accept focused text writes only. OSC 52 queries never read the clipboard.
+pub(crate) fn osc52_copy(payload: &[u8], focused: bool) -> Option<(String, bool)> {
+    if !focused {
+        return None;
+    }
+    let separator = payload.iter().position(|&b| b == b';')?;
+    let primary = match &payload[..separator] {
+        b"" | b"c" | b"s" => false,
+        b"p" => true,
+        _ => return None,
+    };
+    let data = &payload[separator + 1..];
+    if data.is_empty() || data == b"?" {
+        return None;
+    }
+    let engine = if data.len().is_multiple_of(4) {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    let bytes = engine.decode(data).ok()?;
+    if bytes.len() > crate::parser::OSC52_MAX_BYTES {
+        return None;
+    }
+    Some((String::from_utf8(bytes).ok()?, primary))
+}
 
 // Keep the exact spelling advertised by the source, in preference order.
 const TEXT_TYPES: [&str; 8] = [
@@ -702,6 +729,30 @@ fn read_limited_if<R: Read + AsFd, F: Fn() -> bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc52_accepts_clipboard_and_primary_writes_while_focused() {
+        for target in ["", "c", "s", "p"] {
+            for engine in [STANDARD, STANDARD_NO_PAD] {
+                let text = "你好\nxt\n";
+                let packet = format!("{target};{}", engine.encode(text));
+                assert_eq!(
+                    osc52_copy(packet.as_bytes(), true),
+                    Some((text.to_owned(), target == "p"))
+                );
+                assert_eq!(osc52_copy(packet.as_bytes(), false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn osc52_ignores_queries_bad_targets_malformed_base64_and_non_utf8() {
+        for packet in [
+            "c;?", "p;?", "c;", "c", "x;YQ==", "c;ab!!", "c;/w==", "c;YQ=",
+        ] {
+            assert_eq!(osc52_copy(packet.as_bytes(), true), None, "{packet}");
+        }
+    }
 
     const NAME: &[u8] = b"UGFzdGUgZXZlbnQ=";
 
