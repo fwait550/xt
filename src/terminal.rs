@@ -72,6 +72,7 @@ struct Screen {
     keyboard: KeyboardStack,
     cursor: Cursor,
     saved: Cursor,
+    saved_origin: bool,
     top: usize,
     bottom: usize,
     cursor_visible: bool,
@@ -85,6 +86,7 @@ impl Screen {
             keyboard: KeyboardStack::default(),
             cursor: Cursor::default(),
             saved: Cursor::default(),
+            saved_origin: false,
             top: 0,
             bottom: rows,
             cursor_visible: true,
@@ -96,7 +98,11 @@ impl Screen {
         let cols = self.grid.cols;
         let rows = self.grid.rows;
         self.cursor.x = self.cursor.x.min(cols.saturating_sub(1));
-        self.cursor.y = self.cursor.y.min(rows.saturating_sub(1));
+        self.cursor.y = if self.saved_origin {
+            self.cursor.y.clamp(self.top, self.bottom - 1)
+        } else {
+            self.cursor.y.min(rows.saturating_sub(1))
+        };
         self.cursor.wrap = self.cursor.wrap && self.cursor.x == cols.saturating_sub(1);
     }
 
@@ -111,6 +117,7 @@ impl Screen {
         self.graphics = Graphics::default();
         self.cursor = Cursor::default();
         self.saved = Cursor::default();
+        self.saved_origin = false;
         self.top = 0;
         self.bottom = rows;
         self.cursor_visible = cursor_visible;
@@ -1223,7 +1230,20 @@ impl Terminal {
             screen.cursor.style = Style::default();
             screen.cursor.wrap = false;
             screen.saved = Cursor::default();
+            screen.saved_origin = false;
         }
+    }
+
+    fn save_cursor(&mut self) {
+        let origin = self.origin;
+        let screen = self.screen_mut();
+        screen.saved = screen.cursor;
+        screen.saved_origin = origin;
+    }
+
+    fn restore_cursor(&mut self) {
+        self.origin = self.screen().saved_origin;
+        self.screen_mut().restore();
     }
 
     fn escape(&mut self, intermediate: u8, final_byte: u8, handler: &mut PasteHandler<'_>) {
@@ -1245,11 +1265,8 @@ impl Terminal {
             return;
         }
         match final_byte {
-            b'7' => {
-                let screen = self.screen_mut();
-                screen.saved = screen.cursor;
-            }
-            b'8' => self.screen_mut().restore(),
+            b'7' => self.save_cursor(),
+            b'8' => self.restore_cursor(),
             b'c' => self.reset(true, handler),
             b'D' | b'E' => {
                 self.hard_line_break();
@@ -1618,12 +1635,11 @@ impl Terminal {
                 return;
             }
             b's' => {
-                let screen = self.screen_mut();
-                screen.saved = screen.cursor;
+                self.save_cursor();
                 return;
             }
             b'u' => {
-                self.screen_mut().restore();
+                self.restore_cursor();
                 return;
             }
             b't' => {
@@ -1861,14 +1877,8 @@ impl Terminal {
             1005 => self.set_flag(TermMode::UTF8_MOUSE, enabled),
             1006 => self.set_flag(TermMode::SGR_MOUSE, enabled),
             1007 => self.set_flag(TermMode::ALTERNATE_SCROLL, enabled),
-            1048 => {
-                let screen = self.screen_mut();
-                if enabled {
-                    screen.saved = screen.cursor;
-                } else {
-                    screen.restore();
-                }
-            }
+            1048 if enabled => self.save_cursor(),
+            1048 => self.restore_cursor(),
             2004 => self.set_flag(TermMode::BRACKETED_PASTE, enabled),
             2026 => {
                 if enabled {
@@ -3795,6 +3805,23 @@ mod tests {
         assert_eq!(replies(&mut term), "\x1b[?2031;2$y");
         assert!(term.apply_theme(dark));
         assert_eq!(replies(&mut term), "");
+    }
+
+    #[test]
+    fn cursor_restores_origin_and_respects_new_margins() {
+        for (save, restore) in [
+            ("\x1b7", "\x1b8"),
+            ("\x1b[s", "\x1b[u"),
+            ("\x1b[?1048h", "\x1b[?1048l"),
+        ] {
+            let mut term = terminal(4, 5);
+            term.feed(format!("\x1b[2;3r{save}\x1b[?6h{restore}\x1b[6n\x1b[H").as_bytes());
+            assert_eq!(replies(&mut term), "\x1b[1;1R");
+            assert_eq!(term.cursor(), Some((0, 0)));
+            term.feed(format!("\x1b[?6h{save}\x1b[?6l\x1b[3;5r{restore}\x1b[6n").as_bytes());
+            assert_eq!(term.cursor(), Some((0, 2)));
+            assert_eq!(replies(&mut term), "\x1b[1;1R");
+        }
     }
 
     #[test]
