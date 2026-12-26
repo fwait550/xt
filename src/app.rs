@@ -1104,9 +1104,14 @@ impl App {
     }
 
     fn encode_key(&self, event: &KeyEvent) -> Vec<u8> {
+        let mods = if event.state == ElementState::Released {
+            self.forwarded.after_release(event.physical_key, self.mods)
+        } else {
+            self.mods
+        };
         input::encode_key(
             event,
-            self.mods,
+            mods,
             self.terminal.mode,
             self.terminal.keyboard_flags(),
             self.terminal.modify_other_keys,
@@ -1458,6 +1463,28 @@ impl ForwardedKeys {
         self.keys.contains(&key)
     }
 
+    // Wayland may deliver ModifiersChanged after the key event. Account for
+    // the opposite physical key before encoding this release for Kitty.
+    fn after_release(&self, key: PhysicalKey, mut mods: ModifiersState) -> ModifiersState {
+        use winit::keyboard::KeyCode::*;
+        let PhysicalKey::Code(code) = key else {
+            return mods;
+        };
+        let (flag, other) = match code {
+            ShiftLeft => (ModifiersState::SHIFT, ShiftRight),
+            ShiftRight => (ModifiersState::SHIFT, ShiftLeft),
+            ControlLeft => (ModifiersState::CONTROL, ControlRight),
+            ControlRight => (ModifiersState::CONTROL, ControlLeft),
+            AltLeft => (ModifiersState::ALT, AltRight),
+            AltRight => (ModifiersState::ALT, AltLeft),
+            SuperLeft => (ModifiersState::SUPER, SuperRight),
+            SuperRight => (ModifiersState::SUPER, SuperLeft),
+            _ => return mods,
+        };
+        mods.set(flag, self.contains(PhysicalKey::Code(other)));
+        mods
+    }
+
     fn release(&mut self, key: PhysicalKey) -> bool {
         self.keys.remove(&key)
     }
@@ -1800,6 +1827,19 @@ mod tests {
         let (status, error) = spawn_failure(&options, raw());
         assert_eq!(status, 1);
         assert_eq!(error.to_string(), "raw PATH=/secret");
+    }
+
+    #[test]
+    fn releasing_only_one_control_keeps_the_other_active() {
+        let mut keys = ForwardedKeys::default();
+        let left = PhysicalKey::Code(KeyCode::ControlLeft);
+        let right = PhysicalKey::Code(KeyCode::ControlRight);
+        keys.press(left);
+        keys.press(right);
+        keys.release(left);
+        assert_eq!(keys.after_release(left, SHIFT), CTRL | SHIFT);
+        keys.release(right);
+        assert_eq!(keys.after_release(right, CTRL | SHIFT), SHIFT);
     }
 
     #[test]

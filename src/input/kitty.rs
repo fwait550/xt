@@ -118,7 +118,7 @@ pub(super) fn encode(event: &Event<'_>, flags: u8) -> Vec<u8> {
         return Vec::new();
     }
 
-    let m = 1 + u32::from(mods | key.modifier);
+    let m = 1 + u32::from(if release { mods } else { mods | key.modifier });
     let report_event = flags & EVENTS != 0 && event.kind != Kind::Press;
     let report_mods = m != 1 || report_event;
     let associated = flags & ASSOCIATED != 0 && text && !release;
@@ -650,6 +650,10 @@ mod tests {
         e.location = KeyLocation::Right;
         e.physical = PhysicalKey::Code(KeyCode::ControlRight);
         check(encode(&e, all), "\x1b[57448;5u");
+        e.kind = Kind::Release;
+        check(encode(&e, all), "\x1b[57448;1:3u");
+        e.mods = SHIFT | CTRL;
+        check(encode(&e, all), "\x1b[57448;6:3u");
 
         check(run(&named(NamedKey::CapsLock), none, all), "\x1b[57358u");
     }
