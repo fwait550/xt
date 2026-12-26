@@ -15,7 +15,7 @@ use pangocairo::pango::{self, prelude::*};
 
 use crate::config::CursorConfig;
 use crate::cursor::{Cursor, Frame};
-use crate::graphics::Layer;
+use crate::graphics::{Layer, VirtualLayout};
 use crate::model::{Cell, Color, Colors, CursorShape, Extra, Style, StyleFlags, WindowSize};
 use crate::palette;
 use crate::terminal::Terminal;
@@ -256,6 +256,7 @@ pub struct Renderer {
     last_reverse: bool,
     last_accent: u32,
     last_graphics: Option<(u64, usize)>,
+    virtual_layout: VirtualLayout,
     had_trail: bool,
 }
 
@@ -360,6 +361,7 @@ impl Renderer {
             last_reverse: false,
             last_accent: 0,
             last_graphics: None,
+            virtual_layout: VirtualLayout::default(),
             had_trail: false,
         })
     }
@@ -447,11 +449,10 @@ impl Renderer {
         } else {
             Some((graphics.revision(), term.view()))
         };
-        if graphics_state != self.last_graphics
-            || (graphics_state.is_some() && graphics.has_placeholder_dependency())
-        {
-            full = true;
-        }
+        let has_virtual = graphics_state.is_some() && graphics.has_placeholder_dependency();
+        let mut layout_changed =
+            graphics_state != self.last_graphics || self.last_term_size != Some(term.size);
+        full |= layout_changed;
         let trail_active = frame.has_trail();
         if trail_active || self.had_trail {
             full = true;
@@ -521,12 +522,36 @@ impl Renderer {
             }
             let row = term.row(y);
             let cols = view.cols.min(row.cells.len());
+            // A placeholder can anchor children on other rows. Changes to
+            // ordinary text, selection and cursor overlays leave the layout valid.
+            if has_virtual && !layout_changed {
+                layout_changed = snapshot.cells.len() != cols
+                    || snapshot
+                        .cells
+                        .iter()
+                        .zip(&row.cells[..cols])
+                        .any(|(old, new)| {
+                            (old.ch == PLACEHOLDER || new.ch == PLACEHOLDER)
+                                && (old.ch != new.ch
+                                    || old.extra != new.extra
+                                    || old.style.fg != new.style.fg
+                                    || old.style.underline_color != new.style.underline_color)
+                        });
+            }
             let (same, old_blink, new_blink) = snapshot.update(term, &row.cells, cols, y);
             snapshot.stamp = stamp;
             any_blink |= new_blink;
             if !full && (!same || (blink_changed && (old_blink || new_blink))) {
                 self.dirty_rows.push(y);
             }
+        }
+        if layout_changed {
+            self.virtual_layout = if has_virtual {
+                graphics.virtual_layout(term)
+            } else {
+                VirtualLayout::default()
+            };
+            full = true;
         }
         if !full {
             if cursor_changed {
@@ -565,7 +590,12 @@ impl Renderer {
         if !full
             && graphics_state.is_some()
             && !self.dirty_rows.is_empty()
-            && graphics.scaled_intersects(term.size, term.view(), &self.dirty_rows)
+            && graphics.scaled_intersects(
+                term.size,
+                term.view(),
+                &self.dirty_rows,
+                &self.virtual_layout,
+            )
         {
             full = true;
         }
@@ -886,16 +916,18 @@ impl Renderer {
     ) -> Result<(), Box<dyn Error>> {
         if !graphics_empty {
             term.graphics()
-                .paint(&self.cr, Layer::BelowBackground, term)?;
+                .paint(&self.cr, Layer::BelowBackground, term, &self.virtual_layout)?;
         }
         self.draw_backgrounds(term, view, rows.clone())?;
         if !graphics_empty {
-            term.graphics().paint(&self.cr, Layer::BelowText, term)?;
+            term.graphics()
+                .paint(&self.cr, Layer::BelowText, term, &self.virtual_layout)?;
         }
         self.cr.set_antialias(Antialias::Default);
         self.draw_text(term, view, rows, graphics_empty)?;
         if !graphics_empty {
-            term.graphics().paint(&self.cr, Layer::AboveText, term)?;
+            term.graphics()
+                .paint(&self.cr, Layer::AboveText, term, &self.virtual_layout)?;
         }
         Ok(())
     }
@@ -2841,7 +2873,12 @@ mod tests {
             [0, 0, 255],
             "z=-1073741825,C=1",
         );
-        assert!(!term.graphics().scaled_intersects(term.size, 0, &[0, 1]));
+        assert!(!term.graphics().scaled_intersects(
+            term.size,
+            0,
+            &[0, 1],
+            &VirtualLayout::default()
+        ));
 
         let image = draw_checked(&mut renderer, &term, width, height, Some(0..height));
         assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
@@ -2975,7 +3012,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_graphics_always_full_redraw_matches_fresh_renderer() {
+    fn virtual_graphics_reuse_layout_until_placeholders_change() {
         let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25l");
         let width = u32::from(cell.0) * 4;
         let height = u32::from(cell.1) * 2;
@@ -2986,8 +3023,22 @@ mod tests {
         assert!(term.graphics().has_placeholder_dependency());
 
         draw_checked(&mut renderer, &term, width, height, full());
-        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
         term.feed(b"\x1b[2;1HZ");
+        draw_checked(
+            &mut renderer,
+            &term,
+            width,
+            height,
+            Some(height / 2..height),
+        );
+        // This row also intersects a scaled child anchored to the template.
+        term.feed(b"\x1b[1;4HW");
+        draw_checked(&mut renderer, &term, width, height, full());
+        term.feed(b"\x1b[1;1H\x1b[2K");
+        draw_checked(&mut renderer, &term, width, height, full());
+        draw_checked(&mut renderer, &term, width, height, None);
+        term.feed("\x1b[38;5;42;58;5;6m\u{10eeee}\u{305}".as_bytes());
         draw_checked(&mut renderer, &term, width, height, full());
     }
 
@@ -3065,7 +3116,10 @@ mod tests {
         let height = u32::from(cell.1) * 2;
         let full = || Some(0..height);
         term.feed(b"\x1b[1;1H\x1b_Ga=T,i=42,s=1,v=1,f=24,c=2,r=2,C=1;/wAA\x1b\\");
-        assert!(term.graphics().scaled_intersects(term.size, 0, &[1]));
+        assert!(
+            term.graphics()
+                .scaled_intersects(term.size, 0, &[1], &VirtualLayout::default())
+        );
         let image = draw_checked(&mut renderer, &term, width, height, full());
         assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
         draw_checked(&mut renderer, &term, width, height, None);
@@ -3103,7 +3157,10 @@ mod tests {
         let command =
             format!("\x1b[1;1H\x1b_Ga=T,i=77,s={sw},v={sh},f=32,c=3,r=2,C=1;{encoded}\x1b\\");
         term.feed(command.as_bytes());
-        assert!(term.graphics().scaled_intersects(term.size, 0, &[1]));
+        assert!(
+            term.graphics()
+                .scaled_intersects(term.size, 0, &[1], &VirtualLayout::default())
+        );
         draw_checked(&mut renderer, &term, width, height, full());
         draw_checked(&mut renderer, &term, width, height, None);
 

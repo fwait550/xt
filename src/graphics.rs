@@ -193,7 +193,7 @@ struct Span {
 }
 
 #[derive(Default)]
-struct VirtualLayout {
+pub(crate) struct VirtualLayout {
     spans: HashMap<usize, Vec<Span>>,
     anchors: HashMap<u64, Point>,
 }
@@ -373,18 +373,21 @@ impl Graphics {
         self.revision
     }
 
-    /// Virtual placements, and relative children anchored to their placeholder
-    /// layout, cannot be reused for partial row repainting. A virtual placement
-    /// in the list covers all children attached to it.
+    /// Virtual placements and their relative children share a placeholder layout.
     pub fn has_placeholder_dependency(&self) -> bool {
         self.placements.iter().any(|placement| placement.virtual_)
     }
 
     /// Cairo/Pixman resampling can differ under partial clips. Only fall back
     /// to a full frame when a dirty row actually crosses a scaled image.
-    pub fn scaled_intersects(&self, size: WindowSize, view: usize, dirty: &[usize]) -> bool {
+    pub fn scaled_intersects(
+        &self,
+        size: WindowSize,
+        view: usize,
+        dirty: &[usize],
+        layout: &VirtualLayout,
+    ) -> bool {
         let cell = CellSize::from_window(size);
-        let anchors = HashMap::new();
         self.placements.iter().any(|placement| {
             let geometry = placement.geometry(cell);
             if geometry.width == f64::from(placement.source.width)
@@ -392,7 +395,7 @@ impl Graphics {
             {
                 return false;
             }
-            let Some(pos) = position_in(&self.placements, placement, &anchors) else {
+            let Some(pos) = position_in(&self.placements, placement, &layout.anchors) else {
                 return false;
             };
             if pos.x >= i64::from(size.num_cols)
@@ -1077,11 +1080,22 @@ impl Graphics {
         Ok(transient.get(&key).cloned())
     }
 
+    pub(crate) fn virtual_layout(&self, term: &Terminal) -> VirtualLayout {
+        build_spans(
+            &self.placements,
+            term.view(),
+            usize::from(term.size.num_cols),
+            usize::from(term.size.num_lines),
+            |y| Some(term.row(y)),
+        )
+    }
+
     pub fn paint(
         &self,
         cr: &Context,
         layer: Layer,
         term: &Terminal,
+        layout: &VirtualLayout,
     ) -> Result<(), Box<dyn StdError>> {
         if !self
             .placements
@@ -1094,19 +1108,6 @@ impl Graphics {
         let rows = usize::from(term.size.num_lines);
         let view = term.view();
         let cell = CellSize::from_window(term.size);
-        let needs_layout = cols > 0
-            && rows > 0
-            && self.placements.iter().any(|placement| placement.virtual_)
-            && self.placements.iter().any(|placement| {
-                placement.layer() == layer && (placement.virtual_ || placement.parent.is_some())
-            });
-        let layout = if needs_layout {
-            build_spans(&self.placements, view, cols, rows, |y| {
-                if y < rows { Some(term.row(y)) } else { None }
-            })
-        } else {
-            VirtualLayout::default()
-        };
         cr.save()?;
         let result = (|| -> Result<(), Box<dyn StdError>> {
             cr.rectangle(
@@ -1316,7 +1317,8 @@ mod tests {
     fn paint_layer(term: &Terminal, surface: &mut ImageSurface, layer: Layer) {
         surface.data().unwrap().fill(0);
         let cr = Context::new(&*surface).unwrap();
-        term.graphics().paint(&cr, layer, term).unwrap();
+        let layout = term.graphics().virtual_layout(term);
+        term.graphics().paint(&cr, layer, term, &layout).unwrap();
     }
 
     #[test]
