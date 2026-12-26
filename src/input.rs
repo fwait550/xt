@@ -18,6 +18,24 @@ const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
 pub(crate) const BRACKETED_PASTE_MARKER_BYTES: usize =
     BRACKETED_PASTE_OPEN.len() + BRACKETED_PASTE_CLOSE.len();
 
+/// Kitty can report these keys on their own, even before a shortcut is complete.
+pub(crate) fn is_modifier_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Hyper
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+        )
+    )
+}
+
 /// Return the ASCII key for a Ctrl-modified non-ASCII logical character on a
 /// physical `KeyA..KeyZ`, used by legacy Ctrl encoding and shortcut matching.
 /// ASCII layouts (including Dvorak), AltGr/Ctrl+Alt, Super, IME/Dead keys and
@@ -946,6 +964,25 @@ mod tests {
             .as_slice(),
             b"\x1bO5k"
         );
+    }
+
+    #[test]
+    fn kitty_reports_shortcut_modifiers_separately_from_typing() {
+        let flags = kitty::DISAMBIGUATE | kitty::ALTERNATE | kitty::ALL | kitty::ASSOCIATED;
+        for (key, held, expected) in [
+            (NamedKey::Shift, ModifiersState::empty(), "\x1b[57441;2u"),
+            (NamedKey::Control, SHIFT, "\x1b[57442;6u"),
+        ] {
+            let key = named(key);
+            let event = kitty_event(&key, held, kitty::Kind::Press);
+            assert_eq!(
+                encode_key_parts(event, TermMode::empty(), flags, 1),
+                expected.as_bytes()
+            );
+            assert!(is_modifier_key(&key));
+        }
+        assert!(!is_modifier_key(&character("C")));
+        assert!(!is_modifier_key(&named(NamedKey::Enter)));
     }
 
     #[test]

@@ -1045,7 +1045,13 @@ impl App {
         if !event.repeat {
             self.forwarded.press(physical);
         }
-        self.dispatch_typed(bytes);
+        // A reported modifier may be the start of Copy. Preserve the selection
+        // and scroll position while forwarding it in the usual input order.
+        if input::is_modifier_key(&event.logical_key) {
+            self.dispatch_send(bytes);
+        } else {
+            self.dispatch_typed(bytes);
+        }
     }
 
     fn handle_url_mode_key(&mut self, event: &KeyEvent) {

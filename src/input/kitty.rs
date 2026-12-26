@@ -63,7 +63,6 @@ struct FunctionalKey {
     number: u32,
     final_byte: u8,
     modifier: u8,
-    modifier_only: bool,
 }
 
 impl FunctionalKey {
@@ -72,7 +71,6 @@ impl FunctionalKey {
             number,
             final_byte: b'u',
             modifier: 0,
-            modifier_only: false,
         }
     }
 
@@ -81,16 +79,6 @@ impl FunctionalKey {
             number,
             final_byte,
             modifier: 0,
-            modifier_only: false,
-        }
-    }
-
-    fn modifier_only(number: u32) -> Self {
-        Self {
-            number,
-            final_byte: b'u',
-            modifier: 0,
-            modifier_only: true,
         }
     }
 }
@@ -126,7 +114,7 @@ pub(super) fn encode(event: &Event<'_>, flags: u8) -> Vec<u8> {
     let unshifted = codepoint(&event.unshifted);
     let key = special
         .unwrap_or_else(|| FunctionalKey::new(if printable(unshifted) { unshifted } else { cp }));
-    if key.number == 0 || (key.modifier_only && flags & ALL == 0) {
+    if key.number == 0 || (flags & ALL == 0 && super::is_modifier_key(event.key)) {
         return Vec::new();
     }
 
@@ -344,9 +332,9 @@ fn functional(event: &Event<'_>) -> Option<FunctionalKey> {
         NamedKey::F33 => FunctionalKey::new(57396),
         NamedKey::F34 => FunctionalKey::new(57397),
         NamedKey::F35 => FunctionalKey::new(57398),
-        NamedKey::CapsLock => FunctionalKey::modifier_only(57358),
+        NamedKey::CapsLock => FunctionalKey::new(57358),
         NamedKey::ScrollLock => FunctionalKey::new(57359),
-        NamedKey::NumLock => FunctionalKey::modifier_only(57360),
+        NamedKey::NumLock => FunctionalKey::new(57360),
         NamedKey::PrintScreen | NamedKey::Print => FunctionalKey::new(57361),
         NamedKey::Pause => FunctionalKey::new(57362),
         NamedKey::ContextMenu => FunctionalKey::new(57363),
@@ -395,7 +383,7 @@ fn functional(event: &Event<'_>) -> Option<FunctionalKey> {
         ),
         NamedKey::Hyper => modifier_key(event, 57445, 57451, 16, None, None),
         NamedKey::Meta => modifier_key(event, 57446, 57452, 32, None, None),
-        NamedKey::AltGraph => FunctionalKey::modifier_only(57453),
+        NamedKey::AltGraph => FunctionalKey::new(57453),
         NamedKey::ArrowUp => FunctionalKey::with_final(1, b'A'),
         NamedKey::ArrowDown => FunctionalKey::with_final(1, b'B'),
         NamedKey::ArrowRight => FunctionalKey::with_final(1, b'C'),
@@ -442,7 +430,6 @@ fn modifier_key(
         number: if right_side { right } else { left },
         final_byte: b'u',
         modifier,
-        modifier_only: true,
     }
 }
 
