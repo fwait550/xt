@@ -565,7 +565,7 @@ impl Renderer {
         if !full
             && graphics_state.is_some()
             && !self.dirty_rows.is_empty()
-            && graphics.has_scaled(term.size)
+            && graphics.scaled_intersects(term.size, term.view(), &self.dirty_rows)
         {
             full = true;
         }
@@ -2841,7 +2841,7 @@ mod tests {
             [0, 0, 255],
             "z=-1073741825,C=1",
         );
-        assert!(!term.graphics().has_scaled(term.size));
+        assert!(!term.graphics().scaled_intersects(term.size, 0, &[0, 1]));
 
         let image = draw_checked(&mut renderer, &term, width, height, Some(0..height));
         assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
@@ -2930,6 +2930,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual graphics repaint benchmark"]
+    fn graphics_bottom_row_benchmark() {
+        for (name, command) in [
+            (
+                "scaled",
+                "\x1b_Ga=T,i=42,c=8,r=4,s=1,v=1,f=24,C=1;/wAA\x1b\\",
+            ),
+            (
+                "virtual",
+                "\x1b_Ga=T,i=42,p=6,U=1,c=8,r=4,s=1,v=1,f=24,C=1;/wAA\x1b\\",
+            ),
+        ] {
+            let (mut renderer, mut term, cell) = setup(120, 36, 1.0, b"\x1b[?12l\x1b[?25l");
+            let width = 120 * u32::from(cell.0);
+            let height = 36 * u32::from(cell.1);
+            term.feed(command.as_bytes());
+            renderer
+                .draw(&term, width, height, (0, 0), false, "")
+                .unwrap();
+            let start = Instant::now();
+            let mut pixels = 0u64;
+            for i in 0..500 {
+                term.feed(if i % 2 == 0 {
+                    b"\x1b[36;1HX"
+                } else {
+                    b"\x1b[36;1HY"
+                });
+                renderer
+                    .draw(&term, width, height, (0, 0), false, "")
+                    .unwrap();
+                pixels += renderer
+                    .damage()
+                    .iter()
+                    .map(|r| u64::from(r.end - r.start))
+                    .sum::<u64>();
+            }
+            eprintln!(
+                "{name}: {:?} for 500 edits, {} rows/frame",
+                start.elapsed(),
+                pixels / u64::from(cell.1) / 500
+            );
+        }
+    }
+
+    #[test]
     fn virtual_graphics_always_full_redraw_matches_fresh_renderer() {
         let (mut renderer, mut term, cell) = setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25l");
         let width = u32::from(cell.0) * 4;
@@ -2994,6 +3039,25 @@ mod tests {
     }
 
     #[test]
+    fn edits_outside_scaled_graphics_keep_local_damage() {
+        let (mut renderer, mut term, cell) = setup(6, 5, 1.0, b"\x1b[?12l\x1b[?25l");
+        let width = u32::from(cell.0) * 6;
+        let row = u32::from(cell.1);
+        let height = row * 5;
+        term.feed(b"\x1b[2;1H\x1b_Ga=T,i=42,s=1,v=1,f=24,c=2,r=2,C=1;/wAA\x1b\\");
+        draw_checked(&mut renderer, &term, width, height, Some(0..height));
+        for (y, damage) in [
+            (1, 0..row),
+            (4, 3 * row..4 * row),
+            (5, 4 * row..height),
+            (2, 0..height),
+        ] {
+            term.feed(format!("\x1b[{y};5HX").as_bytes());
+            draw_checked(&mut renderer, &term, width, height, Some(damage));
+        }
+    }
+
+    #[test]
     fn scaled_graphics_edit_uses_full_redraw_and_matches_fresh_renderer() {
         let (mut renderer, mut term, cell) =
             setup(4, 2, 1.0, b"\x1b[?12l\x1b[?25lAAAA\r\nBBBB\x1b[1;1H");
@@ -3001,7 +3065,7 @@ mod tests {
         let height = u32::from(cell.1) * 2;
         let full = || Some(0..height);
         term.feed(b"\x1b[1;1H\x1b_Ga=T,i=42,s=1,v=1,f=24,c=2,r=2,C=1;/wAA\x1b\\");
-        assert!(term.graphics().has_scaled(term.size));
+        assert!(term.graphics().scaled_intersects(term.size, 0, &[1]));
         let image = draw_checked(&mut renderer, &term, width, height, full());
         assert_eq!(pixel_at(&image, 0, 0), 0xff_0000);
         draw_checked(&mut renderer, &term, width, height, None);
@@ -3039,7 +3103,7 @@ mod tests {
         let command =
             format!("\x1b[1;1H\x1b_Ga=T,i=77,s={sw},v={sh},f=32,c=3,r=2,C=1;{encoded}\x1b\\");
         term.feed(command.as_bytes());
-        assert!(term.graphics().has_scaled(term.size));
+        assert!(term.graphics().scaled_intersects(term.size, 0, &[1]));
         draw_checked(&mut renderer, &term, width, height, full());
         draw_checked(&mut renderer, &term, width, height, None);
 

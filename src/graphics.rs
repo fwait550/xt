@@ -380,15 +380,35 @@ impl Graphics {
         self.placements.iter().any(|placement| placement.virtual_)
     }
 
-    /// Whether any placement is scaled away from its source pixel size.
-    /// Scaled images are conservatively repainted with the full frame because
-    /// Cairo/Pixman resampling can differ under partial row clips.
-    pub fn has_scaled(&self, size: WindowSize) -> bool {
+    /// Cairo/Pixman resampling can differ under partial clips. Only fall back
+    /// to a full frame when a dirty row actually crosses a scaled image.
+    pub fn scaled_intersects(&self, size: WindowSize, view: usize, dirty: &[usize]) -> bool {
         let cell = CellSize::from_window(size);
+        let anchors = HashMap::new();
         self.placements.iter().any(|placement| {
             let geometry = placement.geometry(cell);
-            geometry.width != f64::from(placement.source.width)
-                || geometry.height != f64::from(placement.source.height)
+            if geometry.width == f64::from(placement.source.width)
+                && geometry.height == f64::from(placement.source.height)
+            {
+                return false;
+            }
+            let Some(pos) = position_in(&self.placements, placement, &anchors) else {
+                return false;
+            };
+            if pos.x >= i64::from(size.num_cols)
+                || pos.x.saturating_add(i64::from(geometry.cols)) <= 0
+            {
+                return false;
+            }
+            let y = pos
+                .y
+                .saturating_add(i64::try_from(view).unwrap_or(i64::MAX));
+            let start = y.saturating_add(i64::from(placement.clip_top));
+            let end = y.saturating_add(i64::from(
+                geometry.rows.saturating_sub(placement.clip_bottom),
+            ));
+            let index = dirty.partition_point(|&row| (row as i64) < start);
+            dirty.get(index).is_some_and(|&row| (row as i64) < end)
         })
     }
 
