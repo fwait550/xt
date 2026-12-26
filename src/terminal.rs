@@ -21,7 +21,7 @@ const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 const PLACEHOLDER: char = '\u{10eeee}';
 
 pub(crate) enum ClipboardEvent<'a> {
-    Copy(&'a [u8]),
+    Copy { text: String, primary: bool },
     Paste(Option<&'a [u8]>, bool),
 }
 
@@ -196,6 +196,14 @@ struct Selection {
     word: Option<WordSelection>,
 }
 
+/// A reported drag belongs to the TUI. Keep it separate from the highlighted
+/// terminal selection so it cannot change rendering, scrolling or PRIMARY.
+enum CopySelection {
+    Local(String),
+    ReportedPress(usize, usize),
+    Reported(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WordSelection {
     initial: (Point, Point),
@@ -281,7 +289,7 @@ pub struct Terminal {
     single_shift: Option<usize>,
     selection: Option<Selection>,
     selection_dragging: bool,
-    released_selection: Option<String>,
+    copy_selection: Option<CopySelection>,
     url_mode: Option<url::UrlMode>,
     url_mode_revision: u64,
 }
@@ -327,7 +335,7 @@ impl Terminal {
             single_shift: None,
             selection: None,
             selection_dragging: false,
-            released_selection: None,
+            copy_selection: None,
             url_mode: None,
             url_mode_revision: 0,
         }
@@ -446,21 +454,29 @@ impl Terminal {
 
     #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.feed_with_clipboard(bytes, |_, _| {});
+        self.feed_with_clipboard(bytes, true, |_, _| {});
     }
 
     pub fn feed_with_clipboard(
         &mut self,
         bytes: &[u8],
+        focused: bool,
         mut handler: impl FnMut(ClipboardEvent<'_>, &mut Vec<u8>),
     ) {
         // Move the parser out so the event closure can borrow `self` mutably.
         let mut parser = std::mem::take(&mut self.parser);
-        parser.advance(bytes, |event| self.handle_event(event, &mut handler));
+        parser.advance(bytes, |event| {
+            self.handle_event(event, focused, &mut handler)
+        });
         self.parser = parser;
     }
 
-    fn handle_event(&mut self, event: Event<'_>, handler: &mut ClipboardHandler<'_>) {
+    fn handle_event(
+        &mut self,
+        event: Event<'_>,
+        focused: bool,
+        handler: &mut ClipboardHandler<'_>,
+    ) {
         match event {
             Event::Ascii(bytes) => self.print_ascii(bytes),
             Event::AsciiLine(bytes) => self.print_ascii_line(bytes),
@@ -473,7 +489,7 @@ impl Terminal {
                 final_byte,
             } => self.escape(intermediate, final_byte, handler),
             Event::Csi { params, final_byte } => self.csi(params, final_byte, handler),
-            Event::Osc(data) => self.osc(data, handler),
+            Event::Osc(data) => self.osc(data, focused, handler),
             Event::Graphics(apc) => self.graphics_apc(apc),
             Event::CancelGraphics => self.screen_mut().graphics.cancel(),
             Event::RequestStatus(request) => self.request_status(request),
@@ -559,7 +575,7 @@ impl Terminal {
     }
 
     pub fn start_selection(&mut self, x: usize, y: usize) {
-        self.released_selection = None;
+        self.copy_selection = None;
         let point = self.selection_point(x, y);
         self.selection = Some(Selection {
             anchor: point,
@@ -569,7 +585,7 @@ impl Terminal {
     }
 
     pub(crate) fn start_word_selection(&mut self, x: usize, y: usize) {
-        self.released_selection = None;
+        self.copy_selection = None;
         let point = self.selection_point(x, y);
         let Some(range) = selection::word_unit(&self.screen().grid, point) else {
             self.clear_selection();
@@ -586,7 +602,7 @@ impl Terminal {
     }
 
     pub fn update_selection(&mut self, x: usize, y: usize) {
-        self.released_selection = None;
+        self.copy_selection = None;
         let point = self.selection_point(x, y);
         let Some(selection) = self.selection else {
             self.selection = Some(Selection {
@@ -625,7 +641,7 @@ impl Terminal {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.selection_dragging = false;
-        self.released_selection = None;
+        self.copy_selection = None;
         self.clear_url_mode();
     }
 
@@ -704,23 +720,50 @@ impl Terminal {
 
     /// A TUI repaint can invalidate the highlight between mouse release and Copy.
     pub(crate) fn remember_selection(&mut self, text: &str) {
-        self.released_selection = Some(text.to_owned());
+        self.copy_selection = Some(CopySelection::Local(text.to_owned()));
+    }
+
+    pub(crate) fn start_reported_selection(&mut self, x: usize, y: usize) {
+        self.copy_selection = Some(CopySelection::ReportedPress(x, y));
+    }
+
+    pub(crate) fn finish_reported_selection(&mut self, x: usize, y: usize) {
+        let Some(CopySelection::ReportedPress(col, row)) = self.copy_selection else {
+            return;
+        };
+        self.copy_selection = None;
+        if (x, y) == (col, row) {
+            return;
+        }
+        // Snapshot visible cells at release in case the TUI does not send OSC 52.
+        let range = Selection {
+            anchor: self.selection_point(col, row),
+            end: self.selection_point(x, y),
+            word: None,
+        };
+        self.copy_selection = Some(CopySelection::Reported(self.text_in_selection(range)));
     }
 
     pub(crate) fn copy_selection_text(&self) -> Option<String> {
-        self.released_selection
-            .clone()
-            .or_else(|| self.selection_text())
+        match &self.copy_selection {
+            Some(CopySelection::Local(text) | CopySelection::Reported(text)) => {
+                (!text.is_empty()).then(|| text.clone())
+            }
+            _ => self.selection_text(),
+        }
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        let selection = self.selection?;
+        self.selection.map(|range| self.text_in_selection(range))
+    }
+
+    fn text_in_selection(&self, selection: Selection) -> String {
         let (first, last) = selection.ordered();
         let grid = &self.screen().grid;
         let rows = grid.rows;
         let total = grid.history_len().saturating_add(rows);
         if total == 0 || first.y >= total {
-            return Some(String::new());
+            return String::new();
         }
         let last_y = last.y.min(total - 1);
         let mut scratch = Row::default();
@@ -765,7 +808,7 @@ impl Terminal {
                 text.push('\n');
             }
         }
-        Some(text)
+        text
     }
 
     pub(crate) fn can_scroll_selection(&self, delta: i32) -> bool {
@@ -1822,6 +1865,8 @@ impl Terminal {
         self.mode.remove(TermMode::MOUSE_MODE);
         if enabled {
             self.mode.insert(flag);
+        } else if !matches!(self.copy_selection, Some(CopySelection::Local(_))) {
+            self.copy_selection = None;
         }
     }
 
@@ -1956,9 +2001,16 @@ impl Terminal {
         }
     }
 
-    fn osc(&mut self, data: &[u8], handler: &mut ClipboardHandler<'_>) {
+    fn osc(&mut self, data: &[u8], focused: bool, handler: &mut ClipboardHandler<'_>) {
         if let Some(payload) = data.strip_prefix(b"52;") {
-            handler(ClipboardEvent::Copy(payload), &mut self.replies);
+            if let Some((text, primary)) = crate::paste::osc52_copy(payload, focused) {
+                // The application knows the logical text (e.g. without line numbers).
+                // Helix publishes it as PRIMARY, xh as the regular clipboard.
+                if let Some(CopySelection::Reported(snapshot)) = &mut self.copy_selection {
+                    snapshot.clone_from(&text);
+                }
+                handler(ClipboardEvent::Copy { text, primary }, &mut self.replies);
+            }
             return;
         }
         if let Some(payload) = osc_5522_payload(data) {
@@ -3919,13 +3971,11 @@ mod tests {
             body.as_bytes(),
             b"\\\x1b]52;c;?\x07\x1b]52;c;eGg=\x07",
         ] {
-            term.feed_with_clipboard(bytes, |event, _| {
-                let ClipboardEvent::Copy(payload) = event else {
+            term.feed_with_clipboard(bytes, true, |event, _| {
+                let ClipboardEvent::Copy { text, primary } = event else {
                     panic!("unexpected paste event")
                 };
-                if let Some(copy) = crate::paste::osc52_copy(payload, true) {
-                    copies.push(copy);
-                }
+                copies.push((text, primary));
             });
         }
         assert_eq!(copies, vec![(text, false), ("xh".into(), false)]);
@@ -3936,7 +3986,7 @@ mod tests {
     #[test]
     fn paste_events_and_feed_with_clipboard() {
         fn run(term: &mut Terminal, bytes: &[u8], calls: &mut Vec<(Option<Vec<u8>>, bool)>) {
-            term.feed_with_clipboard(bytes, |event, replies| {
+            term.feed_with_clipboard(bytes, true, |event, replies| {
                 let ClipboardEvent::Paste(payload, mode) = event else {
                     panic!("unexpected copy")
                 };

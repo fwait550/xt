@@ -850,11 +850,9 @@ impl App {
         let mut paste_packet = false;
         let mut paste_reset = false;
         self.terminal
-            .feed_with_clipboard(bytes, |event, out| match event {
-                ClipboardEvent::Copy(payload) => {
-                    if let Some(view) = &self.view
-                        && let Some((text, primary)) = crate::paste::osc52_copy(payload, focused)
-                    {
+            .feed_with_clipboard(bytes, focused, |event, out| match event {
+                ClipboardEvent::Copy { text, primary } => {
+                    if let Some(view) = &self.view {
                         view.copy(text, primary);
                     }
                 }

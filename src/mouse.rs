@@ -271,6 +271,9 @@ impl Mouse {
         self.buttons |= mask;
         term.clear_selection();
         if let Some(action) = self.tui_press(LEFT, mods, term, cell) {
+            if matches!(action, Action::Write(_)) {
+                term.start_reported_selection(cell.0, cell.1);
+            }
             return action;
         }
         if was_down {
@@ -331,6 +334,9 @@ impl Mouse {
                 if self.reported & mask != 0 {
                     self.reported &= !mask;
                     self.last_click = None;
+                    if index == LEFT {
+                        term.finish_reported_selection(cell.0, cell.1);
+                    }
                     return self
                         .report(index, true, cell, mods, term.mode)
                         .map_or(Action::None, Action::Write);
@@ -773,6 +779,75 @@ mod tests {
 
         assert_eq!(h.press(MouseButton::Right, s), Action::None);
         assert_eq!(h.release(MouseButton::Right, n), Action::None);
+    }
+
+    #[test]
+    fn reported_drag_copies_visible_text_without_taking_over_the_mouse() {
+        let mut h = Harness::new(12, 2);
+        let n = ModifiersState::empty();
+        h.feed("\x1b[?1049h\x1b[?1002h\x1b[?1006hab界cd".as_bytes());
+        h.move_to(4, 0, n);
+        assert_eq!(
+            h.press(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;5;1M".to_vec())
+        );
+        assert_eq!(h.move_to(1, 0, n), Action::Write(b"\x1b[<32;2;1M".to_vec()));
+        assert_eq!(h.term.copy_selection_text(), None);
+        assert_eq!(
+            h.release(MouseButton::Left, n),
+            Action::Write(b"\x1b[<0;2;1m".to_vec())
+        );
+        assert_eq!(h.term.selection_bounds(), None);
+        assert_eq!(h.term.selection_text(), None);
+        h.feed(b"\x1b[2J\x1b[Hredrawn");
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("b界c"));
+        h.press(MouseButton::Left, n);
+        h.release(MouseButton::Left, n);
+        assert_eq!(h.term.copy_selection_text(), None, "a click is not a drag");
+    }
+
+    #[test]
+    fn reported_drag_prefers_the_tuis_logical_selection_over_screen_cells() {
+        for target in ["p", "c"] {
+            let mut h = Harness::new(12, 2);
+            let n = ModifiersState::empty();
+            h.feed(b"\x1b[?1002h1 first\r\n2 next");
+            h.move_to(2, 0, n);
+            h.press(MouseButton::Left, n);
+            h.move_to(5, 1, n);
+            h.release(MouseButton::Left, n);
+            assert_eq!(
+                h.term.copy_selection_text().as_deref(),
+                Some("first\n2 next")
+            );
+            h.feed(format!("\x1b]52;{target};Zmlyc3QKbmV4dA==\x07").as_bytes());
+            assert_eq!(h.term.copy_selection_text().as_deref(), Some("first\nnext"));
+            assert_eq!(h.term.selection_bounds(), None);
+            h.feed(b"\x1b[?1002l");
+            assert_eq!(h.term.copy_selection_text(), None);
+        }
+    }
+
+    #[test]
+    fn reported_drag_cannot_cross_screen_switch_or_override_a_local_selection() {
+        let mut h = Harness::new(12, 2);
+        let n = ModifiersState::empty();
+        let s = ModifiersState::SHIFT;
+        h.feed(b"\x1b[?1002h");
+        h.move_to(0, 0, n);
+        h.press(MouseButton::Left, n);
+        h.feed(b"\x1b[?1049hother");
+        h.move_to(4, 0, n);
+        h.release(MouseButton::Left, n);
+        assert_eq!(h.term.copy_selection_text(), None);
+        h.press(MouseButton::Left, s);
+        h.move_to(0, 0, s);
+        assert_eq!(
+            h.release(MouseButton::Left, s),
+            Action::CopyPrimary("other".into())
+        );
+        h.feed(b"\x1b]52;p;eGg=\x07\x1b[2J");
+        assert_eq!(h.term.copy_selection_text().as_deref(), Some("other"));
     }
 
     #[test]
