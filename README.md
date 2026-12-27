@@ -40,7 +40,7 @@ cargo run --locked
 
 `[cursor]` 支持 `style=block|beam|underline|hollow`（默认 `beam`）、`beam-width`（默认 2 逻辑像素）、`beam-height`（`1%..=100%`，默认 95%）、`color=auto|#RRGGBB`（默认 `auto`，暗色主题使用 `#ffffff`，浅色主题使用 `#4c4f69`）、`blink=yes|no`、`blink-rate`（毫秒，默认 550）、`unfocused=steady|blink`、`unfocused-style=block|beam|underline|hollow|same`、`trail-threshold`（默认 2 格，水平或垂直移动超过该值启动拖尾）与 `trail-duration`（默认 180 毫秒，0 关闭）。DECSCUSR 可覆盖运行时形状，拖尾在失焦、预编辑、滚动、切换备用屏或切屏时清除。
 
-`[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`、`url-mode`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`、`Ctrl+Shift+O`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先，只有 `paste` 保持默认时启用 Ctrl+V 的 PNG 优先行为。
+`[key-bindings]` 支持 `copy`、`paste`、`paste-primary`、`scroll-up`、`scroll-down`、`zoom-in`、`zoom-out`、`zoom-reset`、`url-mode`，默认依次为 `Ctrl+Shift+C`、`Ctrl+Shift+V`、`Shift+Insert`、`Shift+Page_Up`、`Shift+Page_Down`、`Ctrl+Shift+plus`、`Ctrl+Shift+underscore`、`Ctrl+0`、`Ctrl+Shift+O`。值 `none` 表示禁用终端快捷键，按键会透传给应用。自定义绑定由一个或多个 `Ctrl`/`Alt`/`Shift`/`Super` 加键名构成，Shift 键写结果符号，自定义优先。默认情况下，`Ctrl+V` 作为普通按键透传给应用。
 
 ## 快捷键与鼠标
 
@@ -52,7 +52,7 @@ cargo run --locked
 - 400ms 内双击同格或同行近处按词选择，词由 Unicode 字母数字与 `@-./_~?&=%+#` 组成并识别协议 `://`，可跨软折行，非词字符按单字形选择，空白不复制。双击后按住可按词双向拖动。
 - 本地拖选时，程序刷新屏幕不会打断选择。松开左键后，即使 TUI 重绘使高亮消失，`Ctrl+Shift+C` 仍可复制松手时选中的文字。重新点击左键、输入文字或切换屏幕会清除旧选区。
   普通屏滚动产生新历史时，视口停留在正在阅读的内容上，可用滚轮回到底部。历史淘汰时平移并裁剪选区，全部淘汰时取消。
-- 中键粘贴主选区。滚轮在鼠标上报且未按 `Shift` 时上报，否则备用屏在 `ALTERNATE_SCROLL`（默认开启）下每格发三次上下方向键，普通屏滚动历史每格三行。鼠标上报支持 SGR 优先及 UTF-8/legacy，覆盖 `1000/1002/1003` 的点击、释放、拖动和滚轮，手势按下后改变 Shift 不改归属。
+- 中键粘贴主选区。应用接管鼠标时，启用 `?5522` 的应用可直接用中键粘贴，其他应用可用 `Shift` 加中键粘贴。滚轮在鼠标上报且未按 `Shift` 时上报，否则备用屏在 `ALTERNATE_SCROLL`（默认开启）下每格发三次上下方向键，普通屏滚动历史每格三行。鼠标上报支持 SGR 优先及 UTF-8/legacy，覆盖 `1000/1002/1003` 的点击、释放、拖动和滚轮，手势按下后改变 Shift 不改归属。
 - 在 Helix、xh 等接管鼠标的 TUI 中，直接用左键拖选后按 `Ctrl+Shift+C` 即可复制到宿主机剪贴板。xt 仍将鼠标事件交给应用，优先复制应用通过 OSC 52 返回的选区。若应用没有返回文字，则复制拖选范围内的可见文本，其中可能包含行号等界面内容。按住 `Shift` 拖选可强制使用 xt 的本地选区。
 - 复制快捷键写入普通剪贴板，显式粘贴从 Wayland 读取。覆盖写入后的行在复制时保留显式换行，软换行继续拼接。
 - 窗口聚焦时，SSH 远端程序可用 OSC 52 写入本机剪贴板或主选区，单次最多 8 MiB UTF-8 文本。远端 Helix 可用 `%` 全选后按 `Space y` 复制全文。若 Helix 没有自动选用 `termcode`，可在远端 `config.toml` 的 `[editor]` 下设置 `clipboard-provider = "termcode"`。
@@ -98,7 +98,7 @@ cargo run --locked
 ## 键盘协议
 
 - 传统路径支持 ANSI/SS3、应用光标/小键盘、`LINE_FEED_NEW_LINE`、括号粘贴、焦点事件与 IME 预编辑/提交。
-- **传统 Ctrl 回退** Ctrl 加单个非 ASCII 逻辑字符且物理键为 `A`–`Z` 时回退到对应 ASCII 字母，用于控制编码、快捷键匹配和 Ctrl+V 的 PNG 粘贴判定，快捷键先匹配原逻辑键再尝试回退键。AltGr/Ctrl+Alt、Super、IME/Dead 键、多字符、未映射物理键和 ASCII 布局不回退。Kitty 启用标志 1、2 或 8 之一时，终端输入编码保留原始逻辑字符，仅启用 4 或 16 仍走传统编码。modifyOtherKeys=2 时也保留原始逻辑字符。
+- **传统 Ctrl 回退** Ctrl 加单个非 ASCII 逻辑字符且物理键为 `A`–`Z` 时回退到对应 ASCII 字母，用于控制编码和快捷键匹配，快捷键先匹配原逻辑键再尝试回退键。AltGr/Ctrl+Alt、Super、IME/Dead 键、多字符、未映射物理键和 ASCII 布局不回退。Kitty 启用标志 1、2 或 8 之一时，终端输入编码保留原始逻辑字符，仅启用 4 或 16 仍走传统编码。modifyOtherKeys=2 时也保留原始逻辑字符。
 - **Kitty Keyboard** 每屏维护深度 8 的标志栈，支持 `CSI > flags u` 压栈、`CSI < n u` 弹栈、`CSI = flags;mode u` 设置/按位或/按位清除、`CSI ? u` 查询，重置清空。标志位 `1` 消除歧义、`2` 报告事件类型、`4` 报告替换键、`8` 报告所有键、`16` 关联文本，按协商标志编码，未要求转义的普通文本仍发送 UTF-8。
 - **modifyOtherKeys** `CSI > 4 ; N m`（N 为 0/1/2，单参数视为 1）配置，仅 N=2 在传统路径启用 `CSI 27 ; modifier ; code ~`，`CSI > 4 n` 重置 1，`CSI ? 4 m` 查询，软/硬重置恢复 1。
 
@@ -124,7 +124,7 @@ cargo run --locked
 默认关闭，需启用 `CSI ? 5522 h`（`l` 关闭，`$p` 查询，重置清除）。启用后，聚焦窗口的显式粘贴（粘贴快捷键或中键）才为普通/主选区建立快照并发送一次性列表响应，包含 MIME 与随机 `pw=`。快照采集在后台线程完成，授权与安装仍在 UI 线程。授权 5 秒内有效、仅能读取一次并绑定选区类型，失焦、再次粘贴、过期、关闭模式或重置会撤销。
 
 - 应用读取需发送 `type=read`、匹配 `pw=`、`name=`（base64 UTF-8 名称）及主选区时的 `loc=primary`，负载为 base64 MIME 列表（`.` 求列表）。一次授权读取后失效，错误/过期返回 `EPERM`，并发返回 `EBUSY`。支持 `text/plain`、`image/png`、`image/jpeg`、`image/webp`、`image/gif`，每种格式最多 8 MiB，分块 base64 返回直到 `DONE`。
-- 多格式及图片依赖 Wayland data-control，缺协议或主选区不支持时回退 `smithay-clipboard` 文本（仅 `text/plain`），PNG-only 不回退。`Ctrl+V` 的 PNG 优先仅在 `paste` 为默认绑定、`?5522` 已启用、窗口聚焦、严格 `Ctrl+V` 且剪贴板含 PNG 时生效，无 PNG 可读时退回普通按键路径。未启用 `?5522` 时显式粘贴只走文本路径。
+- 多格式及图片依赖 Wayland data-control，缺协议或主选区不支持时回退 `smithay-clipboard` 文本（仅 `text/plain`）。未启用 `?5522` 时，`Ctrl+Shift+V` 等显式粘贴只走文本路径。
 
 ## 主要局限
 

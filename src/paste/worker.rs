@@ -27,7 +27,6 @@ enum Command {
     Capture {
         id: u64,
         primary: bool,
-        png_only: bool,
         deadline: Instant,
     },
     LoadText {
@@ -95,19 +94,12 @@ impl ClipboardWorker {
             .is_ok()
     }
 
-    pub(crate) fn request_capture(
-        &self,
-        id: u64,
-        primary: bool,
-        png_only: bool,
-        deadline: Instant,
-    ) -> bool {
+    pub(crate) fn request_capture(&self, id: u64, primary: bool, deadline: Instant) -> bool {
         self.active.store(id, Ordering::Release);
         self.commands
             .try_send(Command::Capture {
                 id,
                 primary,
-                png_only,
                 deadline,
             })
             .is_ok()
@@ -170,13 +162,12 @@ fn worker_main(
             Command::Capture {
                 id,
                 primary,
-                png_only,
                 deadline,
             } => {
                 if !is_current(&active, id) || Instant::now() >= deadline {
                     continue;
                 }
-                let snapshot = capture(&owner.clipboard, primary, png_only, deadline, || {
+                let snapshot = capture(&owner.clipboard, primary, deadline, || {
                     !closed.load(Ordering::Acquire) && is_current(&active, id)
                 });
                 if closed.load(Ordering::Acquire) || !is_current(&active, id) {

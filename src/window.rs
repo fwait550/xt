@@ -267,15 +267,8 @@ impl View {
         }
     }
 
-    pub fn request_capture(
-        &self,
-        id: u64,
-        primary: bool,
-        png_only: bool,
-        deadline: Instant,
-    ) -> bool {
-        self.clipboard
-            .request_capture(id, primary, png_only, deadline)
+    pub fn request_capture(&self, id: u64, primary: bool, deadline: Instant) -> bool {
+        self.clipboard.request_capture(id, primary, deadline)
     }
 
     pub fn request_text(&self, id: u64, primary: bool, deadline: Instant) -> bool {

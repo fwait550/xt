@@ -352,6 +352,11 @@ impl Mouse {
             }
             ElementState::Pressed => {
                 self.buttons |= mask;
+                // A client that opted into paste events can consume PRIMARY even
+                // when it is tracking the mouse for its own text selections.
+                if index == MIDDLE && term.paste_events && mods.is_empty() {
+                    return Action::PastePrimary;
+                }
                 if let Some(action) = self.tui_press(index, mods, term, cell) {
                     return action;
                 }
@@ -875,6 +880,15 @@ mod tests {
             h.release(MouseButton::Middle, ModifiersState::SHIFT),
             Action::None
         );
+        h.feed(b"\x1b[?5522h");
+        assert_eq!(h.press(MouseButton::Middle, n), Action::PastePrimary);
+        assert_eq!(h.release(MouseButton::Middle, n), Action::None);
+        h.feed(b"\x1b[?5522l");
+        assert!(matches!(h.press(MouseButton::Middle, n), Action::Write(_)));
+        assert!(matches!(
+            h.release(MouseButton::Middle, n),
+            Action::Write(_)
+        ));
     }
 
     #[test]

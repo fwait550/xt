@@ -31,9 +31,6 @@ const TYPES: [&str; 5] = [
     "image/webp",
     "image/gif",
 ];
-const PNG_INDEX: usize = 1;
-const FULL_CAPTURE_ORDER: [usize; 5] = [0, PNG_INDEX, 2, 3, 4];
-const PNG_CAPTURE_ORDER: [usize; 1] = [PNG_INDEX];
 const MAX_DATA_BYTES: usize = 8 * 1024 * 1024;
 const DATA_CHUNK: usize = 4095;
 const BATCH_TARGET: usize = 32 * 1024;
@@ -527,23 +524,14 @@ fn preferred_text(offered: &[String]) -> Option<&'static str> {
         .find(|candidate| offered.iter().any(|mime| mime == candidate))
 }
 
-fn capture_order(png_only: bool) -> &'static [usize] {
-    if png_only {
-        &PNG_CAPTURE_ORDER
-    } else {
-        &FULL_CAPTURE_ORDER
-    }
-}
-
 /// Capture an immutable selection snapshot on the clipboard worker thread.
 ///
 /// The caller supplies an absolute monotonic deadline and an activity check.
-/// `None` means cancelled/expired or a PNG-only request with no PNG;
-/// non-PNG-only failures fall back to text when data-control is unavailable.
+/// Cancelled or expired requests return `None`. If data-control is unavailable,
+/// fall back to text.
 fn capture(
     clipboard: &Clipboard,
     primary: bool,
-    png_only: bool,
     deadline: Instant,
     active: impl Fn() -> bool,
 ) -> Option<Snapshot> {
@@ -563,9 +551,6 @@ fn capture(
             offered
         }
         Err(error) => {
-            if png_only {
-                return None;
-            }
             let snapshot = match error {
                 ClipboardError::MissingProtocol { .. }
                 | ClipboardError::PrimarySelectionUnsupported => {
@@ -586,14 +571,7 @@ fn capture(
             return Some(snapshot);
         }
     };
-    capture_offered(
-        clipboard_type,
-        primary,
-        png_only,
-        &offered,
-        deadline,
-        &active,
-    )
+    capture_offered(clipboard_type, primary, &offered, deadline, &active)
 }
 
 fn fallback_snapshot(primary: bool, result: io::Result<String>) -> Snapshot {
@@ -613,20 +591,15 @@ fn fallback_snapshot(primary: bool, result: io::Result<String>) -> Snapshot {
 fn capture_offered<F: Fn() -> bool>(
     clipboard_type: ClipboardType,
     primary: bool,
-    png_only: bool,
     offered: &[String],
     deadline: Instant,
     active: &F,
 ) -> Option<Snapshot> {
-    let has_png = offered.iter().any(|mime| mime == TYPES[PNG_INDEX]);
-    if png_only && !has_png {
-        return None;
-    }
     let mut snapshot = Snapshot {
         primary,
         ..Snapshot::default()
     };
-    for &index in capture_order(png_only) {
+    for (index, mime) in TYPES.iter().enumerate() {
         if !active() || Instant::now() >= deadline {
             break;
         }
@@ -636,10 +609,10 @@ fn capture_offered<F: Fn() -> bool>(
             };
             spelling
         } else {
-            if !offered.iter().any(|mime| mime == TYPES[index]) {
+            if !offered.iter().any(|name| name == mime) {
                 continue;
             }
-            TYPES[index]
+            mime
         };
         let data = match get_contents(
             clipboard_type,
@@ -657,14 +630,7 @@ fn capture_offered<F: Fn() -> bool>(
         if !active() {
             return None;
         }
-        match data {
-            Some(data) if !data.is_empty() => snapshot.data[index] = Some(data),
-            _ if png_only && index == PNG_INDEX => return None,
-            _ => {}
-        }
-    }
-    if png_only && snapshot.data[PNG_INDEX].is_none() {
-        return None;
+        snapshot.data[index] = data.filter(|bytes| !bytes.is_empty());
     }
     Some(snapshot)
 }
@@ -1122,10 +1088,8 @@ mod tests {
     }
 
     #[test]
-    fn png_shortcut_only_reads_png() {
-        assert_eq!(capture_order(true), &[PNG_INDEX]);
-        assert_eq!(capture_order(false), &[0, PNG_INDEX, 2, 3, 4]);
-        let (mut paste, _) = begin_fake(false, &[(1, &[1, 2])]);
+    fn authorized_png_request_reads_only_the_requested_format() {
+        let (mut paste, _) = begin_fake(false, &[(0, b"text"), (1, &[1, 2])]);
         let packet = request(&paste, false, "", "image/png");
         assert_eq!(feed(&mut paste, &packet), result("", "OK"));
         let (_, sent) = pump_all(&mut paste);
@@ -1246,7 +1210,7 @@ mod tests {
         }));
         assert!(!attempted.is_empty());
         let reply = paste.reply.as_ref().unwrap();
-        assert_eq!(reply.remaining, 1 << PNG_INDEX);
+        assert_eq!(reply.remaining, mask(b"image/png"));
         assert_eq!(reply.offset, 0);
 
         let mut accepted = Vec::new();

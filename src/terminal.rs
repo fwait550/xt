@@ -2005,7 +2005,7 @@ impl Terminal {
         if let Some(payload) = data.strip_prefix(b"52;") {
             if let Some((text, primary)) = crate::paste::osc52_copy(payload, focused) {
                 // The application knows the logical text (e.g. without line numbers).
-                // Helix publishes it as PRIMARY, xh as the regular clipboard.
+                // Both PRIMARY and CLIPBOARD can carry that logical selection.
                 if let Some(CopySelection::Reported(snapshot)) = &mut self.copy_selection {
                     snapshot.clone_from(&text);
                 }

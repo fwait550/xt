@@ -316,10 +316,6 @@ impl Shortcuts {
         Ok(())
     }
 
-    fn default_paste(&self) -> bool {
-        self.bindings[Action::Paste.index()] == Binding::Default
-    }
-
     fn match_key(&self, key: &Key, mods: ModifiersState) -> Option<Shortcut> {
         let mods = Mods::from_state(mods);
         for (index, binding) in self.bindings.iter().enumerate() {
@@ -402,10 +398,6 @@ impl Config {
 
     pub fn shortcut(&self, key: &Key, mods: ModifiersState) -> Option<Shortcut> {
         self.shortcuts.match_key(key, mods)
-    }
-
-    pub fn default_paste(&self) -> bool {
-        self.shortcuts.default_paste()
     }
 }
 
@@ -1088,7 +1080,6 @@ mod tests {
             config.shortcut(&named(NamedKey::PageUp), CTRL | SHIFT),
             None
         );
-        assert!(config.default_paste());
     }
 
     #[test]
@@ -1107,7 +1098,6 @@ mod tests {
             Some(Shortcut::Paste)
         );
         assert_eq!(config.shortcut(&character("v"), CTRL | SHIFT), None);
-        assert!(!config.default_paste());
         assert_eq!(config.shortcut(&character("+"), CTRL | SHIFT), None);
         assert_eq!(config.shortcut(&character("="), CTRL | SHIFT), None);
         assert_eq!(
@@ -1118,7 +1108,6 @@ mod tests {
 
         let disabled = parse("[key-bindings]\npaste=none\n").unwrap();
         assert_eq!(disabled.shortcut(&character("v"), CTRL | SHIFT), None);
-        assert!(!disabled.default_paste());
 
         let url = parse("[key-bindings]\nurl-mode=Ctrl+Shift+U\n").unwrap();
         assert_eq!(

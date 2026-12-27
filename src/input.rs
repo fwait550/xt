@@ -556,6 +556,7 @@ mod tests {
                 (character("c"), Some("c"), CTRL, "\x03"),
                 (character("C"), Some("C"), CTRL | SHIFT, "\x03"),
                 (character("a"), None, CTRL, "\x01"),
+                (character("v"), Some("v"), CTRL, "\x16"),
                 (character("z"), Some("z"), CTRL, "\x1a"),
                 (character("2"), Some("2"), CTRL, "\0"),
                 (character("@"), Some("@"), CTRL, "\0"),
