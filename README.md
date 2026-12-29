@@ -1,6 +1,6 @@
 # xt
 
-xt 是面向 Linux Wayland 的终端模拟器，使用 Rust stable 与 2024 edition，解析器、状态机、网格、历史、输入编码、Kitty graphics 与 OSC 5522 均为自研。`portable-pty` 负责系统 PTY，PangoCairo 与 softbuffer 负责绘制呈现，剪贴板通过 Wayland 协议读写。
+xt 是面向 Linux x86_64 的 Wayland 终端模拟器，使用 Rust stable 与 2024 edition，解析器、状态机、网格、历史、输入编码、Kitty graphics 与 OSC 5522 均为自研。`portable-pty` 负责系统 PTY，PangoCairo 与 softbuffer 负责绘制呈现，剪贴板通过 Wayland 协议读写。
 
 ## 前提与运行
 
@@ -197,13 +197,13 @@ python3 scripts/bench-pty.py target/release/xt
 
 日常开发在 `dev` 分支进行。需要发版时，先将包含 `.github/workflows/release.yml` 以及目标 `Cargo.toml`、`Cargo.lock` 版本的提交合入 `main` 并推送，再推送指向 `main` 上该提交的稳定版本标签 `vX.Y.Z`。仅向 `main` 推送不会触发打包。工作流会检查标签，检查失败时不会发布。
 
-工作流使用内置 `GITHUB_TOKEN`，构建 job 只读，发布 job 拥有写 `Contents` 权限。它分别在原生 `ubuntu-24.04` 与 `ubuntu-24.04-arm` 上构建 Linux `x86_64` 与 `aarch64` 产物，生成 `xt-vX.Y.Z-linux-ARCH.tar.gz` 与 `xt-vX.Y.Z-linux-ARCH.tar.gz.sha256`。压缩包包含 `bin/xt` 与 `share/xt/xt.ini`。
+工作流使用内置 `GITHUB_TOKEN`，构建 job 只读，发布 job 拥有写 `Contents` 权限。它在原生 `ubuntu-24.04` 上构建 Linux `x86_64` 产物，生成 `xt-vX.Y.Z-linux-x86_64.tar.gz` 与 `xt-vX.Y.Z-linux-x86_64.tar.gz.sha256`。压缩包包含 `bin/xt` 与 `share/xt/xt.ini`。
 
 下载后先校验再解压。
 
 ```sh
-sha256sum -c xt-vX.Y.Z-linux-ARCH.tar.gz.sha256
-tar -xzf xt-vX.Y.Z-linux-ARCH.tar.gz
+sha256sum -c xt-vX.Y.Z-linux-x86_64.tar.gz.sha256
+tar -xzf xt-vX.Y.Z-linux-x86_64.tar.gz
 ```
 
 运行需要 Wayland 会话、Wayland client 运行时库、libxkbcommon 以及 PangoCairo/Cairo 等动态库。发版前可在独立 headless Weston 中执行 `bash scripts/test-wayland.sh`，该脚本运行 Release 全部测试并包含手动基准。

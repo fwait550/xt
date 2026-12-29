@@ -49,20 +49,12 @@ jobs:
 
   build:
     needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
       VERSION: ${{ needs.validate.outputs.version }}
-      ARCH: ${{ matrix.arch }}
+      ARCH: x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +110,7 @@ jobs:
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: xt-linux-${{ matrix.arch }}
+          name: xt-linux-x86_64
           path: dist/
           if-no-files-found: error
 
@@ -133,21 +125,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: xt-linux-*
+          name: xt-linux-x86_64
           path: dist
-          merge-multiple: true
 
       - name: Verify downloaded archives
         run: |
           set -euo pipefail
           cd dist
-          for arch in x86_64 aarch64; do
-            archive="xt-v${VERSION}-linux-${arch}.tar.gz"
-            test -f "$archive"
-            test -f "$archive.sha256"
-            sha256sum -c "$archive.sha256"
-            tar -tzf "$archive" >/dev/null
-          done
+          archive="xt-v${VERSION}-linux-x86_64.tar.gz"
+          test -f "$archive"
+          test -f "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -tzf "$archive" >/dev/null
 
       - name: Publish release
         env:
@@ -157,8 +146,6 @@ jobs:
           gh release create "$TAG" \
             "dist/xt-v${VERSION}-linux-x86_64.tar.gz" \
             "dist/xt-v${VERSION}-linux-x86_64.tar.gz.sha256" \
-            "dist/xt-v${VERSION}-linux-aarch64.tar.gz" \
-            "dist/xt-v${VERSION}-linux-aarch64.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes
