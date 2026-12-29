@@ -1427,13 +1427,15 @@ mod tests {
     #[test]
     fn shift_drag_copies_release_text_after_tui_redraw_until_next_press() {
         let mut h = Harness::new(12, 2);
-        h.feed(b"\x1b[?1049h\x1b[?1002h\x1b[?1006hbefore");
+        h.feed(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?5522h\x1b[>3ubefore");
+        assert!(h.term.forwards_copy_shortcut());
         let n = ModifiersState::empty();
         let s = ModifiersState::SHIFT;
         h.move_to(0, 0, s);
         assert_eq!(h.press(MouseButton::Left, s), Action::Redraw);
         assert_eq!(h.move_to(5, 0, n), Action::Redraw);
         assert_eq!(h.term.copy_selection_text().as_deref(), Some("before"));
+        assert!(!h.term.forwards_copy_shortcut());
         h.feed(b"\x1b[Hchosen");
         assert_eq!(
             h.release(MouseButton::Left, n),
@@ -1443,6 +1445,7 @@ mod tests {
         h.feed(b"\x1b[2J\x1b[Hlatest");
         assert_eq!(h.term.selection_text(), None);
         assert_eq!(h.term.copy_selection_text().as_deref(), Some("chosen"));
+        assert!(!h.term.forwards_copy_shortcut());
         h.feed(b"\x1b[Hsecond");
         assert_eq!(h.term.copy_selection_text().as_deref(), Some("chosen"));
         assert_eq!(
@@ -1450,6 +1453,7 @@ mod tests {
             Action::Write(b"\x1b[<0;6;1M".to_vec())
         );
         assert_eq!(h.term.copy_selection_text(), None);
+        assert!(h.term.forwards_copy_shortcut());
     }
 
     #[test]

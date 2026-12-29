@@ -119,6 +119,32 @@ pub fn encode_key(
     encode_key_parts(parts, mode, flags, modify_other_keys)
 }
 
+/// Encode the standard Ctrl+Shift+C copy shortcut as Kitty `CSI 99;6u` (and
+/// its release event when the application requested event reporting).
+/// Returns nothing when Kitty disambiguation is not enabled, so the shortcut
+/// can never fall back to a plain `^C` control byte.
+pub(crate) fn copy_shortcut(flags: u8, release: bool) -> Vec<u8> {
+    if flags & kitty::DISAMBIGUATE == 0 {
+        return Vec::new();
+    }
+    let key = Key::Character("c".into());
+    let event = kitty::Event {
+        key: &key,
+        unshifted: key.clone(),
+        physical: PhysicalKey::Code(KeyCode::KeyC),
+        location: KeyLocation::Standard,
+        kind: if release {
+            kitty::Kind::Release
+        } else {
+            kitty::Kind::Press
+        },
+        mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
+        shift_consumed: false,
+        text: None,
+    };
+    encode_key_parts(event, TermMode::empty(), flags, 1)
+}
+
 fn encode_key_parts(
     event: kitty::Event<'_>,
     mode: TermMode,
@@ -1149,6 +1175,18 @@ mod tests {
             encode(kitty::Kind::Press, 0, 2).as_slice(),
             b"\x1b[27;5;1089~"
         );
+    }
+
+    #[test]
+    fn copy_shortcut_uses_kitty_encoding_and_never_plain_ctrl_c() {
+        assert_eq!(copy_shortcut(0, false), Vec::<u8>::new());
+        assert_eq!(copy_shortcut(kitty::EVENTS, false), Vec::<u8>::new());
+        assert_eq!(copy_shortcut(kitty::DISAMBIGUATE, false), b"\x1b[99;6u");
+        assert!(copy_shortcut(kitty::DISAMBIGUATE, true).is_empty());
+        let flags = kitty::DISAMBIGUATE | kitty::EVENTS;
+        assert_eq!(copy_shortcut(flags, false), b"\x1b[99;6u");
+        assert_eq!(copy_shortcut(flags, true), b"\x1b[99;6:3u");
+        assert_ne!(copy_shortcut(flags, false), b"\x03");
     }
 
     #[test]

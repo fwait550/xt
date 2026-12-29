@@ -812,11 +812,12 @@ impl App {
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
         let physical = event.physical_key;
         if event.state == ElementState::Released {
-            if self.forwarded.release(physical) {
+            if self.forwarded.take_copy(physical) {
+                let bytes = input::copy_shortcut(self.terminal.keyboard_flags(), true);
+                self.dispatch_send(bytes);
+            } else if self.forwarded.release(physical) {
                 let bytes = self.encode_key(event);
-                if !bytes.is_empty() {
-                    self.dispatch_send(bytes);
-                }
+                self.dispatch_send(bytes);
             }
             return;
         }
@@ -841,6 +842,17 @@ impl App {
                     Shortcut::Copy | Shortcut::Paste | Shortcut::PastePrimary
                 )
             {
+                return;
+            }
+            if let Some(bytes) = forwarded_copy_shortcut(
+                &self.terminal,
+                shortcut,
+                &event.logical_key,
+                ctrl_fallback.as_ref(),
+                self.mods,
+            ) {
+                self.forwarded.press_copy(physical);
+                self.dispatch_send(bytes);
                 return;
             }
             self.handle_shortcut(event_loop, shortcut);
@@ -1249,11 +1261,20 @@ fn classify(path: &Path) -> Candidate {
 #[derive(Default)]
 struct ForwardedKeys {
     keys: HashSet<PhysicalKey>,
+    copy: Option<PhysicalKey>,
 }
 
 impl ForwardedKeys {
     fn press(&mut self, key: PhysicalKey) {
         self.keys.insert(key);
+    }
+
+    fn press_copy(&mut self, key: PhysicalKey) {
+        self.copy = Some(key);
+    }
+
+    fn take_copy(&mut self, key: PhysicalKey) -> bool {
+        self.copy.take_if(|copy| *copy == key).is_some()
     }
 
     fn contains(&self, key: PhysicalKey) -> bool {
@@ -1288,6 +1309,7 @@ impl ForwardedKeys {
 
     fn clear(&mut self) {
         self.keys.clear();
+        self.copy = None;
     }
 }
 
@@ -1300,6 +1322,24 @@ fn resolve_shortcut(
     config
         .shortcut(key, mods)
         .or_else(|| fallback.and_then(|fallback_key| config.shortcut(fallback_key, mods)))
+}
+
+// A custom copy binding must never become ordinary input to the child.
+fn forwarded_copy_shortcut(
+    terminal: &Terminal,
+    shortcut: Shortcut,
+    key: &Key,
+    fallback: Option<&Key>,
+    mods: ModifiersState,
+) -> Option<Vec<u8>> {
+    if shortcut != Shortcut::Copy
+        || mods != ModifiersState::CONTROL | ModifiersState::SHIFT
+        || !matches!(fallback.unwrap_or(key), Key::Character(c) if c.eq_ignore_ascii_case("c"))
+        || !terminal.forwards_copy_shortcut()
+    {
+        return None;
+    }
+    Some(input::copy_shortcut(terminal.keyboard_flags(), false))
 }
 
 fn paste_pump_deadline(now: Instant, more: bool) -> Option<Instant> {
@@ -1643,6 +1683,48 @@ mod tests {
         keys.clear();
         assert!(!keys.release(a));
         assert!(!keys.release(b));
+    }
+
+    #[test]
+    fn xh_copy_shortcut_is_forwarded_as_kitty_csi_u() {
+        let mut term = Terminal::new(WindowSize {
+            num_cols: 12,
+            num_lines: 3,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        term.feed(
+            b"\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[?5522h\x1b[>3u",
+        );
+        // The reported drag snapshot may only cover the last visible page.
+        term.feed(b"visible");
+        term.start_reported_selection(0, 0);
+        term.finish_reported_selection(6, 0);
+        let mods = CTRL | SHIFT;
+        let c = Key::Character("c".into());
+        for key in [c.clone(), Key::Character("C".into())] {
+            assert_eq!(
+                forwarded_copy_shortcut(&term, Shortcut::Copy, &key, None, mods),
+                Some(b"\x1b[99;6u".to_vec())
+            );
+        }
+        let cyr_c = Key::Character("с".into());
+        let fallback = input::ctrl_ascii_fallback(&cyr_c, PhysicalKey::Code(KeyCode::KeyC), mods);
+        assert_eq!(
+            forwarded_copy_shortcut(&term, Shortcut::Copy, &cyr_c, fallback.as_ref(), mods),
+            Some(b"\x1b[99;6u".to_vec())
+        );
+        // Other shortcuts, modifiers and custom copy keys stay on the local path.
+        for (shortcut, key, mods) in [
+            (Shortcut::Paste, c.clone(), CTRL | SHIFT),
+            (Shortcut::Copy, Key::Character("x".into()), CTRL | SHIFT),
+            (Shortcut::Copy, c.clone(), CTRL),
+        ] {
+            assert_eq!(
+                forwarded_copy_shortcut(&term, shortcut, &key, None, mods),
+                None
+            );
+        }
     }
 
     #[test]

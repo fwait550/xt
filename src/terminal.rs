@@ -441,6 +441,20 @@ impl Terminal {
         self.screen().keyboard.current
     }
 
+    /// A mouse-reporting TUI such as xh can copy off-screen text itself.
+    /// Shift selections and their saved text still belong to xt.
+    pub(crate) fn forwards_copy_shortcut(&self) -> bool {
+        self.mode.contains(TermMode::ALT_SCREEN)
+            && self
+                .mode
+                .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+            && self.mode.contains(TermMode::SGR_MOUSE)
+            && self.paste_events
+            && self.keyboard_flags() & 1 != 0
+            && self.selection.is_none()
+            && !matches!(self.copy_selection, Some(CopySelection::Local(_)))
+    }
+
     /// While set, keep parsing output but leave the last complete frame on screen.
     pub fn sync_deadline(&self) -> Option<Instant> {
         self.sync_deadline
@@ -3691,6 +3705,29 @@ mod tests {
         assert_eq!(term.row(0).cells[2].ch, ' ');
         assert_eq!(term.row(0).cells[3].ch, '丙');
         assert_eq!(term.row(0).cells[4].width, 0);
+    }
+
+    #[test]
+    fn forwards_copy_shortcut_only_after_tui_opt_in() {
+        let mut term = terminal(10, 3);
+        assert!(!term.forwards_copy_shortcut());
+        // Real xh enable sequence: 1003 leaves MOUSE_MOTION active.
+        term.feed(
+            b"\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[?5522h\x1b[>3u",
+        );
+        assert!(term.forwards_copy_shortcut());
+        term.feed(b"\x1b[?1003l\x1b[?1002h");
+        assert!(term.forwards_copy_shortcut());
+        term.feed(b"\x1b[?5522l");
+        assert!(!term.forwards_copy_shortcut());
+        term.feed(b"\x1b[?5522h\x1b[?1049l");
+        assert!(!term.forwards_copy_shortcut(), "not on the alt screen");
+        term.feed(b"\x1b[?1049h\x1b[?1006l");
+        assert!(!term.forwards_copy_shortcut(), "1006 is missing");
+        term.feed(b"\x1b[?1006h\x1b[>4u");
+        assert!(!term.forwards_copy_shortcut(), "flags=4 lacks disambiguate");
+        term.feed(b"\x1b[>3u\x1b[?1002l\x1b[?1000h");
+        assert!(!term.forwards_copy_shortcut(), "drag/motion is missing");
     }
 
     #[test]
